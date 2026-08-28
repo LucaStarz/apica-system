@@ -1,0 +1,26 @@
+[package]
+name = "apica-system"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "Apica"
+path = "src/main.rs"
+
+[dependencies]
+apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.1.8" }
+bitflags = "2.13.1"
+chrono = "0.4.45"
+wgpu = "30.0.1"
+winit = "0.30.13"
+pollster = "1.0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+overflow-checks = false
