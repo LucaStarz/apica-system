@@ -1,0 +1,242 @@
+name: Test, Build and Release
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ============================================================
+  # Check version
+  # ============================================================
+  check-version:
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      should_release: ${{ steps.compare.outputs.should_release }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(grep '^version = ' Cargo.toml | head -n1 | sed -E 's/version = "(.*)"/\1/')
+          
+          if [ -z "$VERSION" ]; then
+            echo "Unable to find version in Cargo.toml"
+            exit 1
+          fi
+          
+          echo "Current version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Get latest release version
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          LATEST=$(gh release view --json tagName -q .tagName 2>/dev/null || echo "v0.0.0")
+          LATEST=${LATEST#v}
+
+          CURRENT="${{ steps.version.outputs.version }}"
+
+          echo "Latest release: $LATEST"
+          echo "Current version: $CURRENT"
+
+          if [ "$(printf '%s\n' "$LATEST" "$CURRENT" | sort -V | tail -n1)" = "$CURRENT" ] \
+             && [ "$LATEST" != "$CURRENT" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ============================================================
+  # Tests
+  # ============================================================
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --all-features
+
+  # ============================================================
+  # Build
+  # ============================================================
+  build:
+    needs:
+      - check-version
+      - test
+
+    if: needs.check-version.outputs.should_release == 'true'
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        include:
+          # ----------------------------------------------------
+          # Linux x64
+          # ----------------------------------------------------
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+            binary: apic
+
+          # ----------------------------------------------------
+          # Linux ARM64
+          # ----------------------------------------------------
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            name: linux-arm64
+            binary: apic
+
+          # ----------------------------------------------------
+          # Windows x64
+          # ----------------------------------------------------
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            name: windows-x64
+            binary: apic.exe
+
+          # ----------------------------------------------------
+          # Windows ARM64
+          # ----------------------------------------------------
+          - os: windows-2022
+            target: aarch64-pc-windows-msvc
+            name: windows-arm64
+            binary: apic.exe
+
+          # ----------------------------------------------------
+          # macOS x64 (Intel)
+          # ----------------------------------------------------
+          - os: macos-15
+            target: x86_64-apple-darwin
+            name: macos-x64
+            binary: apic
+
+          # ----------------------------------------------------
+          # macOS ARM64 (Apple Silicon)
+          # ----------------------------------------------------
+          - os: macos-15
+            target: aarch64-apple-darwin
+            name: macos-arm64
+            binary: apic
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # --------------------------------------------------------
+      # Linux ARM64 cross compiler
+      # --------------------------------------------------------
+      - name: Install Linux ARM64 cross compiler
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+
+      # --------------------------------------------------------
+      # Build
+      # --------------------------------------------------------
+      - name: Build project
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+
+          # Linux ARM64 linker
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+
+        run: |
+          cargo build --release --target "$TARGET"
+
+
+      # --------------------------------------------------------
+      # Prepare artifact
+      # --------------------------------------------------------
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+             "dist/apic-${{ matrix.name }}${{ matrix.target == 'x86_64-pc-windows-msvc' && '.exe' || matrix.target == 'aarch64-pc-windows-msvc' && '.exe' || '' }}"
+
+
+      # --------------------------------------------------------
+      # Upload artifact
+      # --------------------------------------------------------
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apic-${{ matrix.name }}
+          path: dist/*
+
+
+  # ============================================================
+  # Release
+  # ============================================================
+  release:
+    needs:
+      - check-version
+      - build
+
+    if: needs.check-version.outputs.should_release == 'true'
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # --------------------------------------------------------
+      # Download all binaries
+      # --------------------------------------------------------
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+
+      # --------------------------------------------------------
+      # Create release
+      # --------------------------------------------------------
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+        shell: bash
+
+        run: |
+          VERSION="v${{ needs.check-version.outputs.version }}"
+
+          echo "Creating release $VERSION"
+
+          FILES=$(find artifacts -type f)
+
+          echo "Files:"
+          echo "$FILES"
+
+          gh release create "$VERSION" $FILES \
+            --title "$VERSION" \
+            --notes "Release automatique de la version $VERSION."

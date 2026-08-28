@@ -29,6 +29,16 @@ impl NodeBuiltinFunctionCall {
         element
     }
 
+    fn check_params_length(&self, parameters: &Vec<Element>, expected: usize) -> Option<Element> {
+        if parameters.len() < expected {
+            Some(errors::too_few_arguments(1, 0))
+        } else if parameters.len() > expected {
+            Some(errors::too_many_arguments(1, parameters.len() as u64))
+        } else {
+            None
+        }
+    }
+
     fn evaluate_quit_app(&self, parameters: Vec<Element>, evaluator: &mut Evaluator) -> Element {
         if !parameters.is_empty() {
             return errors::too_many_arguments(0, parameters.len() as u64);
@@ -46,10 +56,8 @@ impl NodeBuiltinFunctionCall {
     }
 
     fn evaluate_load_app(&self, parameters: Vec<Element>, evaluator: &mut Evaluator) -> Element {
-        if parameters.is_empty() {
-            return errors::too_few_arguments(1, 0);
-        } else if parameters.len() > 1 {
-            return errors::too_many_arguments(1, parameters.len() as u64);
+        if let Some(err) = self.check_params_length(&parameters, 1) {
+            return err;
         }
 
         if let Value::String(name) = parameters[0].get_value() {
@@ -94,10 +102,8 @@ impl NodeBuiltinFunctionCall {
     }
 
     fn evaluate_is_key(&self, mut parameters: Vec<Element>, evaluator: &mut Evaluator, state: KeyState) -> Element {
-        if parameters.is_empty() {
-            return errors::too_few_arguments(1, 0);
-        } else if parameters.len() > 1 {
-            return errors::too_many_arguments(1, parameters.len() as u64);
+        if let Some(err) = self.check_params_length(&parameters, 1) {
+            return err;
         }
 
         let mut param = parameters.remove(0);
@@ -119,6 +125,59 @@ impl NodeBuiltinFunctionCall {
                     )))
                 )
             }
+        } else {
+            Element::new(
+                ElementModifier::ERROR,
+                Value::StackTrace(Box::new(ValueStackTrace::with_details(
+                    errors::ARGUMENT_ERROR.into(),
+                    String::from("argument `key` should be a u32"),
+                )))
+            )
+        }
+    }
+
+    fn evaluate_set_title(&self, parameters: Vec<Element>, evaluator: &mut Evaluator) -> Element {
+        if let Some(err) = self.check_params_length(&parameters, 1) {
+            return err;
+        }
+
+        if let Value::String(name) = parameters[0].get_value() {
+            evaluator.sender().send_event(
+                VMToSystemCommand::SetTitle(name.value().unwrap_or("null").into())
+            ).unwrap_or(());
+
+            Element::new(
+                ElementModifier::TERMINATE,
+                Value::Null(ValueNull::new())
+            )
+        } else {
+            Element::new(
+                ElementModifier::ERROR,
+                Value::StackTrace(Box::new(ValueStackTrace::with_details(
+                    errors::ARGUMENT_ERROR.into(),
+                    String::from("argument `name` should be a string"),
+                )))
+            )
+        }
+    }
+
+    fn evaluate_set_resizable(&self, mut parameters: Vec<Element>, evaluator: &mut Evaluator) -> Element {
+        if let Some(err) = self.check_params_length(&parameters, 1) {
+            return err;
+        }
+
+        let mut param = parameters.remove(0);
+        param.check_and_convert(ApicaTypeBytecode::Bool);
+        if param.is_error_or_control() { return self.return_and_add_trace(param); }
+
+        if let Value::Bool(resizable) = param.get_value() {
+            let enabled = resizable.value().unwrap_or(false);
+            evaluator.sender().send_event(VMToSystemCommand::EnableResizable(enabled)).unwrap_or(());
+
+            Element::new(
+                ElementModifier::NONE,
+                Value::Null(ValueNull::new())
+            )
         } else {
             Element::new(
                 ElementModifier::ERROR,
@@ -157,6 +216,8 @@ impl NodeTrait for NodeBuiltinFunctionCall {
 
             ApicaBuiltinFunctionBytecode::QuitApp => self.evaluate_quit_app(parameters, evaluator),
             ApicaBuiltinFunctionBytecode::LoadApp => self.evaluate_load_app(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::SetTitle => self.evaluate_set_title(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::SetResizable => self.evaluate_set_resizable(parameters, evaluator),
 
             _ => Element::new(
                 ElementModifier::ERROR,

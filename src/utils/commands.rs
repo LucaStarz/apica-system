@@ -14,7 +14,10 @@ pub enum VMToSystemCommand {
     EnableLoggerFor(String, bool),
 
     /// Tells the system that a VM frame has finished
-    FrameFinished
+    FrameFinished,
+    
+    /// Requests the system to enable or disable the window's resizable functionality (enabled: bool)
+    EnableResizable(bool),
 }
 
 pub enum SystemToVMCommand {
@@ -24,6 +27,6 @@ pub enum SystemToVMCommand {
     /// Requests the VM to load the next application
     LoadNextApp,
 
-    /// Sends the new inputs information to the VM
+    /// Sends the new inputs information to the VM (inputs: InputsMessage)
     NewInputs(InputsMessage),
 }

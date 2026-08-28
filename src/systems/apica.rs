@@ -56,6 +56,10 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
             VMToSystemCommand::SetTitle(title) => if let Some(window) = &self.window {
                 window.set_title(&title);
             },
+            
+            VMToSystemCommand::EnableResizable(enabled) => if let Some(window) = &self.window {
+                window.set_resizable(enabled);
+            },
 
             VMToSystemCommand::Log(info, coloration) => self.logger.log(info, coloration),
             VMToSystemCommand::ClearAll => self.clear_all(),
