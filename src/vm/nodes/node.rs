@@ -6,9 +6,11 @@ use crate::vm::nodes::builtin_func_call::NodeBuiltinFunctionCall;
 use crate::vm::nodes::compound::NodeCompound;
 use crate::vm::nodes::const_decl::NodeConstantDeclaration;
 use crate::vm::nodes::continue_::NodeContinue;
+use crate::vm::nodes::for_::NodeFor;
 use crate::vm::nodes::if_::NodeIf;
 use crate::vm::nodes::if_else::NodeIfElse;
 use crate::vm::nodes::literal::NodeLiteral;
+use crate::vm::nodes::no_op::NodeNoOperation;
 use crate::vm::nodes::operations::add::NodeAddition;
 use crate::vm::nodes::operations::bitwise_not::NodeBitwiseNot;
 use crate::vm::nodes::operations::convert::NodeConversion;
@@ -46,6 +48,7 @@ pub enum Node {
     Continue(NodeContinue),
     Convert(NodeConversion),
     Decrement(NodeDecrement),
+    For(NodeFor),
     GreaterThan(NodeGreaterThan),
     GreaterEquals(NodeGreaterEquals),
     If(NodeIf),
@@ -56,6 +59,7 @@ pub enum Node {
     LessThan(NodeLessThan),
     LessEquals(NodeLessEquals),
     Literal(NodeLiteral),
+    NoOp(NodeNoOperation),
     Multiply(NodeMultiply),
     Subtract(NodeSubtraction),
     TernaryOp(NodeTernaryOperation),
@@ -78,6 +82,7 @@ impl NodeTrait for Node {
             Node::Continue(n) => n.evaluate(evaluator),
             Node::Convert(n) => n.evaluate(evaluator),
             Node::Decrement(n) => n.evaluate(evaluator),
+            Node::For(n) => n.evaluate(evaluator),
             Node::GreaterThan(n) => n.evaluate(evaluator),
             Node::GreaterEquals(n) => n.evaluate(evaluator),
             Node::If(n) => n.evaluate(evaluator),
@@ -88,6 +93,7 @@ impl NodeTrait for Node {
             Node::LessThan(n) => n.evaluate(evaluator),
             Node::LessEquals(n) => n.evaluate(evaluator),
             Node::Literal(n) => n.evaluate(evaluator),
+            Node::NoOp(n) => n.evaluate(evaluator),
             Node::Multiply(n) => n.evaluate(evaluator),
             Node::Subtract(n) => n.evaluate(evaluator),
             Node::TernaryOp(n) => n.evaluate(evaluator),
@@ -111,6 +117,7 @@ impl NodeTrait for Node {
             Node::Continue(n) => n.show(indent),
             Node::Convert(n) => n.show(indent),
             Node::Decrement(n) => n.show(indent),
+            Node::For(n) => n.show(indent),
             Node::GreaterThan(n) => n.show(indent),
             Node::GreaterEquals(n) => n.show(indent),
             Node::If(n) => n.show(indent),
@@ -121,6 +128,7 @@ impl NodeTrait for Node {
             Node::LessThan(n) => n.show(indent),
             Node::LessEquals(n) => n.show(indent),
             Node::Literal(n) => n.show(indent),
+            Node::NoOp(n) => n.show(indent),
             Node::Multiply(n) => n.show(indent),
             Node::Subtract(n) => n.show(indent),
             Node::TernaryOp(n) => n.show(indent),

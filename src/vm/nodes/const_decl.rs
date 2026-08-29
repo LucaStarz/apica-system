@@ -7,13 +7,13 @@ use crate::vm::evaluator::{EvaluationModifier, Evaluator};
 use crate::vm::nodes::node::{Node, NodeTrait};
 
 pub struct NodeConstantDeclaration {
-    id: u64,
+    id: u32,
     value_type: ApicaTypeBytecode,
     expression: Box<Node>,
 }
 
 impl NodeConstantDeclaration {
-    pub fn new(id: u64, value_type: ApicaTypeBytecode, expression: Box<Node>) -> NodeConstantDeclaration {
+    pub fn new(id: u32, value_type: ApicaTypeBytecode, expression: Box<Node>) -> NodeConstantDeclaration {
         NodeConstantDeclaration { id, value_type, expression }
     }
 }

@@ -73,8 +73,8 @@ dependencies = [
 
 [[package]]
 name = "apica-common"
-version = "0.1.8"
-source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.1.8#0260e9f6e07a42d295163a17705e54159f495b20"
+version = "0.2.1"
+source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.2.1#f24450f62d2099479a7eb48fcce1776febb73159"
 dependencies = [
  "bitflags 2.13.1",
  "num_enum",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "apica-system"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apica-common",
  "bitflags 2.13.1",

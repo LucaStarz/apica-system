@@ -25,6 +25,8 @@ use apica_common::values::u64::ValueU64;
 use apica_common::values::value::Value;
 use std::collections::HashMap;
 use winit::event_loop::EventLoopProxy;
+use crate::vm::nodes::for_::NodeFor;
+use crate::vm::nodes::no_op::NodeNoOperation;
 #[cfg(debug_assertions)]
 use crate::vm::nodes::node::NodeTrait;
 use crate::vm::nodes::operations::add::NodeAddition;
@@ -46,7 +48,7 @@ use crate::vm::read;
 
 pub struct BytecodeReader {
     specifications: HashMap<ApicaSpecificationBytecode, Value>,
-    entry_nodes: HashMap<ApicaEntrypointBytecode, NodeCompound>,
+    entry_nodes: HashMap<ApicaEntrypointBytecode, Node>,
 }
 
 impl BytecodeReader {
@@ -63,7 +65,7 @@ impl BytecodeReader {
         self.specifications.get(bytecode)
     }
 
-    pub fn entry_node(&self, bytecode: &ApicaEntrypointBytecode) -> Option<&NodeCompound> {
+    pub fn entry_node(&self, bytecode: &ApicaEntrypointBytecode) -> Option<&Node> {
         self.entry_nodes.get(bytecode)
     }
 
@@ -114,7 +116,7 @@ impl BytecodeReader {
             ApicaSpecificationBytecode::WindowWidth => self.read_specification_u32(file, sender, bytecode),
             ApicaSpecificationBytecode::WindowHeight => self.read_specification_u32(file, sender, bytecode),
 
-            ApicaSpecificationBytecode::IdCount => self.read_specification_u64(file, sender, bytecode),
+            ApicaSpecificationBytecode::IdCount => self.read_specification_u32(file, sender, bytecode),
 
             ApicaSpecificationBytecode::EndOfSpecification => true,
         }
@@ -126,32 +128,20 @@ impl BytecodeReader {
             None => return false,
         };
 
-        let entry_size = match read::read_u64(file, sender) {
-            Some(entry_size) => entry_size,
+        let bytecode = match read::read_bytecode(file, sender) {
+            Some(bytecode) => bytecode,
             None => return false,
         };
 
-        let mut nodes = Vec::with_capacity(entry_size as usize);
-        loop {
-            let bytecode = match read::read_bytecode(file, sender) {
-                Some(bytecode) => bytecode,
-                None => return false,
-            };
+        let body = match self.read_node(file, sender, bytecode) {
+            Some(body) => body,
+            None => return false,
+        };
 
-            if bytecode == ApicaBytecode::EndOfBlock { break; }
-            let node = match self.read_node(file, sender, bytecode) {
-                Some(node) => node,
-                None => return false,
-            };
-
-            nodes.push(node);
-        }
-
-        let entrypoint = NodeCompound::new(nodes);
         #[cfg(debug_assertions)]
-        entrypoint.show(&mut String::new());
+        body.show(&mut String::new());
 
-        self.entry_nodes.insert(entry_bytecode, entrypoint);
+        self.entry_nodes.insert(entry_bytecode, body);
         sender.send_event(VMToSystemCommand::Log(
             format!("Entrypoint read successfully: {:?}\n", entry_bytecode),
             constants::COLOR_SUCCESS
@@ -176,9 +166,11 @@ impl BytecodeReader {
             ApicaBytecode::Compound => self.read_node_compound(file, sender),
             ApicaBytecode::ConstDecl => self.read_node_var_const_decl(file, sender, true),
             ApicaBytecode::Continue => Some(Node::Continue(NodeContinue::new())),
+            ApicaBytecode::For => self.read_node_for(file, sender),
             ApicaBytecode::If => self.read_node_if(file, sender, false),
             ApicaBytecode::IfElse => self.read_node_if(file, sender, true),
             ApicaBytecode::Literal => self.read_node_literal(file, sender),
+            ApicaBytecode::NoOperation => Some(Node::NoOp(NodeNoOperation::new())),
             ApicaBytecode::QuestionOperation => self.read_node_ternary_op(file, sender),
             ApicaBytecode::VarConstCall => self.read_node_var_const_call(file, sender),
             ApicaBytecode::VarDecl => self.read_node_var_const_decl(file, sender, false),
@@ -243,7 +235,7 @@ impl BytecodeReader {
             None => return None,
         };
 
-        let parameters_size = match read::read_u64(file, sender) {
+        let parameters_size = match read::read_u32(file, sender) {
             Some(parameters_size) => parameters_size,
             None => return None,
         };
@@ -269,7 +261,7 @@ impl BytecodeReader {
     }
 
     fn read_node_compound(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {
-        let size = match read::read_u64(file, sender) {
+        let size = match read::read_u32(file, sender) {
             Some(size) => size,
             None => return None,
         };
@@ -346,6 +338,13 @@ impl BytecodeReader {
             ApicaTypeBytecode::U32 => match read::read_u32(file, sender) {
                 Some(value) => Some(Node::Literal(NodeLiteral::new(
                     Value::U32(ValueU32::with_value(value)),
+                ))),
+                None => None,
+            },
+
+            ApicaTypeBytecode::U64 => match read::read_u64(file, sender) {
+                Some(value) => Some(Node::Literal(NodeLiteral::new(
+                    Value::U64(ValueU64::with_value(value)),
                 ))),
                 None => None,
             },
@@ -434,7 +433,7 @@ impl BytecodeReader {
     }
 
     fn read_node_unary_op_id(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, op_bytecode: ApicaBytecode) -> Option<Node> {
-        let id = match read::read_u64(file, sender) {
+        let id = match read::read_u32(file, sender) {
             Some(id) => id,
             None => return None,
         };
@@ -456,7 +455,7 @@ impl BytecodeReader {
     }
 
     fn read_node_var_const_call(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {
-        let id = match read::read_u64(file, sender) {
+        let id = match read::read_u32(file, sender) {
             Some(id) => id,
             None => return None,
         };
@@ -465,7 +464,7 @@ impl BytecodeReader {
     }
 
     fn read_node_var_const_decl(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, is_const: bool) -> Option<Node> {
-        let id = match read::read_u64(file, sender) {
+        let id = match read::read_u32(file, sender) {
             Some(id) => id,
             None => return None,
         };
@@ -490,6 +489,40 @@ impl BytecodeReader {
         } else {
             Node::VarDecl(NodeVariableDeclaration::new(id, value_type, Box::new(expression)))
         })
+    }
+
+    fn read_node_for(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {
+        let condition_bytecode = match read::read_bytecode(file, sender) {
+            Some(condition_bytecode) => condition_bytecode,
+            None => return None,
+        };
+
+        let condition = match self.read_node(file, sender, condition_bytecode) {
+            Some(condition) => condition,
+            None => return None,
+        };
+
+        let end_bytecode = match read::read_bytecode(file, sender) {
+            Some(end_bytecode) => end_bytecode,
+            None => return None,
+        };
+
+        let end = match self.read_node(file, sender, end_bytecode) {
+            Some(end) => end,
+            None => return None,
+        };
+
+        let body_bytecode = match read::read_bytecode(file, sender) {
+            Some(body_bytecode) => body_bytecode,
+            None => return None,
+        };
+
+        let body = match self.read_node(file, sender, body_bytecode) {
+            Some(body) => body,
+            None => return None,
+        };
+
+        Some(Node::For(NodeFor::new(Box::new(condition), Box::new(end), Box::new(body))))
     }
 
     fn read_node_while(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {
@@ -537,15 +570,6 @@ impl BytecodeReader {
     fn read_specification_u32(&mut self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, bytecode: ApicaSpecificationBytecode) -> bool {
         if let Some(data) = read::read_u32(file, sender) {
             self.specifications.insert(bytecode, Value::U32(ValueU32::with_value(data)));
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read_specification_u64(&mut self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, bytecode: ApicaSpecificationBytecode) -> bool {
-        if let Some(data) = read::read_u64(file, sender) {
-            self.specifications.insert(bytecode, Value::U64(ValueU64::with_value(data)));
             true
         } else {
             false

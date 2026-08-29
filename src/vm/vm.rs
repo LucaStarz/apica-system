@@ -24,7 +24,7 @@ pub fn vm_loop(receiver: Receiver<SystemToVMCommand>, sender: EventLoopProxy<VMT
         // Handle System commands
         while let Ok(command) = receiver.try_recv() {
             match command {
-                SystemToVMCommand::ForceQuitCurrentApp => evaluator.quit(),
+                SystemToVMCommand::QuitCurrentApp => evaluator.quit(),
                 SystemToVMCommand::LoadNextApp => evaluator.read_next_app(&mut reader),
                 SystemToVMCommand::NewInputs(inputs) => evaluator.set_inputs(inputs),
             }

@@ -24,7 +24,7 @@ impl NodeTrait for NodeConversion {
         let right = self.right.evaluate(evaluator);
         if right.is_error_or_control() { return right; }
         
-        if let Value::Type(value_type) = right.get_value() && let Some(to) = value_type.vtype() {
+        if let Value::Type(value_type) = right.get_value() && let Some(to) = value_type.value() {
             left.convert(to)
         } else {
             Element::new(

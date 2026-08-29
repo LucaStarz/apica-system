@@ -1,6 +1,6 @@
 [package]
 name = "apica-system"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [[bin]]
@@ -8,7 +8,7 @@ name = "Apica"
 path = "src/main.rs"
 
 [dependencies]
-apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.1.8" }
+apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.2.1" }
 bitflags = "2.13.1"
 chrono = "0.4.45"
 wgpu = "30.0.1"

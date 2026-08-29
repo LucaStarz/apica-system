@@ -6,11 +6,11 @@ use crate::vm::evaluator::Evaluator;
 use crate::vm::nodes::node::NodeTrait;
 
 pub struct NodeVarConstCall {
-    id: u64,
+    id: u32,
 }
 
 impl NodeVarConstCall {
-    pub fn new(id: u64) -> NodeVarConstCall {
+    pub fn new(id: u32) -> NodeVarConstCall {
         NodeVarConstCall { id }
     }
 }

@@ -21,8 +21,8 @@ pub enum VMToSystemCommand {
 }
 
 pub enum SystemToVMCommand {
-    /// Requests the VM to forcefully quit the current application
-    ForceQuitCurrentApp,
+    /// Requests the VM to quit the current application
+    QuitCurrentApp,
 
     /// Requests the VM to load the next application
     LoadNextApp,

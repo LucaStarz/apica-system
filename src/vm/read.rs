@@ -88,8 +88,8 @@ pub fn read_string(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemC
 }
 
 pub fn read_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<ApicaBytecode> {
-    let mut buf = [0u8; 8];
-    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaBytecode::try_from(u64::from_le_bytes(buf)) {
+    let mut buf = [0u8; 4];
+    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaBytecode::try_from(u32::from_le_bytes(buf)) {
         Some(bytecode)
     } else {
         sender.send_event(VMToSystemCommand::Log(
@@ -101,8 +101,8 @@ pub fn read_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSyste
 }
 
 pub fn read_entrypoint_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<ApicaEntrypointBytecode> {
-    let mut buf = [0u8; 8];
-    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaEntrypointBytecode::try_from(u64::from_le_bytes(buf)) {
+    let mut buffer = [0u8; 1];
+    if let Ok(_) = file.read_exact(&mut buffer) && let Ok(bytecode) = ApicaEntrypointBytecode::try_from(u8::from_le_bytes(buffer)) {
         Some(bytecode)
     } else {
         sender.send_event(VMToSystemCommand::Log(
@@ -114,11 +114,10 @@ pub fn read_entrypoint_bytecode(file: &mut std::fs::File, sender: &EventLoopProx
 }
 
 pub fn read_specification_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<ApicaSpecificationBytecode> {
-    let mut buf = [0u8; 8];
-    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaSpecificationBytecode::try_from(u64::from_le_bytes(buf))  {
+    let mut buffer = [0u8; 2];
+    if let Ok(_) = file.read_exact(&mut buffer) && let Ok(bytecode) = ApicaSpecificationBytecode::try_from(u16::from_le_bytes(buffer))  {
         Some(bytecode)
     } else {
-        println!("UNK SPEC: {}", u64::from_le_bytes(buf));
         sender.send_event(VMToSystemCommand::Log(
             errors::RDR_ERROR_READ_SPECIFICATION_BYTECODE.into(),
             constants::COLOR_ERROR
@@ -128,8 +127,8 @@ pub fn read_specification_bytecode(file: &mut std::fs::File, sender: &EventLoopP
 }
 
 pub fn read_builtin_function_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<ApicaBuiltinFunctionBytecode> {
-    let mut buf = [0u8; 8];
-    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaBuiltinFunctionBytecode::try_from(u64::from_le_bytes(buf)) {
+    let mut buffer = [0u8; 4];
+    if let Ok(_) = file.read_exact(&mut buffer) && let Ok(bytecode) = ApicaBuiltinFunctionBytecode::try_from(u32::from_le_bytes(buffer)) {
         Some(bytecode)
     } else {
         sender.send_event(VMToSystemCommand::Log(
@@ -141,8 +140,8 @@ pub fn read_builtin_function_bytecode(file: &mut std::fs::File, sender: &EventLo
 }
 
 pub fn read_type_bytecode(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<ApicaTypeBytecode> {
-    let mut buf = [0u8; 8];
-    if let Ok(_) = file.read_exact(&mut buf) && let Ok(bytecode) = ApicaTypeBytecode::try_from(u64::from_le_bytes(buf)) {
+    let mut buffer = [0u8; 1];
+    if let Ok(_) = file.read_exact(&mut buffer) && let Ok(bytecode) = ApicaTypeBytecode::try_from(u8::from_le_bytes(buffer)) {
         Some(bytecode)
     } else {
         sender.send_event(VMToSystemCommand::Log(

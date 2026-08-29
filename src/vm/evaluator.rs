@@ -65,7 +65,7 @@ impl Evaluator {
         current_status.contains(ApicaStatus::SYS_RUNNING)
     }
 
-    pub fn set_element(&mut self, id: u64, element: Element) {
+    pub fn set_element(&mut self, id: u32, element: Element) {
         if let Some(elt) = self.elements.get_mut(id as usize) {
             *elt = Some(element);
         } else {
@@ -76,7 +76,7 @@ impl Evaluator {
         }
     }
 
-    pub fn get_element(&self, id: u64) -> Option<Element> {
+    pub fn get_element(&self, id: u32) -> Option<Element> {
         if let Some(elt) = self.elements.get(id as usize)
             && let Some(elt) = elt {
             Some(Element::new(
@@ -92,7 +92,7 @@ impl Evaluator {
         }
     }
 
-    pub fn get_mut_element(&mut self, id: u64) -> Option<&mut Element> {
+    pub fn get_mut_element(&mut self, id: u32) -> Option<&mut Element> {
         if let Some(elt) = self.elements.get_mut(id as usize)
             && let Some(elt) = elt {
             Some(elt)
@@ -114,8 +114,7 @@ impl Evaluator {
     }
 
     pub fn quit(&mut self) {
-        self.entry = None;
-        self.sender.send_event(VMToSystemCommand::ClearAll).unwrap_or(());
+        self.entry = Some(ApicaEntrypointBytecode::Quit);
     }
 
     pub fn load_app(&mut self, app_name: &str) {
@@ -125,7 +124,7 @@ impl Evaluator {
 
     fn apply_specifications(&mut self, name: &str, reader: &BytecodeReader) -> bool {
         if let Some(id_count) = reader.specification(&ApicaSpecificationBytecode::IdCount)
-            && let Value::U64(id_count_val) = id_count && let Some(id_count_val) = id_count_val.value() {
+            && let Value::U32(id_count_val) = id_count && let Some(id_count_val) = id_count_val.value() {
             self.elements = std::iter::repeat_with(|| None).take(id_count_val as usize).collect();
 
             if let Some(title) = reader.specification(&ApicaSpecificationBytecode::Title)
@@ -200,7 +199,8 @@ impl Evaluator {
             if entry == ApicaEntrypointBytecode::Init {
                 self.entry = Some(ApicaEntrypointBytecode::Update);
             } else if entry == ApicaEntrypointBytecode::Quit || !self.is_running() {
-                self.quit();
+                self.entry = None;
+                self.sender.send_event(VMToSystemCommand::ClearAll).unwrap_or(());
             }
         }
     }

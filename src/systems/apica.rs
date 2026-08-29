@@ -84,14 +84,14 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.sender.send(SystemToVMCommand::LoadNextApp).unwrap_or(()),
+            WindowEvent::CloseRequested => self.sender.send(SystemToVMCommand::QuitCurrentApp).unwrap_or(()),
             WindowEvent::ModifiersChanged(modifiers) => self.inputs.handle_modifiers(modifiers),
 
             WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {
                 if event.physical_key == KeyCode::Escape && !event.repeat && self.inputs.modifiers().contains(ModifiersState::CONTROL) {
                     self.logger.system_logn_error("Application was forced to quit".into());
                     self.logger.close_log_file();
-                    self.sender.send(SystemToVMCommand::ForceQuitCurrentApp).unwrap_or(());
+                    self.sender.send(SystemToVMCommand::QuitCurrentApp).unwrap_or(());
                 }
 
                 self.inputs.handle_keyboard_input(event);

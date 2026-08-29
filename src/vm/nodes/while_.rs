@@ -35,8 +35,7 @@ impl NodeTrait for NodeWhile {
                 let body = self.body.evaluate(evaluator);
                 if body.is_error_or_control() {
                     if body.modifier.contains(ElementModifier::BREAK) { break; }
-                    else if body.modifier.contains(ElementModifier::CONTINUE) { continue; }
-                    else { return body; }
+                    else if !body.modifier.contains(ElementModifier::CONTINUE) { return body; }
                 }
             } else { break };
         }

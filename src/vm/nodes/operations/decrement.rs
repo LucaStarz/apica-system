@@ -4,11 +4,11 @@ use crate::vm::evaluator::Evaluator;
 use crate::vm::nodes::node::NodeTrait;
 
 pub struct NodeDecrement {
-    id: u64,
+    id: u32,
 }
 
 impl NodeDecrement {
-    pub fn new(id: u64) -> NodeDecrement {
+    pub fn new(id: u32) -> NodeDecrement {
         NodeDecrement { id }
     }
 }
