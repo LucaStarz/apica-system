@@ -64,6 +64,34 @@ pub fn read_u64(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemComm
     }
 }
 
+pub fn read_f32(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<f32> {
+    let mut buffer = [0u8; 4];
+    match file.read_exact(&mut buffer) {
+        Ok(_) => Some(f32::from_le_bytes(buffer)),
+        Err(_) => {
+            sender.send_event(VMToSystemCommand::Log(
+                errors::RDR_ERROR_READ_F32.into(),
+                constants::COLOR_ERROR
+            )).unwrap_or(());
+            None
+        }
+    }
+}
+
+pub fn read_f64(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<f64> {
+    let mut buffer = [0u8; 8];
+    match file.read_exact(&mut buffer) {
+        Ok(_) => Some(f64::from_le_bytes(buffer)),
+        Err(_) => {
+            sender.send_event(VMToSystemCommand::Log(
+                errors::RDR_ERROR_READ_F64.into(),
+                constants::COLOR_ERROR
+            )).unwrap_or(());
+            None
+        }
+    }
+}
+
 pub fn read_string(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<String> {
     let mut string = Vec::new();
     let mut byte = [0u8; 1];

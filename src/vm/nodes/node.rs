@@ -1,5 +1,5 @@
 use apica_common::elements::element::Element;
-use crate::vm::evaluator::Evaluator;
+use crate::vm::evaluator::evaluator::Evaluator;
 use crate::vm::nodes::blank_return::NodeBlankReturn;
 use crate::vm::nodes::break_::NodeBreak;
 use crate::vm::nodes::builtin_func_call::NodeBuiltinFunctionCall;
@@ -12,6 +12,7 @@ use crate::vm::nodes::if_else::NodeIfElse;
 use crate::vm::nodes::literal::NodeLiteral;
 use crate::vm::nodes::no_op::NodeNoOperation;
 use crate::vm::nodes::operations::add::NodeAddition;
+use crate::vm::nodes::operations::assign::NodeAssignation;
 use crate::vm::nodes::operations::bitwise_not::NodeBitwiseNot;
 use crate::vm::nodes::operations::convert::NodeConversion;
 use crate::vm::nodes::operations::decrement::NodeDecrement;
@@ -39,6 +40,7 @@ pub trait NodeTrait {
 
 pub enum Node {
     Add(NodeAddition),
+    Assign(NodeAssignation),
     BitwiseNot(NodeBitwiseNot),
     BlankReturn(NodeBlankReturn),
     Break(NodeBreak),
@@ -73,6 +75,7 @@ impl NodeTrait for Node {
     fn evaluate(&self, evaluator: &mut Evaluator) -> Element {
         match self {
             Node::Add(n) => n.evaluate(evaluator),
+            Node::Assign(n) => n.evaluate(evaluator),
             Node::BitwiseNot(n) => n.evaluate(evaluator),
             Node::BlankReturn(n) => n.evaluate(evaluator),
             Node::Break(n) => n.evaluate(evaluator),
@@ -108,6 +111,7 @@ impl NodeTrait for Node {
     fn show(&self, indent: &mut String) {
         match self {
             Node::Add(n) => n.show(indent),
+            Node::Assign(n) => n.show(indent),
             Node::BitwiseNot(n) => n.show(indent),
             Node::BlankReturn(n) => n.show(indent),
             Node::Break(n) => n.show(indent),

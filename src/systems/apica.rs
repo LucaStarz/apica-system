@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -8,51 +7,78 @@ use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{Window, WindowId};
 use crate::systems::inputs::InputsSystem;
 use crate::systems::logger::LoggerSystem;
+use crate::systems::renderer::renderer::RendererSystem;
+use crate::systems::spritesheets::SpritesheetsSystem;
 use crate::utils::commands::{SystemToVMCommand, VMToSystemCommand};
-use crate::utils::status::ApicaStatus;
+use crate::utils::status::SystemApicaStatus;
 
 pub struct ApicaSystem {
-    apica_status: Arc<AtomicU8>,
+    apica_status: SystemApicaStatus,
     sender: Sender<SystemToVMCommand>,
 
     logger: LoggerSystem,
-    window: Option<Window>,
+    window: Option<Arc<Window>>,
     inputs: InputsSystem,
+    renderer: Option<RendererSystem>,
+    spritesheets: SpritesheetsSystem,
 }
 
 impl ApicaSystem {
-    pub fn new(apica_status: Arc<AtomicU8>, sender: Sender<SystemToVMCommand>) -> ApicaSystem {
+    pub fn new(apica_status: SystemApicaStatus, sender: Sender<SystemToVMCommand>) -> ApicaSystem {
         ApicaSystem {
-            apica_status, sender,
+            apica_status,
+            sender,
             
-            logger: LoggerSystem::new(), window: None, inputs: InputsSystem::new(),
+            logger: LoggerSystem::new(),
+            window: None,
+            inputs: InputsSystem::new(),
+            renderer: None,
+            spritesheets: SpritesheetsSystem::new(),
         }
     }
     
     pub fn clear_all(&mut self) {
         self.logger.close_log_file();
+        self.spritesheets.clear();
+
         self.sender.send(SystemToVMCommand::LoadNextApp).unwrap_or(());
     }
 
-    fn is_system_running(&self) -> bool {
-        let current_status = ApicaStatus::from_bits_truncate(self.apica_status.load(Ordering::Relaxed));
-        current_status.contains(ApicaStatus::SYS_RUNNING)
+    pub fn handle_frame_finished(&mut self) {
+        self.inputs.send_data(&self.sender);
+        if let Some(renderer) = self.renderer.as_mut() {
+            let sprites = self.spritesheets.sprites();
+            renderer.draw_sprites(self.spritesheets.spritesheets(), sprites);
+        }
     }
 }
 
 impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
-        let window = match event_loop.create_window(Window::default_attributes()) {
+        let window = Arc::new(match event_loop.create_window(Window::default_attributes()) {
             Ok(window) => window,
             Err(_) => return,
+        });
+
+        let renderer = match pollster::block_on(RendererSystem::new(window.clone())) {
+            Some(renderer) => renderer,
+            None => {
+                self.logger.system_logn_error(String::from("Failed to create a renderer"));
+                self.apica_status.set_finished();
+                return;
+            },
         };
 
         self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.apica_status.set_vm_running();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: VMToSystemCommand) {
         match event {
+            VMToSystemCommand::MainMenuLoadingFailed => self.apica_status.set_finished(),
+            
             VMToSystemCommand::SetTitle(title) => if let Some(window) = &self.window {
                 window.set_title(&title);
             },
@@ -70,13 +96,18 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
                 self.logger.close_log_file()
             },
 
-            VMToSystemCommand::FrameFinished => {
-                self.inputs.send_data(&self.sender);
+            VMToSystemCommand::FrameFinished => self.handle_frame_finished(),
+
+            VMToSystemCommand::LoadSpritesheet(name, image, sprite_width, sprite_height, is_linear) => if let Some(renderer) = &self.renderer {
+                self.spritesheets.load_spritesheet(renderer, name, image, sprite_width, sprite_height, is_linear);
             },
+
+            VMToSystemCommand::UnloadSpritesheet(name) => self.spritesheets.unload_spritesheet(name),
+            VMToSystemCommand::DrawSpriteAt(spritesheet, frame, x, y) => self.spritesheets.draw_sprite_at(spritesheet, frame, x, y),
         }
 
         // Check if System is still running
-        if !self.is_system_running() {
+        if !self.apica_status.is_system_running() {
             event_loop.exit();
             return;
         }
@@ -86,6 +117,10 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
         match event {
             WindowEvent::CloseRequested => self.sender.send(SystemToVMCommand::QuitCurrentApp).unwrap_or(()),
             WindowEvent::ModifiersChanged(modifiers) => self.inputs.handle_modifiers(modifiers),
+
+            WindowEvent::Resized(size) => if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize(size.width, size.height);
+            },
 
             WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {
                 if event.physical_key == KeyCode::Escape && !event.repeat && self.inputs.modifiers().contains(ModifiersState::CONTROL) {
@@ -103,7 +138,7 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
         }
 
         // Check if System is still running
-        if !self.is_system_running() {
+        if !self.apica_status.is_system_running() {
             event_loop.exit();
             return;
         }
@@ -111,7 +146,7 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Check if System is still running
-        if !self.is_system_running() {
+        if !self.apica_status.is_system_running() {
             event_loop.exit();
             return;
         }

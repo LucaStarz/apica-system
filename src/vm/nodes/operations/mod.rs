@@ -12,3 +12,4 @@ pub mod less_equals;
 pub mod greater_equals;
 pub mod convert;
 pub mod bitwise_not;
+pub mod assign;

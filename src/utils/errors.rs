@@ -11,6 +11,8 @@ pub const RDR_ERROR_READ_U8: &str = "Failed to read a 8-bit word";
 pub const RDR_ERROR_READ_U16: &str = "Failed to read a 16-bit word";
 pub const RDR_ERROR_READ_U32: &str = "Failed to read a 32-bit word";
 pub const RDR_ERROR_READ_U64: &str = "Failed to read a 64-bit word";
+pub const RDR_ERROR_READ_F32: &str = "Failed to read a 32-bit floating-word";
+pub const RDR_ERROR_READ_F64: &str = "Failed to read a 64-bit floating-word";
 pub const RDR_ERROR_READ_STRING: &str = "Failed to read a string";
 pub const RDR_ERROR_READ_BYTECODE: &str = "Failed to read an Apica Bytecode";
 pub const RDR_ERROR_READ_ENTRYPOINT_BYTECODE: &str = "Failed to read an Apica Entrypoint Bytecode";
@@ -30,8 +32,9 @@ pub const EVL_ERROR_UNKNOWN_UNARY_OPERATOR: &str = "An unknown unary operator by
 
 // Error names
 pub const ARGUMENT_ERROR: &str = "ArgumentsError";
+pub const PATH_ERROR: &str = "PathError";
 
-pub fn too_few_arguments(expected: u64, passed: u64) -> Element {
+pub fn too_few_arguments(expected: usize, passed: usize) -> Element {
     Element::new(
         ElementModifier::ERROR,
         Value::StackTrace(Box::new(ValueStackTrace::with_details(
@@ -41,7 +44,7 @@ pub fn too_few_arguments(expected: u64, passed: u64) -> Element {
     )
 }
 
-pub fn too_many_arguments(expected: u64, passed: u64) -> Element {
+pub fn too_many_arguments(expected: usize, passed: usize) -> Element {
     Element::new(
         ElementModifier::ERROR,
         Value::StackTrace(Box::new(ValueStackTrace::with_details(

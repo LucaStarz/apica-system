@@ -1,5 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use apica_common::bytecodes::entrypoint::ApicaEntrypointBytecode;
 use apica_common::bytecodes::specification::ApicaSpecificationBytecode;
 use apica_common::elements::element::Element;
@@ -9,12 +7,11 @@ use bitflags::bitflags;
 use winit::event_loop::EventLoopProxy;
 use crate::utils::commands::VMToSystemCommand;
 use crate::utils::{constants, errors};
-use crate::utils::inputs::InputsMessage;
-use crate::utils::status::ApicaStatus;
-use crate::vm::inputs::InputsSnapshot;
+use crate::utils::status::VMApicaStatus;
 use crate::vm::nodes::node::NodeTrait;
 use crate::vm::reader::BytecodeReader;
 use crate::vm::rights::VMRights;
+use crate::vm::snapshot::snapshot::SnapshotSystem;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,43 +23,49 @@ bitflags! {
 
 pub struct Evaluator {
     sender: EventLoopProxy<VMToSystemCommand>,
-    apica_status: Arc<AtomicU8>,
+    apica_status: VMApicaStatus,
 
     pub modifier: EvaluationModifier,
     entry: Option<ApicaEntrypointBytecode>,
     rights: VMRights,
 
     elements: Vec<Option<Element>>,
-    inputs: InputsSnapshot,
+    snapshots: SnapshotSystem,
+
     next_app: Option<String>,
+    app_path: String,
+
+    delta_time: f64,
 }
 
 impl Evaluator {
-    pub fn new(sender: EventLoopProxy<VMToSystemCommand>, apica_status: Arc<AtomicU8>) -> Evaluator {
+    pub fn new(sender: EventLoopProxy<VMToSystemCommand>, apica_status: VMApicaStatus) -> Evaluator {
         Evaluator {
             sender, apica_status,
 
             modifier: EvaluationModifier::NONE, entry: None, rights: VMRights::NONE,
-            elements: Vec::new(), inputs: InputsSnapshot::new(), next_app: None,
+            elements: Vec::new(), snapshots: SnapshotSystem::new(),
+
+            next_app: None, app_path: String::new(),
+
+            delta_time: 0.0,
         }
     }
-
-    pub fn set_inputs(&mut self, inputs: InputsMessage) {
-        self.inputs.set_data(inputs);
+    
+    pub fn is_vm_running(&self) -> bool {
+        self.apica_status.is_vm_running()
     }
     
-    pub fn inputs(&self) -> &InputsSnapshot {
-        &self.inputs
-    }
-
-    pub fn is_running(&self) -> bool {
-        let current_status = ApicaStatus::from_bits_truncate(self.apica_status.load(Ordering::Relaxed));
-        current_status.contains(ApicaStatus::VM_RUNNING)
-    }
-
     pub fn is_system_running(&self) -> bool {
-        let current_status = ApicaStatus::from_bits_truncate(self.apica_status.load(Ordering::Relaxed));
-        current_status.contains(ApicaStatus::SYS_RUNNING)
+        self.apica_status.is_system_running()
+    }
+    
+    pub fn snapshots(&self) -> &SnapshotSystem {
+        &self.snapshots
+    }
+
+    pub fn mut_snapshots(&mut self) -> &mut SnapshotSystem {
+        &mut self.snapshots
     }
 
     pub fn set_element(&mut self, id: u32, element: Element) {
@@ -113,6 +116,18 @@ impl Evaluator {
         &self.sender
     }
 
+    pub fn app_path(&self) -> &str {
+        &self.app_path
+    }
+
+    pub fn set_delta_time(&mut self, delta_time: f64) {
+        self.delta_time = delta_time;
+    }
+
+    pub fn delta_time(&self) -> f64 {
+        self.delta_time
+    }
+
     pub fn quit(&mut self) {
         self.entry = Some(ApicaEntrypointBytecode::Quit);
     }
@@ -141,7 +156,7 @@ impl Evaluator {
             }
 
             self.entry = Some(ApicaEntrypointBytecode::Init);
-            self.apica_status.fetch_or(ApicaStatus::VM_RUNNING.bits(), Ordering::Relaxed);
+            self.apica_status.set_vm_running();
             true
         } else {
             false
@@ -198,7 +213,7 @@ impl Evaluator {
 
             if entry == ApicaEntrypointBytecode::Init {
                 self.entry = Some(ApicaEntrypointBytecode::Update);
-            } else if entry == ApicaEntrypointBytecode::Quit || !self.is_running() {
+            } else if entry == ApicaEntrypointBytecode::Quit || !self.apica_status.is_vm_running() {
                 self.entry = None;
                 self.sender.send_event(VMToSystemCommand::ClearAll).unwrap_or(());
             }
@@ -206,27 +221,30 @@ impl Evaluator {
     }
 
     pub fn read_next_app(&mut self, reader: &mut BytecodeReader) {
+        self.snapshots.clear();
+        
         if self.next_app.is_some() {
             let app_name = self.next_app.take().unwrap();
             if app_name == constants::MAIN_MENU_APP_NAME {
                 self.read_next_app(reader);
             } else {
-                println!("Reading next app {}", &app_name);
                 if self.read_app(reader, &app_name) {
                     self.apply_specifications(&app_name, &reader);
                 }
 
                 self.rights = VMRights::APP | VMRights::MOD;
+                self.app_path = format!("{}/{}", constants::APPLICATION_DIR, app_name);
             }
         } else {
             if self.rights.contains(VMRights::MAIN_MENU) {
-                self.apica_status.store(ApicaStatus::NONE.bits(), Ordering::Relaxed);
+                self.sender.send_event(VMToSystemCommand::MainMenuLoadingFailed).unwrap_or(());
             } else {
                 if self.read_app(reader, constants::MAIN_MENU_APP_NAME) {
                     self.apply_specifications(&constants::MAIN_MENU_APP_NAME, reader);
                 }
 
                 self.rights = VMRights::MAIN_MENU | VMRights::APP | VMRights::MOD;
+                self.app_path = format!("{}/{}", constants::APPLICATION_DIR, constants::MAIN_MENU_APP_NAME);
             }
         }
     }

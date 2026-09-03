@@ -24,12 +24,15 @@ use apica_common::values::u32::ValueU32;
 use apica_common::values::u64::ValueU64;
 use apica_common::values::value::Value;
 use std::collections::HashMap;
+use apica_common::values::f32::ValueF32;
+use apica_common::values::f64::ValueF64;
 use winit::event_loop::EventLoopProxy;
 use crate::vm::nodes::for_::NodeFor;
 use crate::vm::nodes::no_op::NodeNoOperation;
 #[cfg(debug_assertions)]
 use crate::vm::nodes::node::NodeTrait;
 use crate::vm::nodes::operations::add::NodeAddition;
+use crate::vm::nodes::operations::assign::NodeAssignation;
 use crate::vm::nodes::operations::bitwise_not::NodeBitwiseNot;
 use crate::vm::nodes::operations::convert::NodeConversion;
 use crate::vm::nodes::operations::decrement::NodeDecrement;
@@ -155,10 +158,15 @@ impl BytecodeReader {
             ApicaBytecode::LessThan | ApicaBytecode::LessOrEquals | ApicaBytecode::GreaterThan  | ApicaBytecode::GreaterOrEquals |
             ApicaBytecode::As
                 => self.read_node_binary_op(file, sender, bytecode),
+
             ApicaBytecode::Not | ApicaBytecode::BitwiseNot 
                 => self.read_node_unary_op(file, sender, bytecode),
+
             ApicaBytecode::Increment | ApicaBytecode::LeftIncrement | ApicaBytecode::Decrement | ApicaBytecode::LeftDecrement
                 => self.read_node_unary_op_id(file, sender, bytecode),
+
+            ApicaBytecode::Assign
+                => self.read_node_binary_op_id(file, sender, bytecode),
 
             ApicaBytecode::BlankReturn => Some(Node::BlankReturn(NodeBlankReturn::new())),
             ApicaBytecode::Break => Some(Node::Break(NodeBreak::new())),
@@ -218,6 +226,35 @@ impl BytecodeReader {
             ApicaBytecode::GreaterOrEquals => Some(Node::GreaterEquals(NodeGreaterEquals::new(Box::new(left_operand), Box::new(right_operand)))),
             
             ApicaBytecode::As => Some(Node::Convert(NodeConversion::new(Box::new(left_operand), Box::new(right_operand)))),
+
+            _ => {
+                sender.send_event(VMToSystemCommand::Log(
+                    format!("{}: `{:?}`", errors::EVL_ERROR_UNKNOWN_BINARY_OPERATOR, op_bytecode),
+                    constants::COLOR_ERROR
+                )).unwrap_or(());
+                None
+            },
+        }
+    }
+
+    fn read_node_binary_op_id(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, op_bytecode: ApicaBytecode) -> Option<Node> {
+        let left = match read::read_u32(file, sender) {
+            Some(left) => left,
+            None => return None,
+        };
+
+        let right_bytecode = match read::read_bytecode(file, sender) {
+            Some(right_bytecode) => right_bytecode,
+            None => return None,
+        };
+
+        let right = match self.read_node(file, sender, right_bytecode) {
+            Some(right) => right,
+            None => return None,
+        };
+
+        match op_bytecode {
+            ApicaBytecode::Assign => Some(Node::Assign(NodeAssignation::new(left, Box::new(right)))),
 
             _ => {
                 sender.send_event(VMToSystemCommand::Log(
@@ -345,6 +382,20 @@ impl BytecodeReader {
             ApicaTypeBytecode::U64 => match read::read_u64(file, sender) {
                 Some(value) => Some(Node::Literal(NodeLiteral::new(
                     Value::U64(ValueU64::with_value(value)),
+                ))),
+                None => None,
+            },
+            
+            ApicaTypeBytecode::F32 => match read::read_f32(file, sender) { 
+                Some(value) => Some(Node::Literal(NodeLiteral::new(
+                    Value::F32(ValueF32::with_value(value)),
+                ))),
+                None => None,
+            },
+            
+            ApicaTypeBytecode::F64 => match read::read_f64(file, sender) { 
+                Some(value) => Some(Node::Literal(NodeLiteral::new(
+                    Value::F64(ValueF64::with_value(value)),
                 ))),
                 None => None,
             },

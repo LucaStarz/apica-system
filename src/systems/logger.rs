@@ -31,12 +31,6 @@ impl LoggerSystem {
         }
     }
 
-    pub fn system_logn_success(&mut self, message: String) {
-        if let Some(log_file) = &mut self.log_file {
-            log_file.write_all(format!("\x1b[32mSYS-SUCCESS: {}\x1b[0m\n", message).as_bytes()).unwrap_or(());
-        }
-    }
-
     pub fn log(&mut self, message: String, coloration: &str) {
         if let Some(log_file) = &mut self.log_file {
             log_file.write_all(format!("{}{}\x1b[0m", coloration, message).as_bytes()).unwrap_or(());

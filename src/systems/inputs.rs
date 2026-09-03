@@ -15,7 +15,9 @@ impl InputsSystem {
     }
 
     pub fn send_data(&self, sender: &Sender<SystemToVMCommand>) {
-        sender.send(SystemToVMCommand::NewInputs(self.data.clone())).unwrap_or(());
+        sender.send(SystemToVMCommand::NewInputs(
+            Box::new(self.data.clone())
+        )).unwrap_or(());
     }
 
     pub fn handle_modifiers(&mut self, modifiers: Modifiers) {

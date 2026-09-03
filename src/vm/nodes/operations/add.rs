@@ -1,5 +1,5 @@
 use apica_common::elements::element::Element;
-use crate::vm::evaluator::Evaluator;
+use crate::vm::evaluator::evaluator::Evaluator;
 use crate::vm::nodes::node::{Node, NodeTrait};
 
 pub struct NodeAddition {

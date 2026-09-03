@@ -21,7 +21,7 @@ impl InputsSnapshot {
         }
     }
 
-    pub fn set_data(&mut self, data: InputsMessage) {
+    pub fn set_data(&mut self, data: Box<InputsMessage>) {
         self.keys_modifier = data.keys_modifier;
         for i in 0..KEYS_LENGTH {
             self.keys[i] = match (data.keys[i], self.keys[i]) {
