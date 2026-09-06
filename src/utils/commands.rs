@@ -31,6 +31,21 @@ pub enum VMToSystemCommand {
 
     /// Requests the system to draw a sprite at a position (spritesheet: String, frame: u32, x: f32, y: f32)
     DrawSpriteAt(String, u32, f32, f32),
+    
+    /// Requests the system to change the Clear Color of the renderer (color: wgpu::Color)
+    SetClearColor(wgpu::Color),
+    
+    /// Requests the system to change the size of the window (width: u32, height: u32)
+    SetWindowSize(u32, u32),
+
+    /// Requests the system to load a font file (name: String, path: String)
+    LoadFont(String, String),
+
+    /// Requests the system to unload a font file (name: String)
+    UnloadFont(String),
+
+    /// Requests the system to display a text at a specific position (font: String, text: String, size: f32, x: f32, y: f32)
+    DisplayTextAt(String, String, f32, f32, f32),
 }
 
 pub enum SystemToVMCommand {

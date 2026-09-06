@@ -33,6 +33,7 @@ pub const EVL_ERROR_UNKNOWN_UNARY_OPERATOR: &str = "An unknown unary operator by
 // Error names
 pub const ARGUMENT_ERROR: &str = "ArgumentsError";
 pub const PATH_ERROR: &str = "PathError";
+pub const DATE_TIME_ERROR: &str = "DateTimeError";
 
 pub fn too_few_arguments(expected: usize, passed: usize) -> Element {
     Element::new(

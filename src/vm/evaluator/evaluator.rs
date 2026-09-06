@@ -8,6 +8,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::utils::commands::VMToSystemCommand;
 use crate::utils::{constants, errors};
 use crate::utils::status::VMApicaStatus;
+use crate::vm::evaluator::configs::ConfigsManager;
 use crate::vm::nodes::node::NodeTrait;
 use crate::vm::reader::BytecodeReader;
 use crate::vm::rights::VMRights;
@@ -35,6 +36,7 @@ pub struct Evaluator {
     next_app: Option<String>,
     app_path: String,
 
+    configs: ConfigsManager,
     delta_time: f64,
 }
 
@@ -48,7 +50,7 @@ impl Evaluator {
 
             next_app: None, app_path: String::new(),
 
-            delta_time: 0.0,
+            configs: ConfigsManager::new(), delta_time: 0.0,
         }
     }
     
@@ -66,6 +68,14 @@ impl Evaluator {
 
     pub fn mut_snapshots(&mut self) -> &mut SnapshotSystem {
         &mut self.snapshots
+    }
+    
+    pub fn configs(&self) -> &ConfigsManager {
+        &self.configs
+    }
+    
+    pub fn mut_configs(&mut self) -> &mut ConfigsManager {
+        &mut self.configs
     }
 
     pub fn set_element(&mut self, id: u32, element: Element) {
@@ -149,10 +159,24 @@ impl Evaluator {
                 self.sender.send_event(VMToSystemCommand::SetTitle(name.to_string())).unwrap_or(());
             }
 
-            if let Some(logger_activation) = reader.specification(&ApicaSpecificationBytecode::LoggerActivation)
-                && let Value::Bool(activation) = logger_activation && let Some(activation_val) = activation.value()
-                && !activation_val {
-                self.sender.send_event(VMToSystemCommand::EnableLoggerFor(String::new(), false)).unwrap_or(());
+            let width = if let Some(width_spec) = reader.specification(&ApicaSpecificationBytecode::WindowWidth)
+                && let Value::U32(width_val) = width_spec && let Some(width_val) = width_val.value() {
+                width_val
+            } else { 0 };
+
+            let height = if let Some(height_spec) = reader.specification(&ApicaSpecificationBytecode::WindowHeight)
+                && let Value::U32(height_val) = height_spec && let Some(height_val) = height_val.value() {
+                height_val
+            } else { 0 };
+
+            self.sender.send_event(VMToSystemCommand::SetWindowSize(width, height)).unwrap_or(());
+
+            if self.configs.logger() {
+                if let Some(logger_activation) = reader.specification(&ApicaSpecificationBytecode::LoggerActivation)
+                    && let Value::Bool(activation) = logger_activation && let Some(activation_val) = activation.value()
+                    && !activation_val {
+                    self.sender.send_event(VMToSystemCommand::EnableLoggerFor(String::new(), false)).unwrap_or(());
+                }
             }
 
             self.entry = Some(ApicaEntrypointBytecode::Init);
@@ -250,10 +274,12 @@ impl Evaluator {
     }
 
     fn read_app(&mut self, reader: &mut BytecodeReader, app_name: &str) -> bool {
-        self.sender.send_event(VMToSystemCommand::EnableLoggerFor(
-            app_name.to_string(),
-            true
-        )).unwrap_or(());
+        if self.configs.logger() {
+            self.sender.send_event(VMToSystemCommand::EnableLoggerFor(
+                app_name.to_string(),
+                true
+            )).unwrap_or(());
+        }
 
         if !reader.read_app(app_name, &self.sender) {
             self.sender.send_event(VMToSystemCommand::ClearAll).unwrap_or(());

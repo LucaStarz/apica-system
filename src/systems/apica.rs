@@ -5,8 +5,10 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{Window, WindowId};
+use crate::systems::fonts::FontsSystem;
 use crate::systems::inputs::InputsSystem;
 use crate::systems::logger::LoggerSystem;
+use crate::systems::renderer::draw_info::DrawInfo;
 use crate::systems::renderer::renderer::RendererSystem;
 use crate::systems::spritesheets::SpritesheetsSystem;
 use crate::utils::commands::{SystemToVMCommand, VMToSystemCommand};
@@ -19,8 +21,10 @@ pub struct ApicaSystem {
     logger: LoggerSystem,
     window: Option<Arc<Window>>,
     inputs: InputsSystem,
+
     renderer: Option<RendererSystem>,
     spritesheets: SpritesheetsSystem,
+    fonts: Option<FontsSystem>,
 }
 
 impl ApicaSystem {
@@ -32,14 +36,19 @@ impl ApicaSystem {
             logger: LoggerSystem::new(),
             window: None,
             inputs: InputsSystem::new(),
+
             renderer: None,
             spritesheets: SpritesheetsSystem::new(),
+            fonts: None,
         }
     }
     
     pub fn clear_all(&mut self) {
         self.logger.close_log_file();
         self.spritesheets.clear();
+        if let Some(fonts) = &mut self.fonts {
+            fonts.clear();
+        }
 
         self.sender.send(SystemToVMCommand::LoadNextApp).unwrap_or(());
     }
@@ -47,8 +56,18 @@ impl ApicaSystem {
     pub fn handle_frame_finished(&mut self) {
         self.inputs.send_data(&self.sender);
         if let Some(renderer) = self.renderer.as_mut() {
+            let mut draw_info = match DrawInfo::new(renderer) {
+                Ok(draw_info) => draw_info,
+                Err(_) => return,
+            };
+            
             let sprites = self.spritesheets.sprites();
-            renderer.draw_sprites(self.spritesheets.spritesheets(), sprites);
+            renderer.draw_sprites(&mut draw_info, self.spritesheets.spritesheets(), sprites);
+            if let Some(fonts) = &mut self.fonts {
+                renderer.draw_texts(&mut draw_info, fonts);
+            }
+            
+            renderer.submit(draw_info);
         }
     }
 }
@@ -62,7 +81,10 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
         });
 
         let renderer = match pollster::block_on(RendererSystem::new(window.clone())) {
-            Some(renderer) => renderer,
+            Some(renderer) => {
+                self.fonts = Some(FontsSystem::new(&renderer));
+                renderer
+            },
             None => {
                 self.logger.system_logn_error(String::from("Failed to create a renderer"));
                 self.apica_status.set_finished();
@@ -104,6 +126,30 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
 
             VMToSystemCommand::UnloadSpritesheet(name) => self.spritesheets.unload_spritesheet(name),
             VMToSystemCommand::DrawSpriteAt(spritesheet, frame, x, y) => self.spritesheets.draw_sprite_at(spritesheet, frame, x, y),
+
+            VMToSystemCommand::SetClearColor(color) => if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_clear_color(color);
+            },
+
+            VMToSystemCommand::SetWindowSize(width, height) => {
+                if let Some(window) = &self.window {
+                    let width = if width > 0 { width } else { window.inner_size().width };
+                    let height = if height > 0 { height } else { window.inner_size().height };
+                    let _ = window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
+                }
+            },
+            
+            VMToSystemCommand::LoadFont(name, path) => if let Some(fonts) = &mut self.fonts {
+                fonts.load_font(&mut self.logger, name, path);  
+            },
+            
+            VMToSystemCommand::UnloadFont(name) => if let Some(fonts) = &mut self.fonts {
+                fonts.unload_font(name);
+            },
+            
+            VMToSystemCommand::DisplayTextAt(font, text, size, x, y) => if let Some(fonts) = &mut self.fonts {
+                fonts.display_text_at(font, text, size, x, y);
+            },
         }
 
         // Check if System is still running
@@ -118,8 +164,11 @@ impl ApplicationHandler<VMToSystemCommand> for ApicaSystem {
             WindowEvent::CloseRequested => self.sender.send(SystemToVMCommand::QuitCurrentApp).unwrap_or(()),
             WindowEvent::ModifiersChanged(modifiers) => self.inputs.handle_modifiers(modifiers),
 
-            WindowEvent::Resized(size) => if let Some(renderer) = self.renderer.as_mut() {
+            WindowEvent::Resized(size) => if let Some(renderer) = &mut self.renderer {
                 renderer.resize(size.width, size.height);
+                if let Some(fonts) = &mut self.fonts {
+                    fonts.resize(renderer, size.width, size.height);
+                }
             },
 
             WindowEvent::KeyboardInput { device_id: _, event, is_synthetic: _ } => {

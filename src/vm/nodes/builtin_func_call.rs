@@ -1,6 +1,6 @@
 use crate::utils::constants;
 use crate::vm::evaluator::evaluator::Evaluator;
-use crate::vm::evaluator::builtin_function_evaluation::{evaluate_draw_sprite_at, evaluate_get_delta_time, evaluate_get_spritesheet_columns, evaluate_get_spritesheet_frames, evaluate_get_spritesheet_rows, evaluate_is_key, evaluate_load_app, evaluate_load_spritesheet, evaluate_log, evaluate_quit_app, evaluate_set_resizable, evaluate_set_title, evaluate_unload_spritesheet, return_and_add_trace};
+use crate::vm::evaluator::builtin_function_evaluation::{evaluate_display_text_at, evaluate_draw_sprite_at, evaluate_get_actual_formatted_datetime, evaluate_get_actual_milli_timestamp, evaluate_get_delta_time, evaluate_get_formatted_datetime, evaluate_get_spritesheet_columns, evaluate_get_spritesheet_frames, evaluate_get_spritesheet_rows, evaluate_get_system_language, evaluate_is_key, evaluate_load_app, evaluate_load_font, evaluate_load_spritesheet, evaluate_log, evaluate_quit_app, evaluate_set_clear_color, evaluate_set_resizable, evaluate_set_system_language, evaluate_set_title, evaluate_set_window_size, evaluate_unload_font, evaluate_unload_spritesheet, return_and_add_trace};
 use crate::vm::snapshot::inputs::KeyState;
 use crate::vm::nodes::node::{Node, NodeTrait};
 use apica_common::bytecodes::builtin_function::ApicaBuiltinFunctionBytecode;
@@ -53,6 +53,21 @@ impl NodeTrait for NodeBuiltinFunctionCall {
             ApicaBuiltinFunctionBytecode::GetSpritesheet2DColumns => evaluate_get_spritesheet_columns(parameters, evaluator),
             ApicaBuiltinFunctionBytecode::GetSpritesheet2DRows => evaluate_get_spritesheet_rows(parameters, evaluator),
             ApicaBuiltinFunctionBytecode::GetSpritesheet2DFrames => evaluate_get_spritesheet_frames(parameters, evaluator),
+            
+            ApicaBuiltinFunctionBytecode::SetClearColor => evaluate_set_clear_color(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::SetWindowSize => evaluate_set_window_size(parameters, evaluator),
+            
+            ApicaBuiltinFunctionBytecode::SetSystemLanguage => evaluate_set_system_language(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::GetSystemLanguage => evaluate_get_system_language(parameters, evaluator),
+
+            ApicaBuiltinFunctionBytecode::GetFormattedDateTime => evaluate_get_formatted_datetime(parameters),
+            ApicaBuiltinFunctionBytecode::GetActualFormattedDateTime => evaluate_get_actual_formatted_datetime(parameters),
+
+            ApicaBuiltinFunctionBytecode::LoadFont => evaluate_load_font(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::UnloadFont => evaluate_unload_font(parameters, evaluator),
+            ApicaBuiltinFunctionBytecode::DisplayTextAt => evaluate_display_text_at(parameters, evaluator),
+            
+            ApicaBuiltinFunctionBytecode::GetActualMilliTimestamp => evaluate_get_actual_milli_timestamp(parameters),
         };
 
         if result.is_error_or_control() {

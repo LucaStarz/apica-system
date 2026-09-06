@@ -13,3 +13,8 @@ pub mod greater_equals;
 pub mod convert;
 pub mod bitwise_not;
 pub mod assign;
+pub mod bitwise_or;
+pub mod bitwise_xor;
+pub mod bitwise_and;
+pub mod equals;
+pub mod not_equals;

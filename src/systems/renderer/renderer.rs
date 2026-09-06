@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use wgpu::SurfaceColorSpace;
+use crate::systems::fonts::FontsSystem;
+use crate::systems::renderer::draw_info::DrawInfo;
 use crate::systems::renderer::screen_uniform::ScreenUniform2D;
 use crate::systems::renderer::sprite_instance::SpriteInstance2D;
 use crate::systems::renderer::vertex::Vertex2D;
@@ -20,6 +22,8 @@ pub struct RendererSystem {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+
+    clear_color: wgpu::Color,
 }
 
 
@@ -245,15 +249,29 @@ impl RendererSystem {
             texture_bind_group_layout,
             vertex_buffer,
             index_buffer,
+
+            clear_color: wgpu::Color::BLACK,
         })
     }
 
-    pub fn device(&self, ) -> &wgpu::Device {
+    pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    pub fn queue(&self, ) -> &wgpu::Queue {
+    pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    pub fn config(&self) -> &wgpu::SurfaceConfiguration {
+        &self.config
+    }
+
+    pub fn surface(&self) -> &wgpu::Surface<'_> {
+        &self.surface
+    }
+
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.config.format
     }
 
     pub fn resize(&mut self, width: u32, height: u32, ) {
@@ -277,37 +295,20 @@ impl RendererSystem {
         );
     }
 
-    pub fn draw_sprites(&mut self, spritesheets: &HashMap<String, Spritesheet>, sprites: Vec<DrawSprite>) {
-        if sprites.is_empty() { return; }
+    pub fn set_clear_color(&mut self, color: wgpu::Color) {
+        self.clear_color = color;
+    }
 
-        let output = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation
-                => return,
-
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-        };
-
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Sprite Render Encoder"),
-        });
-
+    pub fn draw_sprites(&mut self, draw_info: &mut DrawInfo, spritesheets: &HashMap<String, Spritesheet>, sprites: Vec<DrawSprite>) {
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut render_pass = draw_info.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Sprite Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &draw_info.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(
-                            wgpu::Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0, }
-                        ),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -394,8 +395,38 @@ impl RendererSystem {
                 start = end;
             }
         }
+    }
 
-        self.queue.submit(Some(encoder.finish()));
-        self.queue.present(output);
+    pub fn draw_texts(&mut self, draw_info: &mut DrawInfo, fonts: &mut FontsSystem) {
+        if !fonts.prepare(self) { return; }
+
+        let mut render_pass = draw_info.encoder.begin_render_pass(
+            &wgpu::RenderPassDescriptor {
+                label: Some("Text Render Pass"),
+                color_attachments: &[Some(
+                    wgpu::RenderPassColorAttachment {
+                        view: &draw_info.view,
+                        depth_slice: None,
+                        resolve_target: None,
+
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    },
+                )],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                ..Default::default()
+            }
+        );
+
+        fonts.render(&mut render_pass);
+    }
+
+    pub fn submit(&self, draw_info: DrawInfo) {
+        self.queue.submit(Some(draw_info.encoder.finish()));
+        self.queue.present(draw_info.output);
     }
 }

@@ -1,34 +1,18 @@
 use crate::utils::commands::VMToSystemCommand;
 use crate::utils::{constants, errors};
-use crate::vm::nodes::blank_return::NodeBlankReturn;
-use crate::vm::nodes::break_::NodeBreak;
 use crate::vm::nodes::builtin_func_call::NodeBuiltinFunctionCall;
 use crate::vm::nodes::compound::NodeCompound;
 use crate::vm::nodes::const_decl::NodeConstantDeclaration;
-use crate::vm::nodes::continue_::NodeContinue;
-use crate::vm::nodes::if_::NodeIf;
-use crate::vm::nodes::if_else::NodeIfElse;
+use crate::vm::nodes::control_flow::blank_return::NodeBlankReturn;
+use crate::vm::nodes::control_flow::break_::NodeBreak;
+use crate::vm::nodes::control_flow::continue_::NodeContinue;
+use crate::vm::nodes::control_flow::for_::NodeFor;
+use crate::vm::nodes::control_flow::if_::NodeIf;
+use crate::vm::nodes::control_flow::if_else::NodeIfElse;
+use crate::vm::nodes::control_flow::while_::NodeWhile;
 use crate::vm::nodes::literal::NodeLiteral;
-use crate::vm::nodes::node::Node;
-use crate::vm::nodes::var_const_call::NodeVarConstCall;
-use crate::vm::nodes::var_decl::NodeVariableDeclaration;
-use crate::vm::nodes::while_::NodeWhile;
-use apica_common::bytecodes::apica::ApicaBytecode;
-use apica_common::bytecodes::entrypoint::ApicaEntrypointBytecode;
-use apica_common::bytecodes::specification::ApicaSpecificationBytecode;
-use apica_common::bytecodes::types::ApicaTypeBytecode;
-use apica_common::values::bool::ValueBool;
-use apica_common::values::null::ValueNull;
-use apica_common::values::string::ValueString;
-use apica_common::values::u32::ValueU32;
-use apica_common::values::u64::ValueU64;
-use apica_common::values::value::Value;
-use std::collections::HashMap;
-use apica_common::values::f32::ValueF32;
-use apica_common::values::f64::ValueF64;
-use winit::event_loop::EventLoopProxy;
-use crate::vm::nodes::for_::NodeFor;
 use crate::vm::nodes::no_op::NodeNoOperation;
+use crate::vm::nodes::node::Node;
 #[cfg(debug_assertions)]
 use crate::vm::nodes::node::NodeTrait;
 use crate::vm::nodes::operations::add::NodeAddition;
@@ -47,7 +31,29 @@ use crate::vm::nodes::operations::multiply::NodeMultiply;
 use crate::vm::nodes::operations::subtract::NodeSubtraction;
 use crate::vm::nodes::operations::unary_not::NodeUnaryNot;
 use crate::vm::nodes::ternary_op::NodeTernaryOperation;
+use crate::vm::nodes::var_const_call::NodeVarConstCall;
+use crate::vm::nodes::var_decl::NodeVariableDeclaration;
 use crate::vm::read;
+use apica_common::bytecodes::apica::ApicaBytecode;
+use apica_common::bytecodes::entrypoint::ApicaEntrypointBytecode;
+use apica_common::bytecodes::specification::ApicaSpecificationBytecode;
+use apica_common::bytecodes::types::ApicaTypeBytecode;
+use apica_common::values::bool::ValueBool;
+use apica_common::values::f32::ValueF32;
+use apica_common::values::f64::ValueF64;
+use apica_common::values::null::ValueNull;
+use apica_common::values::string::ValueString;
+use apica_common::values::u32::ValueU32;
+use apica_common::values::u64::ValueU64;
+use apica_common::values::value::Value;
+use std::collections::HashMap;
+use winit::event_loop::EventLoopProxy;
+use crate::vm::nodes::control_flow::filled_return::NodeFilledReturn;
+use crate::vm::nodes::operations::bitwise_and::NodeBitwiseAnd;
+use crate::vm::nodes::operations::bitwise_or::NodeBitwiseOr;
+use crate::vm::nodes::operations::bitwise_xor::NodeBitwiseXor;
+use crate::vm::nodes::operations::equals::NodeEquals;
+use crate::vm::nodes::operations::not_equals::NodeNotEquals;
 
 pub struct BytecodeReader {
     specifications: HashMap<ApicaSpecificationBytecode, Value>,
@@ -154,9 +160,10 @@ impl BytecodeReader {
 
     fn read_node(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>, bytecode: ApicaBytecode) -> Option<Node> {
         match bytecode {
-            ApicaBytecode::Add | ApicaBytecode::Subtract | ApicaBytecode::Multiply | 
+            ApicaBytecode::Add | ApicaBytecode::Subtract | ApicaBytecode::Multiply |
+            ApicaBytecode::BitwiseOr | ApicaBytecode::BitwiseXor | ApicaBytecode::BitwiseAnd |
             ApicaBytecode::LessThan | ApicaBytecode::LessOrEquals | ApicaBytecode::GreaterThan  | ApicaBytecode::GreaterOrEquals |
-            ApicaBytecode::As
+            ApicaBytecode::Equals | ApicaBytecode::NotEquals | ApicaBytecode::As
                 => self.read_node_binary_op(file, sender, bytecode),
 
             ApicaBytecode::Not | ApicaBytecode::BitwiseNot 
@@ -174,6 +181,7 @@ impl BytecodeReader {
             ApicaBytecode::Compound => self.read_node_compound(file, sender),
             ApicaBytecode::ConstDecl => self.read_node_var_const_decl(file, sender, true),
             ApicaBytecode::Continue => Some(Node::Continue(NodeContinue::new())),
+            ApicaBytecode::FilledReturn => self.read_node_filled_return(file, sender),
             ApicaBytecode::For => self.read_node_for(file, sender),
             ApicaBytecode::If => self.read_node_if(file, sender, false),
             ApicaBytecode::IfElse => self.read_node_if(file, sender, true),
@@ -219,12 +227,18 @@ impl BytecodeReader {
             ApicaBytecode::Add => Some(Node::Add(NodeAddition::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::Subtract => Some(Node::Subtract(NodeSubtraction::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::Multiply => Some(Node::Multiply(NodeMultiply::new(Box::new(left_operand), Box::new(right_operand)))),
+
+            ApicaBytecode::BitwiseOr => Some(Node::BitwiseOr(NodeBitwiseOr::new(Box::new(left_operand), Box::new(right_operand)))),
+            ApicaBytecode::BitwiseXor => Some(Node::BitwiseXor(NodeBitwiseXor::new(Box::new(left_operand), Box::new(right_operand)))),
+            ApicaBytecode::BitwiseAnd => Some(Node::BitwiseAnd(NodeBitwiseAnd::new(Box::new(left_operand), Box::new(right_operand)))),
             
             ApicaBytecode::LessThan => Some(Node::LessThan(NodeLessThan::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::LessOrEquals => Some(Node::LessEquals(NodeLessEquals::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::GreaterThan => Some(Node::GreaterThan(NodeGreaterThan::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::GreaterOrEquals => Some(Node::GreaterEquals(NodeGreaterEquals::new(Box::new(left_operand), Box::new(right_operand)))),
-            
+
+            ApicaBytecode::Equals => Some(Node::Equals(NodeEquals::new(Box::new(left_operand), Box::new(right_operand)))),
+            ApicaBytecode::NotEquals => Some(Node::NotEquals(NodeNotEquals::new(Box::new(left_operand), Box::new(right_operand)))),
             ApicaBytecode::As => Some(Node::Convert(NodeConversion::new(Box::new(left_operand), Box::new(right_operand)))),
 
             _ => {
@@ -540,6 +554,20 @@ impl BytecodeReader {
         } else {
             Node::VarDecl(NodeVariableDeclaration::new(id, value_type, Box::new(expression)))
         })
+    }
+    
+    fn read_node_filled_return(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {
+        let expression_bytecode = match read::read_bytecode(file, sender) { 
+            Some(expression_bytecode) => expression_bytecode,
+            None => return None,
+        };
+        
+        let expression = match self.read_node(file, sender, expression_bytecode) { 
+            Some(expression) => expression,
+            None => return None,
+        };
+        
+        Some(Node::FilledReturn(NodeFilledReturn::new(Box::new(expression))))
     }
 
     fn read_node_for(&self, file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<Node> {

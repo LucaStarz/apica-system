@@ -4,3 +4,4 @@ logs/
 target/
 *.sh
 Cargo.local.toml
+*.cfg

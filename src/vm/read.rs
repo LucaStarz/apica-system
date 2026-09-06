@@ -22,6 +22,7 @@ pub fn read_u8(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemComma
     }
 }
 
+#[allow(dead_code)]
 pub fn read_u16(file: &mut std::fs::File, sender: &EventLoopProxy<VMToSystemCommand>) -> Option<u16> {
     let mut buffer = [0u8; 2];
     match file.read_exact(&mut buffer) {
