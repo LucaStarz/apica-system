@@ -1,0 +1,166 @@
+# apica-system
+
+`Apica`, the official runtime for the Apica language. It runs Apica bytecode (`.apb`)
+produced by [`apica-compiler`](https://github.com/LucaStarz/apica-compiler) in a
+window, with 2D sprites, text, keyboard input and logging.
+
+The bytecode format and value semantics come from
+[`apica-common`](https://github.com/LucaStarz/apica-common), which the runtime shares
+with the compiler.
+
+## Installation
+
+Download the `Apica` binary for your platform from the
+[latest release](https://github.com/LucaStarz/apica-system/releases/latest)
+(Linux, Windows and macOS, x64 and ARM64).
+
+Or build it from source:
+
+```sh
+cargo build --release
+# binary: target/release/Apica
+
+cargo build --release --no-default-features   # without the window (headless only)
+```
+
+## Usage
+
+```text
+Apica                     Start the runtime in a window
+Apica --headless          Start the runtime without a window
+Apica --test <file.apb>   Run a single bytecode file and report errors
+```
+
+The runtime works from the directory that contains the executable:
+
+```text
+Apica
+apps/
+  APICA_MENU/
+    APICA_MENU.apb        # started at boot
+    assets/…
+  my_game/
+    my_game.apb
+  other_app.apb           # flat layout also accepted
+logs/
+  2026-11-28/
+    APICA_MENU.log        # written when the app's `logger` spec is true
+```
+
+`apps/` and `logs/` are created if they are missing. At boot, the runtime starts
+`APICA_MENU`. An application `NAME` is looked up as `apps/NAME/NAME.apb`, then
+`apps/NAME.apb`, and its asset paths are relative to its directory.
+
+`Ctrl` + `Escape` asks the current application to quit.
+
+## Applications
+
+Each application runs its `init` entrypoint once, `update` every frame until it calls
+`APICA::QuitApp()`, then `quit`.
+
+`APICA::LoadApp("name")` pauses the current application and starts another one. When
+the child quits (or crashes), the parent is resumed with its window settings and
+resources. When the last application quits, the runtime exits.
+
+Unhandled exceptions are written to the application's log file
+(`logs/<date>/<NAME>.log`) instead of stopping the runtime.
+
+### Rights
+
+| Right  | Who has it      | Unlocks                                                    |
+| ------ | --------------- | ---------------------------------------------------------- |
+| `MENU` | `APICA_MENU`    | `LoadApp`, `SetSystemLanguage`                             |
+| `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
+| `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
+
+Calling a builtin without the required right throws `PermissionDeniedError`.
+
+### Builtins
+
+| Area         | `APICA::` functions                                                              |
+| ------------ | -------------------------------------------------------------------------------- |
+| Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
+| Applications | `QuitApp`, `LoadApp`                                                             |
+| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`   |
+| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`         |
+| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
+| Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`                                        |
+| Shaders      | `LoadShader`, `UnloadShader`, `UseShader`                                        |
+| System       | `GetSystemLanguage`, `SetSystemLanguage`                                         |
+| Time         | `GetDeltaTime`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
+
+Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
+`details`, `stack_trace` on errors.
+
+### Shaders
+
+`APICA::LoadShader(vertex_path, fragment_path)` loads WGSL files from the application
+directory; either path can be `null` to keep the built-in stage. `APICA::UseShader(id)`
+selects the shader for the following draws, `0` being the built-in shader. A vertex
+file defines `vs_main`, a fragment file defines `fs_main`:
+
+```wgsl
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(t_diffuse, s_diffuse, in.uv);
+    return vec4<f32>(color.rgb * (0.5 + 0.5 * sin(screen.time)), color.a);
+}
+```
+
+Every file is compiled after [`shader_prelude.wgsl`](src/graphics/shader_prelude.wgsl),
+which declares `screen` (`resolution`, `scale`, `offset`, `time` in seconds), the
+`t_diffuse` / `s_diffuse` spritesheet texture, `InstanceInput`, `VertexOutput` and the
+`quad_corner` / `logical_to_clip` helpers. A shader that does not compile is reported
+in the application's log and draws with the built-in shader.
+
+### Dates
+
+`GetFormattedDateTime(timestamp, format)` and `GetActualFormattedDateTime(format)` take
+millisecond timestamps and format them in UTC with `strftime`-style specifiers: `%Y`,
+`%y`, `%m`, `%B`, `%b`, `%d`, `%e`, `%j`, `%A`, `%a`, `%u`, `%w`, `%H`, `%I`, `%p`,
+`%M`, `%S`, `%f`, `%3f`, `%.3f`, `%s`, `%F`, `%T`, `%R`, `%D`, `%c`, `%%`… with the
+`-` (no padding), `_` (spaces) and `0` flags. The full list is in
+[`src/host/datetime.rs`](src/host/datetime.rs).
+
+```apica
+APICA::LognInfo(APICA::GetActualFormattedDateTime("%A %-d %B %Y, %H:%M"))
+// Saturday 7 March 2026, 09:05
+```
+
+### Text
+
+Text uses a built-in 8×8 ASCII font, or a font image laid out as a 16×6 grid of the
+ASCII characters `0x20` to `0x7F`. Asset paths must be relative and cannot contain
+`..` or `:`.
+
+## Architecture
+
+| Module           | Role                                                                    |
+| ---------------- | ----------------------------------------------------------------------- |
+| `src/runtime.rs` | Application stack, boot, app lookup, transitions, crash logging         |
+| `src/vm/`        | Bytecode reader, function discovery, specs, rights, interpreter, builtins |
+| `src/host/`      | `Host` trait and its headless implementation: logs, input, resources, render commands |
+| `src/graphics/`  | `winit` window and `wgpu` renderer (`gui` feature)                      |
+| `src/test_runner.rs` | `Apica --test`                                                      |
+
+The VM never touches the window: builtins call the `Host`, which records render
+commands that the renderer draws at the end of each frame. Without the `gui` feature,
+only the headless host is built.
+
+## Development
+
+```sh
+cargo test
+```
+
+`tests/run_scripts.rs` runs every `tests/apb/**/*.apb` file with `Apica --test`. These
+files are compiled from `apica-compiler/tests/apc`; a run fails on any unhandled
+exception, any `APICA::LognError` call, or if `update` never calls `QuitApp()`.
+
+Every push to `main` runs the tests. When the version in `Cargo.toml` changes, it also
+builds `Apica` for every platform and publishes a release tagged `vX.Y.Z` with the
+binaries attached. See [CHANGELOG.md](CHANGELOG.md) for the history.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

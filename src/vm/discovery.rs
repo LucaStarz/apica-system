@@ -1,0 +1,194 @@
+//! Finds the start of every function before the top-level code runs, so that global
+//! initializers and entrypoints can call functions declared anywhere in the file.
+//!
+//! The top level is a sequence of declarations: specs, globals, functions and
+//! entrypoints. A function is emitted as `Jump <body length>` followed by its body,
+//! and functions are numbered in emission order. A `Jump` can also appear inside a
+//! global initializer (ternary, `&&`, `||`), so only a `Jump` that starts a
+//! declaration is a function.
+
+use crate::vm::reader::{BytecodeReader, VmError};
+use apica_common::bytecodes::{ApicaBytecode, SpecificationBytecode, TypeBytecode};
+use std::collections::HashMap;
+
+pub fn discover_functions(code: &[u8], start_pc: usize) -> HashMap<u16, usize> {
+    let mut map = HashMap::new();
+    // Malformed bytecode stops the discovery: the functions found so far are kept,
+    // and the error surfaces when the top level runs.
+    let _ = scan(code, start_pc, &mut map);
+    map
+}
+
+fn scan(code: &[u8], start_pc: usize, map: &mut HashMap<u16, usize>) -> Result<(), VmError> {
+    let mut r = BytecodeReader::new(code, start_pc);
+    let mut next_func_idx: u16 = 0;
+    // True between two top-level declarations.
+    let mut at_declaration_start = true;
+
+    while r.pc < code.len() {
+        let op = ApicaBytecode::from_u8(r.read_u8()?)
+            .ok_or(VmError::CorruptedBytecode("Unknown ApicaBytecode"))?;
+
+        match op {
+            ApicaBytecode::Halt => break,
+            ApicaBytecode::Jump if at_declaration_start => {
+                let body_len = r.read_u32()? as usize;
+                map.insert(next_func_idx, r.pc);
+                next_func_idx = next_func_idx.wrapping_add(1);
+                r.pc = r.pc.saturating_add(body_len);
+            }
+            ApicaBytecode::Entrypoint => {
+                r.read_u8()?;
+                let body_len = r.read_u32()? as usize;
+                r.pc = r.pc.saturating_add(body_len);
+            }
+            other => skip_operands(other, &mut r)?,
+        }
+
+        at_declaration_start = matches!(
+            op,
+            ApicaBytecode::Specification
+                | ApicaBytecode::Entrypoint
+                | ApicaBytecode::DeclareVar
+                | ApicaBytecode::DeclareConst
+                | ApicaBytecode::Pop
+        ) || (op == ApicaBytecode::Jump && at_declaration_start);
+    }
+    Ok(())
+}
+
+/// Moves `r` past the operands of `op` (the opcode itself is already read).
+fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmError> {
+    use ApicaBytecode as A;
+    match op {
+        A::Specification => {
+            let spec = SpecificationBytecode::from_u16(r.read_u16()?)
+                .ok_or(VmError::CorruptedBytecode("Unknown SpecificationBytecode"))?;
+            match spec {
+                SpecificationBytecode::Title
+                | SpecificationBytecode::Id
+                | SpecificationBytecode::Version => {
+                    r.read_str()?;
+                }
+                SpecificationBytecode::LoggerActivation => {
+                    r.read_bool()?;
+                }
+                _ => {
+                    r.read_u64()?;
+                }
+            }
+        }
+        A::Entrypoint => {
+            r.read_u8()?;
+            r.read_u32()?;
+        }
+        A::LoadConst => match TypeBytecode::from_u8(r.read_u8()?) {
+            Some(TypeBytecode::Int | TypeBytecode::UnsignedInt | TypeBytecode::Float) => {
+                r.read_u64()?;
+            }
+            Some(TypeBytecode::Char) => {
+                r.read_u32()?;
+            }
+            Some(TypeBytecode::String) => {
+                r.read_str()?;
+            }
+            _ => return Err(VmError::CorruptedBytecode("Invalid LoadConst type")),
+        },
+        A::BuildType => {
+            r.read_type_payload(0)?;
+        }
+        A::BuildList => {
+            r.read_u32()?;
+            r.read_type_value(0)?;
+        }
+        A::BuildDict => {
+            r.read_u32()?;
+            r.read_type_value(0)?;
+            r.read_type_value(0)?;
+        }
+        A::DeclareVar | A::DeclareConst => {
+            r.read_u16()?;
+            r.read_bool()?;
+        }
+        A::LoadVar | A::StoreVar | A::LoadGlobal | A::StoreGlobal => {
+            r.read_u16()?;
+        }
+        A::Call => {
+            r.read_u16()?;
+            r.read_u8()?;
+        }
+        A::BuiltinFunctionCall => {
+            r.read_u32()?;
+            r.read_u8()?;
+        }
+        A::BuiltinMethodCall => {
+            r.read_u32()?;
+        }
+        A::MemberAccess | A::ConditionalMemberAccess => {
+            r.read_str()?;
+        }
+        A::ReferenceOf => {
+            r.read_bool()?;
+            r.read_u16()?;
+        }
+        A::Jump | A::JumpIfFalse | A::JumpIfTrue | A::LoopBack | A::TryBegin => {
+            r.read_u32()?;
+        }
+        A::Halt
+        | A::NoOperation
+        | A::EnterScope
+        | A::ExitScope
+        | A::LoadNull
+        | A::LoadTrue
+        | A::LoadFalse
+        | A::Pop
+        | A::Dup
+        | A::Assign
+        | A::Negate
+        | A::Add
+        | A::AddAssignment
+        | A::LeftIncrement
+        | A::RightIncrement
+        | A::Subtract
+        | A::SubtractAssignment
+        | A::LeftDecrement
+        | A::RightDecrement
+        | A::Multiply
+        | A::MultiplyAssignment
+        | A::Divide
+        | A::DivideAssignment
+        | A::Modulo
+        | A::ModuloAssignment
+        | A::LeftShift
+        | A::LeftShiftAssignment
+        | A::RightShift
+        | A::RightShiftAssignment
+        | A::BitwiseAnd
+        | A::BitwiseAndAssignment
+        | A::BitwiseOr
+        | A::BitwiseOrAssignment
+        | A::BitwiseXor
+        | A::BitwiseXorAssignment
+        | A::BitwiseNot
+        | A::Equals
+        | A::NotEquals
+        | A::LessThan
+        | A::LessOrEquals
+        | A::GreaterThan
+        | A::GreaterOrEquals
+        | A::LogicalNot
+        | A::LogicalAnd
+        | A::LogicalOr
+        | A::IndexAccess
+        | A::IndexAssign
+        | A::Dereference
+        | A::Cast
+        | A::Typeof
+        | A::BlankReturn
+        | A::FilledReturn
+        | A::TryEnd
+        | A::Throw
+        | A::BuildError => {}
+    }
+    Ok(())
+}

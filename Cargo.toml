@@ -1,24 +1,24 @@
 [package]
 name = "apica-system"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
+license = "MIT"
 
 [[bin]]
 name = "Apica"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:winit", "dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:image"]
+
 [dependencies]
-apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.3.3" }
-bitflags = "2.13.1"
-chrono = "0.4.45"
-wgpu = "30.0.1"
-winit = "0.30.13"
-pollster = "1.0.1"
-image = "0.25.10"
-bytemuck = "1.25.2"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-glyphon = "0.12.0"
+apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.4.2" }
+winit = { version = "0.30.13", optional = true }
+wgpu = { version = "30.0.2", optional = true }
+pollster = { version = "1.0.2", optional = true }
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
+image = { version = "0.25.10", optional = true }
 
 [profile.release]
 opt-level = 3
@@ -26,6 +26,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[profile.dev]
-overflow-checks = false

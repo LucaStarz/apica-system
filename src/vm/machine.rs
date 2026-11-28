@@ -1,0 +1,996 @@
+pub use crate::vm::specs::AppSpecs;
+
+use crate::host::Host;
+use crate::vm::builtins::{
+    VmRights, clamp_dimension, eval_builtin_function, eval_builtin_method, eval_member_access,
+};
+use crate::vm::discovery::discover_functions;
+use crate::vm::reader::{BytecodeReader, VmError};
+use apica_common::bytecodes::{
+    ApicaBytecode, BuiltinFunctionBytecode, BuiltinMethodBytecode, EntrypointBytecode,
+    SpecificationBytecode, TypeBytecode,
+};
+use apica_common::operations as ops;
+use apica_common::results::{Element, ElementModifier, Signal};
+use apica_common::utils::boolean_state;
+use apica_common::values::dict_value::{DictKey, DictValue};
+use apica_common::values::{ErrorValue, ListValue, ReferenceValue, TypeValue, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use apica_common::bytecodes::format::BYTECODE_VERSION;
+use apica_common::constants::errors;
+
+pub const DEFAULT_FRAME_FUEL: u64 = 5_000_000;
+const MAX_STACK_SIZE: usize = 16_384;
+/// Minimum number of local slots reserved for each call frame. A frame that uses more
+/// slots grows, and its callees get their frame after its last used slot.
+const LOCAL_SLOTS_PER_FRAME: usize = 256;
+/// Maximum number of nested calls, so that runaway recursion fails cleanly instead of
+/// exhausting the host memory.
+const MAX_CALL_DEPTH: usize = 8_192;
+/// Tag bit of a reference to a global slot. References are stored as `u32`.
+const GLOBAL_REF_TAG: u32 = 1 << 31;
+
+#[derive(Debug, Clone, Copy)]
+struct CallFrame {
+    return_pc: usize,
+    locals_base: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TryFrame {
+    /// First instruction of the protected body: the handler only covers
+    /// `start_pc..catch_pc`, at depth `call_depth`.
+    start_pc: usize,
+    catch_pc: usize,
+    stack_depth: usize,
+    call_depth: usize,
+}
+
+pub struct VirtualMachine {
+    pub code: Vec<u8>,
+    pub specs: AppSpecs,
+    pub rights: VmRights,
+    pub entrypoints: [Option<(usize, usize)>; 3],
+    pub functions: HashMap<u16, usize>,
+
+    pub stack: Vec<Element>,
+    pub globals: Vec<Element>,
+    pub locals: Vec<Element>,
+    call_frames: Vec<CallFrame>,
+    try_frames: Vec<TryFrame>,
+
+    pub fuel_budget: u64,
+    pub abort_flag: Arc<AtomicBool>,
+}
+
+impl VirtualMachine {
+    pub fn load(
+        bytecode: Vec<u8>,
+        rights: VmRights,
+        host: &mut dyn Host,
+        abort_flag: Arc<AtomicBool>,
+    ) -> Result<Self, VmError> {
+        let mut reader = BytecodeReader::new(&bytecode, 0);
+        let version = reader.read_u64()?;
+        if version > BYTECODE_VERSION {
+            return Err(VmError::UnsupportedVersion(version));
+        }
+
+        let functions = discover_functions(&bytecode, reader.pc);
+
+        let mut vm = Self {
+            code: bytecode,
+            specs: AppSpecs::default(),
+            rights,
+            entrypoints: [None; 3],
+            functions,
+            stack: Vec::with_capacity(256),
+            globals: vec![Element::init(Value::Null); 256],
+            locals: vec![Element::init(Value::Null); LOCAL_SLOTS_PER_FRAME],
+            call_frames: Vec::with_capacity(64),
+            try_frames: Vec::with_capacity(16),
+            fuel_budget: DEFAULT_FRAME_FUEL,
+            abort_flag,
+        };
+
+        vm.execute_range(8, vm.code.len(), host)?;
+        Ok(vm)
+    }
+
+    pub fn run_entrypoint(
+        &mut self,
+        entry: EntrypointBytecode,
+        host: &mut dyn Host,
+    ) -> Result<(), VmError> {
+        let Some((start_pc, end_pc)) = self.entrypoints[entry as usize] else {
+            return Ok(());
+        };
+        self.stack.clear();
+        self.call_frames.clear();
+        self.try_frames.clear();
+        self.locals
+            .resize(LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
+        for slot in &mut self.locals[..LOCAL_SLOTS_PER_FRAME] {
+            *slot = Element::init(Value::Null);
+        }
+        self.execute_range(start_pc, end_pc, host)
+    }
+
+    fn push(&mut self, elem: Element) -> Result<(), VmError> {
+        if self.stack.len() >= MAX_STACK_SIZE {
+            return Err(VmError::StackOverflow);
+        }
+        self.stack.push(elem);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Result<Element, VmError> {
+        self.stack.pop().ok_or(VmError::StackUnderflow)
+    }
+
+    #[inline(always)]
+    fn locals_base(&self) -> usize {
+        self.call_frames.last().map_or(0, |f| f.locals_base)
+    }
+
+    fn get_local_mut(&mut self, slot: u16) -> Result<&mut Element, VmError> {
+        let index = self.locals_base() + slot as usize;
+        if index >= self.locals.len() {
+            self.locals.resize(index + 1, Element::init(Value::Null));
+        }
+        Ok(&mut self.locals[index])
+    }
+
+    fn get_global_mut(&mut self, slot: u16) -> Result<&mut Element, VmError> {
+        let index = slot as usize;
+        if index >= self.globals.len() {
+            self.globals.resize(index + 1, Element::init(Value::Null));
+        }
+        Ok(&mut self.globals[index])
+    }
+
+    fn dispatch_signal(&mut self, signal: Signal, pc: &mut usize) -> Result<(), VmError> {
+        let err_elem = Element::init(signal.value);
+        self.unwind_exception(err_elem, pc)
+    }
+
+    fn unwind_exception(&mut self, thrown: Element, pc: &mut usize) -> Result<(), VmError> {
+        let err_val = match thrown.value {
+            Value::Error(e) => Value::Error(e),
+            other => {
+                let text = ops::repr_value(&other);
+                Value::Error(Box::new(ErrorValue::new(text.clone(), text)))
+            }
+        };
+
+        // Handlers left behind by a `return`, `break` or `continue` out of a `try` body
+        // are not on the active path any more: they are discarded, never jumped to.
+        let mut live_handler = None;
+        while let Some(handler) = self.try_frames.pop() {
+            if self.is_handler_active(&handler, *pc) {
+                live_handler = Some(handler);
+                break;
+            }
+        }
+
+        if let Some(handler) = live_handler {
+            self.stack.truncate(handler.stack_depth);
+            if let Some(frame) = self.call_frames.get(handler.call_depth) {
+                self.locals.truncate(frame.locals_base);
+            }
+            self.call_frames.truncate(handler.call_depth);
+            self.push(Element::init(err_val))?;
+            *pc = handler.catch_pc;
+            Ok(())
+        } else {
+            let (name, details) = if let Value::Error(e) = &err_val {
+                (
+                    e.name.clone().unwrap_or_else(|| "Error".to_string()),
+                    e.details.clone().unwrap_or_default(),
+                )
+            } else {
+                ("Error".to_string(), String::new())
+            };
+            Err(VmError::UnhandledException { name, details })
+        }
+    }
+
+    /// Whether `handler` still protects the code being executed: the instruction
+    /// at its call depth (`pc`, or the pending call site of a deeper frame) must lie
+    /// inside its `try` body.
+    fn is_handler_active(&self, handler: &TryFrame, pc: usize) -> bool {
+        let depth = self.call_frames.len();
+        let at = match handler.call_depth.cmp(&depth) {
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Equal => pc,
+            std::cmp::Ordering::Less => self.call_frames[handler.call_depth].return_pc,
+        };
+        (handler.start_pc..handler.catch_pc).contains(&at)
+    }
+
+    /// Drops the handlers on top of the stack that no longer protect `pc`.
+    fn prune_inactive_handlers(&mut self, pc: usize) {
+        while let Some(top) = self.try_frames.last() {
+            if self.is_handler_active(top, pc) {
+                break;
+            }
+            self.try_frames.pop();
+        }
+    }
+
+    /// Resolves a reference index. `None` when it designates a local slot that no
+    /// longer exists (reference to a variable of a function that returned).
+    fn resolve_ref_mut(&mut self, abs_index: u32) -> Option<&mut Element> {
+        if (abs_index & GLOBAL_REF_TAG) != 0 {
+            let slot = (abs_index & !GLOBAL_REF_TAG) as u16;
+            self.get_global_mut(slot).ok()
+        } else {
+            self.locals.get_mut(abs_index as usize)
+        }
+    }
+
+    fn return_from_call(&mut self) -> Option<usize> {
+        let frame = self.call_frames.pop()?;
+        self.locals.truncate(frame.locals_base);
+        let depth = self.call_frames.len();
+        while self.try_frames.last().is_some_and(|t| t.call_depth > depth) {
+            self.try_frames.pop();
+        }
+        Some(frame.return_pc)
+    }
+
+    fn execute_range(
+        &mut self,
+        start_pc: usize,
+        end_pc: usize,
+        host: &mut dyn Host,
+    ) -> Result<(), VmError> {
+        let mut pc = start_pc;
+        let mut fuel = self.fuel_budget;
+
+        while pc < end_pc {
+            if fuel == 0 {
+                return Err(VmError::FuelExhausted);
+            }
+            fuel -= 1;
+
+            if (fuel & 0x3FF) == 0 && self.abort_flag.load(Ordering::Relaxed) {
+                return Err(VmError::Aborted);
+            }
+
+            let raw_op = {
+                let mut r = BytecodeReader::new(&self.code, pc);
+                let b = r.read_u8()?;
+                pc = r.pc;
+                b
+            };
+
+            let op = ApicaBytecode::from_u8(raw_op)
+                .ok_or(VmError::CorruptedBytecode("Unknown ApicaBytecode"))?;
+
+            match op {
+                ApicaBytecode::Halt => break,
+                ApicaBytecode::NoOperation
+                | ApicaBytecode::EnterScope
+                | ApicaBytecode::ExitScope => {}
+
+                ApicaBytecode::Specification => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let spec_raw = r.read_u16()?;
+                    let spec = SpecificationBytecode::from_u16(spec_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown SpecificationBytecode"))?;
+                    match spec {
+                        SpecificationBytecode::Title => {
+                            let s = r.read_str()?.to_string();
+                            host.set_window_title(&s);
+                            self.specs.title = s;
+                        }
+                        SpecificationBytecode::Id => {
+                            self.specs.id = r.read_str()?.to_string();
+                        }
+                        SpecificationBytecode::Version => {
+                            self.specs.version = r.read_str()?.to_string();
+                        }
+                        SpecificationBytecode::LoggerActivation => {
+                            self.specs.logger_enabled = r.read_bool()?;
+                        }
+                        SpecificationBytecode::WindowWidth => {
+                            let w = r.read_u64()?;
+                            self.specs.window_width = w;
+                            host.set_window_size(clamp_dimension(w), clamp_dimension(self.specs.window_height));
+                        }
+                        SpecificationBytecode::WindowHeight => {
+                            let h = r.read_u64()?;
+                            self.specs.window_height = h;
+                            host.set_window_size(clamp_dimension(self.specs.window_width), clamp_dimension(h));
+                        }
+                        SpecificationBytecode::RendererWidth => {
+                            let rw = r.read_u64()?;
+                            self.specs.renderer_width = rw;
+                            host.set_logical_size(clamp_dimension(rw), clamp_dimension(self.specs.renderer_height));
+                        }
+                        SpecificationBytecode::RendererHeight => {
+                            let rh = r.read_u64()?;
+                            self.specs.renderer_height = rh;
+                            host.set_logical_size(clamp_dimension(self.specs.renderer_width), clamp_dimension(rh));
+                        }
+                        _ => {}
+                    }
+                    pc = r.pc;
+                }
+
+                ApicaBytecode::Entrypoint => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let entry_raw = r.read_u8()?;
+                    let entry = EntrypointBytecode::from_u8(entry_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown EntrypointBytecode"))?;
+                    let body_len = r.read_u32()? as usize;
+                    let body_start = r.pc;
+                    let body_end = body_start + body_len;
+                    if body_end > self.code.len() {
+                        return Err(VmError::CorruptedBytecode("Entrypoint body out of bounds"));
+                    }
+                    self.entrypoints[entry as usize] = Some((body_start, body_end));
+                    pc = body_end;
+                }
+
+                ApicaBytecode::LoadNull => self.push(Element::init(Value::Null))?,
+                ApicaBytecode::LoadTrue => {
+                    self.push(Element::init(Value::Boolean(Some(true))))?
+                }
+                ApicaBytecode::LoadFalse => {
+                    self.push(Element::init(Value::Boolean(Some(false))))?
+                }
+
+                ApicaBytecode::LoadConst => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let ty_raw = r.read_u8()?;
+                    let ty = TypeBytecode::from_u8(ty_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown constant TypeBytecode"))?;
+                    let val = match ty {
+                        TypeBytecode::Int => Value::Integer(Some(r.read_u64()? as i64)),
+                        TypeBytecode::UnsignedInt => Value::UnsignedInteger(Some(r.read_u64()?)),
+                        TypeBytecode::Float => Value::Float(Some(r.read_f64()?)),
+                        TypeBytecode::Char => Value::Character(Some(r.read_u32()?)),
+                        TypeBytecode::String => Value::string(r.read_str()?),
+                        _ => return Err(VmError::CorruptedBytecode("Invalid LoadConst type")),
+                    };
+                    pc = r.pc;
+                    self.push(Element::init(val))?;
+                }
+
+                ApicaBytecode::BuildType => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let tv = r.read_type_payload(0)?;
+                    pc = r.pc;
+                    self.push(Element::init(Value::Type(Box::new(tv))))?;
+                }
+
+                ApicaBytecode::BuildList => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let count = r.read_u32()? as usize;
+                    let elem_type = r.read_type_value(0)?;
+                    pc = r.pc;
+
+                    if count > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split_idx = self.stack.len() - count;
+                    let raw_items: Vec<Element> = self.stack.drain(split_idx..).collect();
+
+                    let mut items = Vec::with_capacity(count);
+                    let mut build_err = None;
+                    for el in raw_items {
+                        match ops::convert(&el, &elem_type, false) {
+                            Ok(converted) => items.push(converted.value),
+                            Err(sig) => {
+                                build_err = Some(sig);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(signal) = build_err {
+                        self.dispatch_signal(signal, &mut pc)?;
+                    } else {
+                        self.push(Element::init(Value::List(Box::new(ListValue {
+                            items: Some(items),
+                            r#type: elem_type,
+                        }))))?;
+                    }
+                }
+
+                ApicaBytecode::Pop => {
+                    let _ = self.pop()?;
+                }
+                ApicaBytecode::Dup => {
+                    let top = self.stack.last().ok_or(VmError::StackUnderflow)?.clone();
+                    self.push(top)?;
+                }
+
+                ApicaBytecode::DeclareVar | ApicaBytecode::DeclareConst => {
+                    let is_const = op == ApicaBytecode::DeclareConst;
+                    let (slot, is_global, next_pc) = {
+                        let mut r = BytecodeReader::new(&self.code, pc);
+                        let s = r.read_u16()?;
+                        let g = r.read_bool()?;
+                        (s, g, r.pc)
+                    };
+                    pc = next_pc;
+
+                    let mut init_el = self.pop()?;
+                    init_el.modifier = ElementModifier {
+                        not_nullable: false,
+                        constant: is_const,
+                    };
+                    if is_global {
+                        *self.get_global_mut(slot)? = init_el;
+                    } else {
+                        *self.get_local_mut(slot)? = init_el;
+                    }
+                }
+
+                ApicaBytecode::LoadVar => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let slot = r.read_u16()?;
+                    pc = r.pc;
+                    let el = self.get_local_mut(slot)?.clone();
+                    self.push(el)?;
+                }
+                ApicaBytecode::StoreVar => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let slot = r.read_u16()?;
+                    pc = r.pc;
+                    let right = self.pop()?;
+                    let target = self.get_local_mut(slot)?;
+                    if matches!(target.value, Value::Null) {
+                        *target = right;
+                    } else if let Err(signal) = ops::assign(target, &right) {
+                        self.dispatch_signal(signal, &mut pc)?;
+                    }
+                }
+                ApicaBytecode::LoadGlobal => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let slot = r.read_u16()?;
+                    pc = r.pc;
+                    let el = self.get_global_mut(slot)?.clone();
+                    self.push(el)?;
+                }
+                ApicaBytecode::StoreGlobal => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let slot = r.read_u16()?;
+                    pc = r.pc;
+                    let right = self.pop()?;
+                    let target = self.get_global_mut(slot)?;
+                    if matches!(target.value, Value::Null) {
+                        *target = right;
+                    } else if let Err(signal) = ops::assign(target, &right) {
+                        self.dispatch_signal(signal, &mut pc)?;
+                    }
+                }
+
+                ApicaBytecode::Call => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let func_idx = r.read_u16()?;
+                    let _arg_count = r.read_u8()?;
+                    pc = r.pc;
+
+                    let target_pc = *self
+                        .functions
+                        .get(&func_idx)
+                        .ok_or(VmError::UndefinedFunction(func_idx))?;
+
+                    if self.call_frames.len() >= MAX_CALL_DEPTH {
+                        return Err(VmError::StackOverflow);
+                    }
+
+                    // The callee frame starts after every slot used by the caller, so a
+                    // caller with more than `LOCAL_SLOTS_PER_FRAME` locals is not clobbered.
+                    let caller_end = self.locals_base() + LOCAL_SLOTS_PER_FRAME;
+                    let new_base = self.locals.len().max(caller_end);
+                    self.locals
+                        .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
+                    self.call_frames.push(CallFrame {
+                        return_pc: pc,
+                        locals_base: new_base,
+                    });
+                    pc = target_pc;
+                }
+
+                ApicaBytecode::BlankReturn => {
+                    if let Some(return_pc) = self.return_from_call() {
+                        pc = return_pc;
+                    } else {
+                        break;
+                    }
+                }
+                ApicaBytecode::FilledReturn => {
+                    let ret_val = self.pop()?;
+                    if let Some(return_pc) = self.return_from_call() {
+                        self.push(ret_val)?;
+                        pc = return_pc;
+                    } else {
+                        self.push(ret_val)?;
+                        break;
+                    }
+                }
+
+                ApicaBytecode::BuiltinFunctionCall => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let id_raw = r.read_u32()?;
+                    let argc = r.read_u8()? as usize;
+                    pc = r.pc;
+
+                    let builtin = BuiltinFunctionBytecode::from_u32(id_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown BuiltinFunctionBytecode"))?;
+                    if argc > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split = self.stack.len() - argc;
+                    let args: Vec<Element> = self.stack.drain(split..).collect();
+
+                    match eval_builtin_function(builtin, &args, self.rights, host) {
+                        Ok(result) => {
+                            if !matches!(result.value, Value::Null) {
+                                self.push(result)?;
+                            }
+                        }
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::BuiltinMethodCall => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let id_raw = r.read_u32()?;
+                    pc = r.pc;
+
+                    let method = BuiltinMethodBytecode::from_u32(id_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown BuiltinMethodBytecode"))?;
+                    let receiver = self.pop()?;
+                    match eval_builtin_method(&receiver, method) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::MemberAccess | ApicaBytecode::ConditionalMemberAccess => {
+                    let receiver = self.pop()?;
+                    let eval_res = {
+                        let mut r = BytecodeReader::new(&self.code, pc);
+                        let member = r.read_str()?;
+                        pc = r.pc;
+
+                        if op == ApicaBytecode::ConditionalMemberAccess && receiver.value.is_null()
+                        {
+                            Ok(Element::init(Value::Null))
+                        } else {
+                            eval_member_access(&receiver, member)
+                        }
+                    };
+
+                    match eval_res {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::Assign => {
+                    let left = self.pop()?;
+                    let right = self.pop()?;
+                    if let Value::Reference(ref_val) = left.value {
+                        let Some(abs_index) = ref_val.index else {
+                            let signal = Signal::null_operation_error("=");
+                            self.dispatch_signal(signal, &mut pc)?;
+                            continue;
+                        };
+                        let Some(target) = self.resolve_ref_mut(abs_index) else {
+                            let signal = dangling_reference_error();
+                            self.dispatch_signal(signal, &mut pc)?;
+                            continue;
+                        };
+                        if matches!(target.value, Value::Null) {
+                            *target = right.clone();
+                            self.push(right)?;
+                        } else {
+                            match ops::assign(target, &right) {
+                                Ok(result) => self.push(result)?,
+                                Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                            }
+                        }
+                    } else {
+                        let mut left_mut = left;
+                        match ops::assign(&mut left_mut, &right) {
+                            Ok(result) => self.push(result)?,
+                            Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                        }
+                    }
+                }
+
+                ApicaBytecode::IndexAccess => {
+                    let index = self.pop()?;
+                    let target = self.pop()?;
+                    match ops::index(&target, &index) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::IndexAssign => {
+                    let right = self.pop()?;
+                    let index = self.pop()?;
+                    let mut target = self.pop()?;
+                    if let Err(signal) = ops::index_assign(&mut target, &index, &right) {
+                        self.dispatch_signal(signal, &mut pc)?;
+                        continue;
+                    }
+
+                    self.push(target)?;
+                }
+
+                ApicaBytecode::Negate => {
+                    let operand = self.pop()?;
+                    let zero = Element::init(Value::Integer(Some(0)));
+                    match ops::subtract(&zero, &operand) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::BitwiseNot => {
+                    let operand = self.pop()?;
+                    match ops::bitwise_not(&operand) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::LogicalNot => {
+                    let operand = self.pop()?;
+                    match ops::logical_not(&operand) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::LeftIncrement
+                | ApicaBytecode::RightIncrement
+                | ApicaBytecode::LeftDecrement
+                | ApicaBytecode::RightDecrement => {
+                    let prev_op_offset = pc.saturating_sub(4);
+                    let mut operand = self.pop()?;
+                    let result = match op {
+                        ApicaBytecode::LeftIncrement => ops::left_increment(&mut operand),
+                        ApicaBytecode::RightIncrement => ops::right_increment(&mut operand),
+                        ApicaBytecode::LeftDecrement => ops::left_decrement(&mut operand),
+                        ApicaBytecode::RightDecrement => ops::right_decrement(&mut operand),
+                        _ => unreachable!(),
+                    };
+                    match result {
+                        Ok(pushed) => {
+                            self.writeback_if_loaded_var(prev_op_offset, &operand)?;
+                            self.push(pushed)?;
+                        }
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::Add
+                | ApicaBytecode::Subtract
+                | ApicaBytecode::Multiply
+                | ApicaBytecode::Divide
+                | ApicaBytecode::Modulo
+                | ApicaBytecode::LeftShift
+                | ApicaBytecode::RightShift
+                | ApicaBytecode::BitwiseAnd
+                | ApicaBytecode::BitwiseOr
+                | ApicaBytecode::BitwiseXor
+                | ApicaBytecode::Equals
+                | ApicaBytecode::NotEquals
+                | ApicaBytecode::LessThan
+                | ApicaBytecode::LessOrEquals
+                | ApicaBytecode::GreaterThan
+                | ApicaBytecode::GreaterOrEquals => {
+                    let right = self.pop()?;
+                    let left = self.pop()?;
+                    let result = match op {
+                        ApicaBytecode::Add => ops::add(&left, &right),
+                        ApicaBytecode::Subtract => ops::subtract(&left, &right),
+                        ApicaBytecode::Multiply => ops::multiply(&left, &right),
+                        ApicaBytecode::Divide => ops::divide(&left, &right),
+                        ApicaBytecode::Modulo => ops::modulo(&left, &right),
+                        ApicaBytecode::LeftShift => ops::left_shift(&left, &right),
+                        ApicaBytecode::RightShift => ops::right_shift(&left, &right),
+                        ApicaBytecode::BitwiseAnd => ops::bitwise_and(&left, &right),
+                        ApicaBytecode::BitwiseOr => ops::bitwise_or(&left, &right),
+                        ApicaBytecode::BitwiseXor => ops::bitwise_xor(&left, &right),
+                        ApicaBytecode::Equals => ops::equals(&left, &right),
+                        ApicaBytecode::NotEquals => ops::not_equals(&left, &right),
+                        ApicaBytecode::LessThan => ops::less_than(&left, &right),
+                        ApicaBytecode::LessOrEquals => ops::less_or_equals(&left, &right),
+                        ApicaBytecode::GreaterThan => ops::greater_than(&left, &right),
+                        ApicaBytecode::GreaterOrEquals => ops::greater_or_equals(&left, &right),
+                        _ => unreachable!(),
+                    };
+                    match result {
+                        Ok(el) => self.push(el)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::AddAssignment
+                | ApicaBytecode::SubtractAssignment
+                | ApicaBytecode::MultiplyAssignment
+                | ApicaBytecode::DivideAssignment
+                | ApicaBytecode::ModuloAssignment
+                | ApicaBytecode::LeftShiftAssignment
+                | ApicaBytecode::RightShiftAssignment
+                | ApicaBytecode::BitwiseAndAssignment
+                | ApicaBytecode::BitwiseOrAssignment
+                | ApicaBytecode::BitwiseXorAssignment => {
+                    let right = self.pop()?;
+                    let left = self.pop()?;
+                    let result = match op {
+                        ApicaBytecode::AddAssignment => ops::add(&left, &right),
+                        ApicaBytecode::SubtractAssignment => ops::subtract(&left, &right),
+                        ApicaBytecode::MultiplyAssignment => ops::multiply(&left, &right),
+                        ApicaBytecode::DivideAssignment => ops::divide(&left, &right),
+                        ApicaBytecode::ModuloAssignment => ops::modulo(&left, &right),
+                        ApicaBytecode::LeftShiftAssignment => ops::left_shift(&left, &right),
+                        ApicaBytecode::RightShiftAssignment => ops::right_shift(&left, &right),
+                        ApicaBytecode::BitwiseAndAssignment => ops::bitwise_and(&left, &right),
+                        ApicaBytecode::BitwiseOrAssignment => ops::bitwise_or(&left, &right),
+                        ApicaBytecode::BitwiseXorAssignment => ops::bitwise_xor(&left, &right),
+                        _ => unreachable!(),
+                    };
+                    match result {
+                        Ok(computed) => self.push(computed)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::LogicalAnd => {
+                    let right = self.pop()?;
+                    let left = self.pop()?;
+                    self.push(ops::logical_and(&left, &right))?;
+                }
+                ApicaBytecode::LogicalOr => {
+                    let right = self.pop()?;
+                    let left = self.pop()?;
+                    self.push(ops::logical_or(&left, &right))?;
+                }
+
+                ApicaBytecode::Cast => {
+                    let right_type = self.pop()?;
+                    let left = self.pop()?;
+                    let Value::Type(tv) = right_type.value else {
+                        let signal =
+                            Signal::error(errors::CAST_ERROR, "Right operand of `as` must be a Type");
+                        self.dispatch_signal(signal, &mut pc)?;
+                        continue;
+                    };
+                    match ops::convert(&left, &tv, false) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::ReferenceOf => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let is_global = r.read_bool()?;
+                    let slot = r.read_u16()?;
+                    pc = r.pc;
+
+                    let abs_index = if is_global {
+                        self.get_global_mut(slot)?;
+                        GLOBAL_REF_TAG | u32::from(slot)
+                    } else {
+                        self.get_local_mut(slot)?;
+                        let index = self.locals_base() + slot as usize;
+                        u32::try_from(index)
+                            .ok()
+                            .filter(|i| i & GLOBAL_REF_TAG == 0)
+                            .ok_or(VmError::StackOverflow)?
+                    };
+                    self.push(Element::init(Value::Reference(Box::new(ReferenceValue {
+                        index: Some(abs_index),
+                        r#type: TypeValue::new(TypeBytecode::Any, true),
+                    }))))?;
+                }
+                ApicaBytecode::Dereference => {
+                    let r = self.pop()?;
+                    if let Value::Reference(ref_val) = r.value {
+                        if let Some(abs_index) = ref_val.index {
+                            match self.resolve_ref_mut(abs_index).map(|el| el.clone()) {
+                                Some(el) => self.push(el)?,
+                                None => {
+                                    let signal = dangling_reference_error();
+                                    self.dispatch_signal(signal, &mut pc)?;
+                                }
+                            }
+                        } else {
+                            let signal = Signal::null_operation_error("*");
+                            self.dispatch_signal(signal, &mut pc)?;
+                        }
+                    } else {
+                        let signal =
+                            Signal::error(errors::DEREFERENCE_ERROR, "Cannot dereference non-reference");
+                        self.dispatch_signal(signal, &mut pc)?;
+                    }
+                }
+
+                ApicaBytecode::Typeof => {}
+
+                ApicaBytecode::Jump => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let dist = r.read_u32()? as usize;
+                    pc = r.pc + dist;
+                }
+                ApicaBytecode::JumpIfFalse => {
+                    let (dist, next_pc) = {
+                        let mut r = BytecodeReader::new(&self.code, pc);
+                        (r.read_u32()? as usize, r.pc)
+                    };
+                    let cond = self.pop()?;
+                    pc = if !boolean_state(&cond.value) {
+                        next_pc + dist
+                    } else {
+                        next_pc
+                    };
+                }
+                ApicaBytecode::JumpIfTrue => {
+                    let (dist, next_pc) = {
+                        let mut r = BytecodeReader::new(&self.code, pc);
+                        (r.read_u32()? as usize, r.pc)
+                    };
+                    let cond = self.pop()?;
+                    pc = if boolean_state(&cond.value) {
+                        next_pc + dist
+                    } else {
+                        next_pc
+                    };
+                }
+                ApicaBytecode::LoopBack => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let dist = r.read_u32()? as usize;
+                    pc = r
+                        .pc
+                        .checked_sub(dist)
+                        .ok_or(VmError::CorruptedBytecode("Invalid LoopBack distance"))?;
+                }
+
+                ApicaBytecode::TryBegin => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let dist = r.read_u32()? as usize;
+                    let catch_pc = r.pc + dist;
+                    pc = r.pc;
+                    self.prune_inactive_handlers(pc);
+                    self.try_frames.push(TryFrame {
+                        start_pc: pc,
+                        catch_pc,
+                        stack_depth: self.stack.len(),
+                        call_depth: self.call_frames.len(),
+                    });
+                }
+                ApicaBytecode::TryEnd => {
+                    // Pops the handler of the `try` being closed, and any handler left
+                    // above it by a `break` / `continue` out of a nested `try`.
+                    let depth = self.call_frames.len();
+                    while let Some(top) = self.try_frames.last() {
+                        if top.call_depth < depth {
+                            break;
+                        }
+                        let closes_current =
+                            top.call_depth == depth && (top.start_pc..top.catch_pc).contains(&pc);
+                        self.try_frames.pop();
+                        if closes_current {
+                            break;
+                        }
+                    }
+                }
+                ApicaBytecode::Throw => {
+                    let thrown = self.pop()?;
+                    self.unwind_exception(thrown, &mut pc)?;
+                }
+                ApicaBytecode::BuildError => {
+                    let details = self.pop()?;
+                    let name = self.pop()?;
+                    let name = match name.value {
+                        Value::String(Some(s)) => s.into_string(),
+                        other => ops::repr_value(&other),
+                    };
+                    let details = match details.value {
+                        Value::String(s) => s.map(str::into_string),
+                        Value::Null => None,
+                        other => Some(ops::repr_value(&other)),
+                    };
+                    self.push(Element::init(Value::Error(Box::new(ErrorValue {
+                        name: Some(name),
+                        details,
+                        stack_trace: Vec::new(),
+                    }))))?;
+                }
+
+                ApicaBytecode::BuildDict => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let count = r.read_u32()? as usize;
+                    let key_type = r.read_type_value(0)?;
+                    let value_type = r.read_type_value(0)?;
+                    pc = r.pc;
+
+                    let total_elems = count * 2;
+                    if total_elems > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split_idx = self.stack.len() - total_elems;
+                    let raw_items: Vec<Element> = self.stack.drain(split_idx..).collect();
+
+                    let mut entries = HashMap::with_capacity(count);
+                    let mut build_err = None;
+                    for pair in raw_items.chunks_exact(2) {
+                        let converted_key = match ops::convert(&pair[0], &key_type, false) {
+                            Ok(k) => k,
+                            Err(sig) => {
+                                build_err = Some(sig);
+                                break;
+                            }
+                        };
+                        let converted_val = match ops::convert(&pair[1], &value_type, false) {
+                            Ok(v) => v,
+                            Err(sig) => {
+                                build_err = Some(sig);
+                                break;
+                            }
+                        };
+                        match DictKey::from_value(&converted_key.value) {
+                            Ok(k) => {
+                                entries.insert(k, converted_val.value);
+                            }
+                            Err(sig) => {
+                                build_err = Some(sig);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(signal) = build_err {
+                        self.dispatch_signal(signal, &mut pc)?;
+                    } else {
+                        self.push(Element::init(Value::Dict(Box::new(DictValue {
+                            entries: Some(entries),
+                            key_type,
+                            value_type,
+                        }))))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn writeback_if_loaded_var(
+        &mut self,
+        load_op_offset: usize,
+        updated: &Element,
+    ) -> Result<(), VmError> {
+        if load_op_offset + 3 <= self.code.len() {
+            let mut r = BytecodeReader::new(&self.code, load_op_offset);
+            let op = r.read_u8()?;
+            let slot = r.read_u16()?;
+            if op == ApicaBytecode::LoadVar as u8 {
+                *self.get_local_mut(slot)? = updated.clone();
+            } else if op == ApicaBytecode::LoadGlobal as u8 {
+                *self.get_global_mut(slot)? = updated.clone();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dangling_reference_error() -> Signal {
+    Signal::error(
+        errors::DEREFERENCE_ERROR,
+        "Dangling reference: the referenced variable no longer exists",
+    )
+}

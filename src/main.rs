@@ -1,35 +1,67 @@
-use std::sync::mpsc;
-use std::thread;
-use winit::event_loop::EventLoop;
-use crate::systems::apica::ApicaSystem;
-use crate::utils::commands::{SystemToVMCommand, VMToSystemCommand};
-use crate::utils::status::create_status;
-use crate::vm::vm::vm_loop;
+#[cfg(feature = "gui")]
+mod graphics;
+mod host;
+mod runtime;
+mod test_runner;
+mod vm;
 
-pub mod vm;
-pub mod utils;
-pub mod systems;
+use crate::runtime::SystemRuntime;
+use std::env;
+use std::path::Path;
+use std::process::ExitCode;
 
-fn main() {
-    // System to VM channel
-    let (command_system_to_vm_sender, command_system_to_vm_receiver) = mpsc::channel::<SystemToVMCommand>();
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
 
-    // VM to system channel (proxy)
-    let event_loop = EventLoop::<VMToSystemCommand>::with_user_event().build().unwrap();
-    let proxy = event_loop.create_proxy();
-    
-    // Shared status
-    let (system_status, vm_status) = create_status();
+    if let Some(pos) = args.iter().position(|a| a == "--test") {
+        return match args.get(pos + 1) {
+            Some(path) => test_runner::run_test_file(Path::new(path)),
+            None => {
+                eprintln!("\x1b[31merror: `--test` expects a path to an .apb file\x1b[0m");
+                ExitCode::from(2)
+            }
+        };
+    }
 
-    // Start VM thread and loop
-    let vm_thread = thread::spawn(move || {
-        vm_loop(command_system_to_vm_receiver, proxy, vm_status);
-    });
+    let headless = args.iter().any(|a| a == "--headless");
+    let root_dir = SystemRuntime::exe_root_dir();
 
-    // Start System loop
-    let mut system = ApicaSystem::new(system_status, command_system_to_vm_sender);
-    event_loop.run_app(&mut system).unwrap_or(());
+    let mut runtime = match SystemRuntime::init(&root_dir, true) {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("\x1b[31merror: Failed to initialize Apica runtime: {err:?}\x1b[0m");
+            return ExitCode::from(1);
+        }
+    };
 
-    // Wait for VM thread to end
-    vm_thread.join().unwrap_or(());
+    runtime.boot();
+    if headless {
+        while runtime.is_running() {
+            if let Err(err) = runtime.step_frame() {
+                eprintln!("\x1b[31mruntime error: {err:?}\x1b[0m");
+                return ExitCode::from(1);
+            }
+            runtime.host.end_frame_inputs();
+            // Nothing renders in headless mode: drop the frame's commands.
+            runtime.host.render_commands.clear();
+        }
+        return ExitCode::from(0);
+    }
+
+    #[cfg(feature = "gui")]
+    {
+        if let Err(err) = graphics::run_windowed(runtime) {
+            eprintln!("\x1b[31mwindow error: {err}\x1b[0m");
+            return ExitCode::from(1);
+        }
+        ExitCode::from(0)
+    }
+
+    #[cfg(not(feature = "gui"))]
+    {
+        eprintln!(
+            "Built without `gui` feature; pass `--headless` or recompile with `--features gui`."
+        );
+        ExitCode::from(1)
+    }
 }

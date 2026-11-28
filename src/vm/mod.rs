@@ -1,7 +1,6 @@
-mod evaluator;
-mod nodes;
-mod reader;
-pub mod vm;
-mod rights;
-mod read;
-mod snapshot;
+pub mod builtins;
+pub mod discovery;
+pub mod machine;
+pub mod reader;
+pub mod rights;
+pub mod specs;

@@ -1,0 +1,136 @@
+name: Test & Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --all-targets --locked
+
+  check-version:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      create: ${{ steps.check.outputs.create }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Read version from Cargo.toml
+        id: version
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "apica-system") | .version')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $VERSION"
+
+      - name: Compare with latest release
+        id: check
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          LATEST=$(gh release view --json tagName --jq .tagName 2>/dev/null || echo "none")
+          echo "Latest release: $LATEST"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists, skipping release."
+            echo "create=false" >> "$GITHUB_OUTPUT"
+          elif [ "$LATEST" = "$TAG" ]; then
+            echo "Version unchanged, skipping release."
+            echo "create=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version detected: $TAG"
+            echo "create=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-version
+    if: needs.check-version.outputs.create == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64, ext: "" }
+          - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, name: linux-arm64, ext: "" }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, name: windows-x64, ext: ".exe" }
+          - { os: windows-2022, target: aarch64-pc-windows-msvc, name: windows-arm64, ext: ".exe" }
+          - { os: macos-15, target: x86_64-apple-darwin, name: macos-x64, ext: "" }
+          - { os: macos-15, target: aarch64-apple-darwin, name: macos-arm64, ext: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux ARM64 cross compiler
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Prepare binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/Apica${{ matrix.ext }}" \
+             "dist/Apica-${{ matrix.name }}${{ matrix.ext }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Apica-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    needs: [check-version, build]
+    if: needs.check-version.outputs.create == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create tag and release
+        run: |
+          gh release create "${{ needs.check-version.outputs.tag }}" artifacts/* \
+            --target "$GITHUB_SHA" \
+            --title "apica-system ${{ needs.check-version.outputs.tag }}" \
+            --generate-notes
