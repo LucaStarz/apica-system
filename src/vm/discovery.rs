@@ -117,6 +117,20 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             r.read_u16()?;
             r.read_u8()?;
         }
+        A::LoadFunction => {
+            r.read_u16()?;
+            r.read_type_value(0)?;
+        }
+        A::Lambda => {
+            // The body is code of its own, not top-level declarations.
+            r.read_type_value(0)?;
+            let body_len = r.read_u32()? as usize;
+            r.pc = r.pc.saturating_add(body_len);
+        }
+        A::CallValue => {
+            r.read_u8()?;
+            r.read_bool()?;
+        }
         A::BuiltinFunctionCall => {
             r.read_u32()?;
             r.read_u8()?;

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0]
+
+Requires `apica-common` 0.5.0.
+
+### Added
+
+- Function values: `LoadFunction` pushes a declared function, `Lambda` pushes a lambda
+  and skips its body, `CallValue` calls the function value below the arguments.
+  Calling a `null` function throws `NullOperationError`, a wrong number of arguments
+  throws `ArgumentError`.
+
+### Fixed
+
+- Calling a function emitted after the running entrypoint (or global initializer) no
+  longer silently ends that entrypoint.
+
 ## [0.4.0]
 
 First tracked release. Complete rewrite of the runtime on top of `apica-common` 0.4.2:

@@ -14,7 +14,7 @@ use apica_common::operations as ops;
 use apica_common::results::{Element, ElementModifier, Signal};
 use apica_common::utils::boolean_state;
 use apica_common::values::dict_value::{DictKey, DictValue};
-use apica_common::values::{ErrorValue, ListValue, ReferenceValue, TypeValue, Value};
+use apica_common::values::{ErrorValue, FunctionValue, ListValue, ReferenceValue, TypeValue, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +36,18 @@ const GLOBAL_REF_TAG: u32 = 1 << 31;
 struct CallFrame {
     return_pc: usize,
     locals_base: usize,
+    result: CallResult,
+}
+
+/// What a call leaves on the caller's stack when it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallResult {
+    /// `Call`: whatever the callee returns (nothing after a blank return).
+    AsReturned,
+    /// `CallValue` used as a value: exactly one value, `null` after a blank return.
+    Value,
+    /// `CallValue` used as a statement: nothing, a returned value is dropped.
+    Nothing,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,14 +244,14 @@ impl VirtualMachine {
         }
     }
 
-    fn return_from_call(&mut self) -> Option<usize> {
+    fn return_from_call(&mut self) -> Option<(usize, CallResult)> {
         let frame = self.call_frames.pop()?;
         self.locals.truncate(frame.locals_base);
         let depth = self.call_frames.len();
         while self.try_frames.last().is_some_and(|t| t.call_depth > depth) {
             self.try_frames.pop();
         }
-        Some(frame.return_pc)
+        Some((frame.return_pc, frame.result))
     }
 
     fn execute_range(
@@ -250,8 +262,11 @@ impl VirtualMachine {
     ) -> Result<(), VmError> {
         let mut pc = start_pc;
         let mut fuel = self.fuel_budget;
+        // `end_pc` bounds the code being run, not the functions it calls: a function
+        // (or a lambda) can be emitted after it, so the range only ends at its own depth.
+        let base_depth = self.call_frames.len();
 
-        while pc < end_pc {
+        while pc < end_pc || self.call_frames.len() > base_depth {
             if fuel == 0 {
                 return Err(VmError::FuelExhausted);
             }
@@ -496,12 +511,110 @@ impl VirtualMachine {
                     self.call_frames.push(CallFrame {
                         return_pc: pc,
                         locals_base: new_base,
+                        result: CallResult::AsReturned,
+                    });
+                    pc = target_pc;
+                }
+
+                ApicaBytecode::LoadFunction => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let func_idx = r.read_u16()?;
+                    let signature = r.read_type_value(0)?;
+                    pc = r.pc;
+
+                    let address = *self
+                        .functions
+                        .get(&func_idx)
+                        .ok_or(VmError::UndefinedFunction(func_idx))?;
+                    self.push(Element::init(function_value(address, signature)?))?;
+                }
+
+                ApicaBytecode::Lambda => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let signature = r.read_type_value(0)?;
+                    let body_len = r.read_u32()? as usize;
+                    let body_start = r.pc;
+                    let body_end = body_start.saturating_add(body_len);
+                    if body_end > self.code.len() {
+                        return Err(VmError::CorruptedBytecode("Lambda body out of bounds"));
+                    }
+                    self.push(Element::init(function_value(body_start, signature)?))?;
+                    pc = body_end;
+                }
+
+                ApicaBytecode::CallValue => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let argc = r.read_u8()? as usize;
+                    let wants_value = r.read_bool()?;
+                    pc = r.pc;
+
+                    if argc >= self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let callee = self.stack.remove(self.stack.len() - argc - 1);
+                    let target_pc = match &callee.value {
+                        Value::Function(func) => match func.address {
+                            Some(_) if func.arity() != argc => {
+                                self.stack.truncate(self.stack.len() - argc);
+                                let signal = Signal::error(
+                                    errors::ARGUMENT_ERROR,
+                                    format!(
+                                        "Function {} expects {} argument(s), got {argc}",
+                                        ops::repr_type(&func.r#type),
+                                        func.arity()
+                                    ),
+                                );
+                                self.dispatch_signal(signal, &mut pc)?;
+                                continue;
+                            }
+                            Some(address) => address as usize,
+                            None => {
+                                self.stack.truncate(self.stack.len() - argc);
+                                self.dispatch_signal(null_function_call_error(), &mut pc)?;
+                                continue;
+                            }
+                        },
+                        Value::Null => {
+                            self.stack.truncate(self.stack.len() - argc);
+                            self.dispatch_signal(null_function_call_error(), &mut pc)?;
+                            continue;
+                        }
+                        _ => {
+                            self.stack.truncate(self.stack.len() - argc);
+                            let signal = Signal::error(
+                                errors::TYPE_ERROR,
+                                "Only a function value can be called",
+                            );
+                            self.dispatch_signal(signal, &mut pc)?;
+                            continue;
+                        }
+                    };
+
+                    if self.call_frames.len() >= MAX_CALL_DEPTH {
+                        return Err(VmError::StackOverflow);
+                    }
+
+                    let caller_end = self.locals_base() + LOCAL_SLOTS_PER_FRAME;
+                    let new_base = self.locals.len().max(caller_end);
+                    self.locals
+                        .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
+                    self.call_frames.push(CallFrame {
+                        return_pc: pc,
+                        locals_base: new_base,
+                        result: if wants_value {
+                            CallResult::Value
+                        } else {
+                            CallResult::Nothing
+                        },
                     });
                     pc = target_pc;
                 }
 
                 ApicaBytecode::BlankReturn => {
-                    if let Some(return_pc) = self.return_from_call() {
+                    if let Some((return_pc, result)) = self.return_from_call() {
+                        if result == CallResult::Value {
+                            self.push(Element::init(Value::Null))?;
+                        }
                         pc = return_pc;
                     } else {
                         break;
@@ -509,8 +622,10 @@ impl VirtualMachine {
                 }
                 ApicaBytecode::FilledReturn => {
                     let ret_val = self.pop()?;
-                    if let Some(return_pc) = self.return_from_call() {
-                        self.push(ret_val)?;
+                    if let Some((return_pc, result)) = self.return_from_call() {
+                        if result != CallResult::Nothing {
+                            self.push(ret_val)?;
+                        }
                         pc = return_pc;
                     } else {
                         self.push(ret_val)?;
@@ -993,4 +1108,22 @@ fn dangling_reference_error() -> Signal {
         errors::DEREFERENCE_ERROR,
         "Dangling reference: the referenced variable no longer exists",
     )
+}
+
+fn null_function_call_error() -> Signal {
+    Signal::error(errors::NULL_OPERATION_ERROR, "Cannot call a null function")
+}
+
+/// Function value of signature `signature` whose body starts at `address`.
+fn function_value(address: usize, mut signature: TypeValue) -> Result<Value, VmError> {
+    if signature.kind != TypeBytecode::Function || signature.contained.is_empty() {
+        return Err(VmError::CorruptedBytecode("Expected a function type"));
+    }
+    let address = u32::try_from(address)
+        .map_err(|_| VmError::CorruptedBytecode("Function address out of range"))?;
+    signature.is_nullable = false;
+    Ok(Value::Function(Box::new(FunctionValue {
+        address: Some(address),
+        r#type: signature,
+    })))
 }

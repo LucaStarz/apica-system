@@ -123,10 +123,6 @@ impl<'a> BytecodeReader<'a> {
             contained.push(self.read_type_value(depth + 1)?);
         }
 
-        Ok(TypeValue {
-            kind,
-            is_nullable,
-            contained,
-        })
+        Ok(TypeValue::with_contained(kind, is_nullable, contained))
     }
 }
