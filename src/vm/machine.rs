@@ -14,7 +14,9 @@ use apica_common::operations as ops;
 use apica_common::results::{Element, ElementModifier, Signal};
 use apica_common::utils::boolean_state;
 use apica_common::values::dict_value::{DictKey, DictValue};
-use apica_common::values::{ErrorValue, FunctionValue, ListValue, ReferenceValue, TypeValue, Value};
+use apica_common::values::{
+    ErrorValue, FunctionValue, ListValue, ReferenceValue, StructValue, TypeValue, Value,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +38,9 @@ const GLOBAL_REF_TAG: u32 = 1 << 31;
 struct CallFrame {
     return_pc: usize,
     locals_base: usize,
+    /// Height of the stack under the arguments: the return drops whatever the callee
+    /// left above it.
+    stack_base: usize,
     result: CallResult,
 }
 
@@ -244,9 +249,23 @@ impl VirtualMachine {
         }
     }
 
+    /// Value a reference designates: its slot, then each field of its path.
+    fn resolve_ref_target(&mut self, reference: &ReferenceValue) -> Result<&mut Value, Signal> {
+        let Some(abs_index) = reference.index else {
+            return Err(Signal::null_operation_error("*"));
+        };
+        let element = self.resolve_ref_mut(abs_index).ok_or_else(dangling_reference_error)?;
+        let mut value = &mut element.value;
+        for &field in &reference.path {
+            value = field_mut(value, field)?;
+        }
+        Ok(value)
+    }
+
     fn return_from_call(&mut self) -> Option<(usize, CallResult)> {
         let frame = self.call_frames.pop()?;
         self.locals.truncate(frame.locals_base);
+        self.stack.truncate(frame.stack_base);
         let depth = self.call_frames.len();
         while self.try_frames.last().is_some_and(|t| t.call_depth > depth) {
             self.try_frames.pop();
@@ -306,7 +325,8 @@ impl VirtualMachine {
                             .set_logical_size(clamp_dimension(specs.renderer_width), clamp_dimension(specs.renderer_height)),
                         SpecificationBytecode::Id
                         | SpecificationBytecode::Version
-                        | SpecificationBytecode::LoggerActivation => {}
+                        | SpecificationBytecode::LoggerActivation
+                        | SpecificationBytecode::Icon => {}
                     }
                     pc = r.pc;
                 }
@@ -464,8 +484,9 @@ impl VirtualMachine {
                 ApicaBytecode::Call => {
                     let mut r = BytecodeReader::new(&self.code, pc);
                     let func_idx = r.read_u16()?;
-                    let _arg_count = r.read_u8()?;
+                    let arg_count = r.read_u8()? as usize;
                     pc = r.pc;
+                    let stack_base = self.stack.len().saturating_sub(arg_count);
 
                     let target_pc = *self
                         .functions
@@ -485,6 +506,7 @@ impl VirtualMachine {
                     self.call_frames.push(CallFrame {
                         return_pc: pc,
                         locals_base: new_base,
+                        stack_base,
                         result: CallResult::AsReturned,
                     });
                     pc = target_pc;
@@ -572,9 +594,11 @@ impl VirtualMachine {
                     let new_base = self.locals.len().max(caller_end);
                     self.locals
                         .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
+                    let stack_base = self.stack.len().saturating_sub(argc);
                     self.call_frames.push(CallFrame {
                         return_pc: pc,
                         locals_base: new_base,
+                        stack_base,
                         result: if wants_value {
                             CallResult::Value
                         } else {
@@ -645,6 +669,37 @@ impl VirtualMachine {
                     }
                 }
 
+                ApicaBytecode::BuiltinMethodCallOnPlace => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let id_raw = r.read_u32()?;
+                    let argc = r.read_u8()? as usize;
+                    pc = r.pc;
+
+                    let method = BuiltinMethodBytecode::from_u32(id_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown BuiltinMethodBytecode"))?;
+                    if argc + 1 > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split = self.stack.len() - argc;
+                    let args: Vec<Element> = self.stack.drain(split..).collect();
+                    let receiver = self.pop()?;
+                    let result = match &receiver.value {
+                        Value::Reference(reference) => {
+                            let reference = (**reference).clone();
+                            self.resolve_ref_target(&reference)
+                                .and_then(|target| ops::methods::call_on_place(target, method, &args))
+                        }
+                        _ => Err(Signal::error(
+                            errors::METHOD_ERROR,
+                            format!("Method `{}` needs a variable to modify", method.source_name()),
+                        )),
+                    };
+                    match result {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
                 ApicaBytecode::MemberAccess | ApicaBytecode::ConditionalMemberAccess => {
                     let receiver = self.pop()?;
                     let eval_res = {
@@ -669,7 +724,29 @@ impl VirtualMachine {
                 ApicaBytecode::Assign => {
                     let left = self.pop()?;
                     let right = self.pop()?;
-                    if let Value::Reference(ref_val) = left.value {
+                    if let Value::Reference(ref_val) = &left.value
+                        && !ref_val.path.is_empty()
+                    {
+                        // Through a field: the field takes the value as it is, like a
+                        // variable that is assigned for the first time.
+                        match self.resolve_ref_target(ref_val) {
+                            Ok(target) => {
+                                let mut slot = Element::init(std::mem::replace(target, Value::Null));
+                                let result = if matches!(slot.value, Value::Null) {
+                                    slot.value = right.value.clone();
+                                    Ok(right)
+                                } else {
+                                    ops::assign(&mut slot, &right)
+                                };
+                                *target = slot.value;
+                                match result {
+                                    Ok(result) => self.push(result)?,
+                                    Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                                }
+                            }
+                            Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                        }
+                    } else if let Value::Reference(ref_val) = left.value {
                         let Some(abs_index) = ref_val.index else {
                             let signal = Signal::null_operation_error("=");
                             self.dispatch_signal(signal, &mut pc)?;
@@ -873,11 +950,19 @@ impl VirtualMachine {
                     self.push(Element::init(Value::Reference(Box::new(ReferenceValue {
                         index: Some(abs_index),
                         r#type: TypeValue::new(TypeBytecode::Any, true),
+                        path: Vec::new(),
                     }))))?;
                 }
                 ApicaBytecode::Dereference => {
                     let r = self.pop()?;
-                    if let Value::Reference(ref_val) = r.value {
+                    if let Value::Reference(ref_val) = &r.value
+                        && !ref_val.path.is_empty()
+                    {
+                        match self.resolve_ref_target(ref_val).map(|v| v.clone()) {
+                            Ok(value) => self.push(Element::init(value))?,
+                            Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                        }
+                    } else if let Value::Reference(ref_val) = r.value {
                         if let Some(abs_index) = ref_val.index {
                             match self.resolve_ref_mut(abs_index).map(|el| el.clone()) {
                                 Some(el) => self.push(el)?,
@@ -989,6 +1074,96 @@ impl VirtualMachine {
                     }))))?;
                 }
 
+                ApicaBytecode::BuildStruct => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let name: Box<str> = r.read_str()?.into();
+                    let count = r.read_u16()? as usize;
+                    let mut names = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        names.push(Box::<str>::from(r.read_str()?));
+                    }
+                    pc = r.pc;
+
+                    if count > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split = self.stack.len() - count;
+                    let fields = names
+                        .into_iter()
+                        .zip(self.stack.drain(split..).map(|el| el.value))
+                        .collect();
+                    self.push(Element::init(Value::Struct(Box::new(StructValue {
+                        name,
+                        fields: Some(fields),
+                    }))))?;
+                }
+
+                ApicaBytecode::FieldGet => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let field = r.read_u16()?;
+                    pc = r.pc;
+                    let mut target = self.pop()?;
+                    let result = match &mut target.value {
+                        Value::Reference(reference) => {
+                            let reference = (**reference).clone();
+                            self.resolve_ref_target(&reference)
+                                .and_then(|instance| field_mut(instance, field).map(|v| v.clone()))
+                        }
+                        instance => field_mut(instance, field).map(|v| v.clone()),
+                    };
+                    match result {
+                        Ok(value) => self.push(Element::init(value))?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::FieldRef => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let field = r.read_u16()?;
+                    pc = r.pc;
+                    let mut target = self.pop()?;
+                    match &mut target.value {
+                        Value::Reference(reference) if reference.index.is_some() => {
+                            reference.path.push(field);
+                            self.push(target)?;
+                        }
+                        Value::Reference(_) | Value::Null => {
+                            self.dispatch_signal(Signal::null_operation_error("."), &mut pc)?;
+                        }
+                        _ => {
+                            let signal = Signal::error(
+                                errors::TYPE_ERROR,
+                                "Only a reference designates the field of an instance",
+                            );
+                            self.dispatch_signal(signal, &mut pc)?;
+                        }
+                    }
+                }
+
+                ApicaBytecode::FieldSet => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let field = r.read_u16()?;
+                    pc = r.pc;
+                    let reference = self.pop()?;
+                    let value = self.pop()?;
+                    let Value::Reference(reference) = reference.value else {
+                        let signal = Signal::error(
+                            errors::TYPE_ERROR,
+                            "Only a reference designates the field of an instance",
+                        );
+                        self.dispatch_signal(signal, &mut pc)?;
+                        continue;
+                    };
+                    let stored = self
+                        .resolve_ref_target(&reference)
+                        .and_then(|instance| field_mut(instance, field))
+                        .map(|slot| *slot = value.value.clone());
+                    match stored {
+                        Ok(()) => self.push(value)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
                 ApicaBytecode::BuildDict => {
                     let mut r = BytecodeReader::new(&self.code, pc);
                     let count = r.read_u32()? as usize;
@@ -1071,6 +1246,23 @@ fn dangling_reference_error() -> Signal {
         errors::DEREFERENCE_ERROR,
         "Dangling reference: the referenced variable no longer exists",
     )
+}
+
+/// Field `field` of the instance `value`.
+fn field_mut(value: &mut Value, field: u16) -> Result<&mut Value, Signal> {
+    match value {
+        Value::Struct(instance) => {
+            let name = instance.plain_name().to_string();
+            match &mut instance.fields {
+                Some(fields) => fields.get_mut(field as usize).map(|(_, v)| v).ok_or_else(|| {
+                    Signal::error(errors::TYPE_ERROR, format!("`{name}` has no field #{field}"))
+                }),
+                None => Err(Signal::null_operation_error(".")),
+            }
+        }
+        Value::Null => Err(Signal::null_operation_error(".")),
+        _ => Err(Signal::error(errors::TYPE_ERROR, "Only a structure instance has fields")),
+    }
 }
 
 fn null_function_call_error() -> Signal {

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0]
+
+Requires `apica-common` 0.8.0.
+
+### Added
+
+- Structures: the VM runs `BuildStruct`, `FieldGet`, `FieldRef` and `FieldSet`, reads
+  `struct<Name>` types, and follows the field path of a reference when it dereferences
+  it or assigns through it.
+- Shapes: `DrawRectangleAt`, `DrawRectangleOutlineAt`, `DrawCircleAt`,
+  `DrawCircleOutlineAt`, `DrawEllipseAt`, `DrawEllipseOutlineAt` and `DrawLineAt`
+  (position, size, `0xRRGGBB` colour), drawn anti-aliased by a built-in shape shader.
+- `icon` spec. `APICA::GetInstalledApps()` returns an `APICA::AppInfo` per
+  application: its name and its specs, null when not declared.
+- `APICA::LoadAppIcon(name)` (`MENU` right) loads the icon of an installed application;
+  `APICA::DrawSprite2DScaledAt` draws a sprite at a given size.
+- `BuiltinMethodCallOnPlace`: the collection methods `push`, `pop`, `insert`,
+  `remove_at`, `remove` and `clear` modify the variable, attribute or referenced value
+  they are called on.
+
+### Fixed
+
+- A function call drops whatever its callee left on the stack when it returns.
+- The window clear colour is converted to linear on an sRGB surface, so it shows as
+  given instead of lighter.
+
 ## [0.7.0]
 
 Requires `apica-common` 0.7.0.

@@ -36,6 +36,56 @@ pub struct KeyState {
     pub just_released: bool,
 }
 
+/// Outline of a shape drawn by the `Draw…At` shape builtins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rectangle,
+    Ellipse,
+}
+
+/// A coloured shape: the rectangle or the ellipse inscribed in the box at `(x, y)` of
+/// size `width` x `height`, turned by `angle` radians around the box's centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub angle: f32,
+    /// Width of the outline in logical pixels, `None` for a filled shape.
+    pub outline: Option<f32>,
+    pub color: (u8, u8, u8),
+}
+
+impl Shape {
+    /// Axis-aligned shape filling the box at `(x, y)`.
+    pub const fn boxed(kind: ShapeKind, x: f32, y: f32, width: f32, height: f32, color: (u8, u8, u8)) -> Self {
+        Self { kind, x, y, width, height, angle: 0.0, outline: None, color }
+    }
+
+    /// Ellipse of radii `rx` and `ry` centred on `(cx, cy)`.
+    pub const fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, color: (u8, u8, u8)) -> Self {
+        Self::boxed(ShapeKind::Ellipse, cx - rx, cy - ry, 2.0 * rx, 2.0 * ry, color)
+    }
+
+    /// Segment from `(x1, y1)` to `(x2, y2)`: a rectangle `thickness` wide, turned
+    /// along the segment.
+    pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: (u8, u8, u8)) -> Self {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let length = dx.hypot(dy);
+        let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+        Self {
+            angle: dy.atan2(dx),
+            ..Self::boxed(ShapeKind::Rectangle, cx - length / 2.0, cy - thickness / 2.0, length, thickness, color)
+        }
+    }
+
+    pub const fn outlined(self, thickness: f32) -> Self {
+        Self { outline: Some(thickness), ..self }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     ClearColor {
@@ -57,6 +107,8 @@ pub enum RenderCommand {
         frame: u64,
         x: f32,
         y: f32,
+        /// Drawn size; `None` keeps the frame's size.
+        size: Option<(f32, f32)>,
     },
     LoadFont {
         id: u64,
@@ -86,13 +138,15 @@ pub enum RenderCommand {
     UseShader {
         shader: u64,
     },
+    /// Shapes are always drawn with the built-in shape shader.
+    DrawShape(Shape),
 }
 
 impl RenderCommand {
     /// Commands that change the renderer's state (GPU resources, clear colour,
     /// active shader), as opposed to drawing: they must survive an application switch.
     pub const fn is_state_command(&self) -> bool {
-        !matches!(self, Self::DrawSprite2D { .. } | Self::DisplayText { .. })
+        !matches!(self, Self::DrawSprite2D { .. } | Self::DisplayText { .. } | Self::DrawShape(_))
     }
 }
 

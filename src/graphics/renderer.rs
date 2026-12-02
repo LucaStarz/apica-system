@@ -3,7 +3,7 @@ use crate::graphics::font_atlas::{
     generate_builtin_font_rgba,
 };
 use crate::host::types::{BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR};
-use crate::host::{HeadlessHost, RenderCommand};
+use crate::host::{HeadlessHost, RenderCommand, Shape, ShapeKind};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,6 +15,7 @@ const BUILTIN_FONT_SHEET_ID: u64 = 0;
 
 const SHADER_PRELUDE: &str = include_str!("shader_prelude.wgsl");
 const BUILTIN_SHADER: &str = include_str!("builtin_shader.wgsl");
+const SHAPE_SHADER: &str = include_str!("shape_shader.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,6 +32,50 @@ struct ScreenUniform {
 struct SpriteInstance {
     pos_size: [f32; 4],
     uv_rect: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShapeInstance {
+    rect: [f32; 4],
+    color: [f32; 4],
+    /// Kind, outlined (0 or 1), outline width, angle: see `shape_shader.wgsl`.
+    params: [f32; 4],
+}
+
+/// One draw call: instances drawn with the same pipeline and texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Batch {
+    Sprites { shader: u64, sheet: u64, range: std::ops::Range<u32> },
+    Shapes(std::ops::Range<u32>),
+}
+
+/// Growable GPU vertex buffer of instances of `T`.
+struct InstanceBuffer {
+    label: &'static str,
+    buffer: wgpu::Buffer,
+    capacity: usize,
+}
+
+impl InstanceBuffer {
+    fn new<T>(device: &wgpu::Device, label: &'static str, capacity: usize) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (capacity * std::mem::size_of::<T>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { label, buffer, capacity }
+    }
+
+    fn upload<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[T]) {
+        if instances.len() > self.capacity {
+            *self = Self::new::<T>(device, self.label, instances.len().next_power_of_two());
+        }
+        if !instances.is_empty() {
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
+        }
+    }
 }
 
 struct GpuSpritesheet {
@@ -59,8 +104,9 @@ pub struct GpuRenderer {
     screen_bind_group: wgpu::BindGroup,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
+    instance_buffer: InstanceBuffer,
+    shape_pipeline: wgpu::RenderPipeline,
+    shape_buffer: InstanceBuffer,
     spritesheets: HashMap<u64, GpuSpritesheet>,
     fonts: HashMap<u64, u64>,
     logical_size: (u32, u32),
@@ -192,13 +238,20 @@ impl GpuRenderer {
             "apica_2d_pipeline",
         );
 
-        let initial_cap = 1024;
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sprite_instance_buffer"),
-            size: (initial_cap * std::mem::size_of::<SpriteInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let instance_buffer =
+            InstanceBuffer::new::<SpriteInstance>(&device, "sprite_instance_buffer", 1024);
+
+        let shape_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("apica_shape_shader"),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHADER_PRELUDE}\n{SHAPE_SHADER}").into()),
         });
+        let shape_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("apica_shape_pipeline_layout"),
+            bind_group_layouts: &[Some(&screen_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shape_pipeline = create_shape_pipeline(&device, &shape_layout, format, &shape_module);
+        let shape_buffer = InstanceBuffer::new::<ShapeInstance>(&device, "shape_instance_buffer", 256);
 
         let mut renderer = Self {
             surface,
@@ -217,11 +270,12 @@ impl GpuRenderer {
             texture_bind_group_layout,
             sampler,
             instance_buffer,
-            instance_capacity: initial_cap,
+            shape_pipeline,
+            shape_buffer,
             spritesheets: HashMap::new(),
             fonts: HashMap::new(),
             logical_size: initial_logical_size,
-            clear_color: rgb_to_color(DEFAULT_CLEAR_COLOR),
+            clear_color: rgb_to_color(DEFAULT_CLEAR_COLOR, format.is_srgb()),
         };
 
         let font_rgba = generate_builtin_font_rgba();
@@ -405,13 +459,13 @@ impl GpuRenderer {
     pub fn render(&mut self, commands: &[RenderCommand]) -> Vec<String> {
         let mut errors = Vec::new();
         let mut instances = Vec::new();
-        // (shader, spritesheet, instances) of each draw call.
-        let mut batches: Vec<(u64, u64, std::ops::Range<u32>)> = Vec::new();
+        let mut shapes = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
 
         for cmd in commands {
             match cmd {
                 &RenderCommand::ClearColor { r, g, b } => {
-                    self.clear_color = rgb_to_color((r, g, b));
+                    self.clear_color = rgb_to_color((r, g, b), self.format.is_srgb());
                 }
                 RenderCommand::LoadSpritesheet2D {
                     id,
@@ -429,6 +483,7 @@ impl GpuRenderer {
                     frame,
                     x,
                     y,
+                    size,
                 } => {
                     let Some(sheet) = self.spritesheets.get(&spritesheet) else {
                         continue;
@@ -443,11 +498,14 @@ impl GpuRenderer {
 
                     let idx = instances.len() as u32;
                     instances.push(SpriteInstance {
-                        pos_size: [x, y, sheet.frame_width, sheet.frame_height],
+                        pos_size: match size {
+                            Some((width, height)) => [x, y, width, height],
+                            None => [x, y, sheet.frame_width, sheet.frame_height],
+                        },
                         uv_rect: [col * uv_w, row * uv_h, uv_w, uv_h],
                     });
 
-                    push_instance(&mut batches, self.active_shader, spritesheet, idx);
+                    push_sprite(&mut batches, self.active_shader, spritesheet, idx);
                 }
                 RenderCommand::LoadFont { id, full_path } => {
                     let custom_sheet_id = 0x8000_0000_0000_0000 | *id;
@@ -504,7 +562,7 @@ impl GpuRenderer {
                                 uv_rect: [col * uv_w, row * uv_h, uv_w, uv_h],
                             });
 
-                            push_instance(&mut batches, self.active_shader, sheet_id, idx);
+                            push_sprite(&mut batches, self.active_shader, sheet_id, idx);
                         }
                         cursor_x += glyph_size;
                     }
@@ -530,26 +588,18 @@ impl GpuRenderer {
                 &RenderCommand::UseShader { shader } => {
                     self.active_shader = shader;
                 }
+                RenderCommand::DrawShape(shape) => {
+                    if let Some(instance) = shape_instance(shape, self.format.is_srgb()) {
+                        let idx = shapes.len() as u32;
+                        shapes.push(instance);
+                        push_shape(&mut batches, idx);
+                    }
+                }
             }
         }
 
-        if instances.len() > self.instance_capacity {
-            self.instance_capacity = instances.len().next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sprite_instance_buffer"),
-                size: (self.instance_capacity * std::mem::size_of::<SpriteInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-
-        if !instances.is_empty() {
-            self.queue.write_buffer(
-                &self.instance_buffer,
-                0,
-                bytemuck::cast_slice(&instances),
-            );
-        }
+        self.instance_buffer.upload(&self.device, &self.queue, &instances);
+        self.shape_buffer.upload(&self.device, &self.queue, &shapes);
 
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
@@ -595,20 +645,33 @@ impl GpuRenderer {
 
             if !batches.is_empty() {
                 rpass.set_bind_group(0, &self.screen_bind_group, &[]);
-                rpass.set_vertex_buffer(0, self.instance_buffer.slice(..));
 
-                let mut bound_shader = None;
-                for (shader, sheet_id, range) in batches {
-                    let Some(sheet) = self.spritesheets.get(&sheet_id) else {
-                        continue;
-                    };
-                    if bound_shader != Some(shader) {
-                        // An unknown (unloaded or failed) shader draws with the built-in one.
-                        rpass.set_pipeline(self.pipeline_for(shader));
-                        bound_shader = Some(shader);
+                // `None`: the shape pipeline is bound.
+                let mut bound_shader = Some(u64::MAX);
+                for batch in batches {
+                    match batch {
+                        Batch::Sprites { shader, sheet, range } => {
+                            let Some(sheet) = self.spritesheets.get(&sheet) else {
+                                continue;
+                            };
+                            if bound_shader != Some(shader) {
+                                // An unknown (unloaded or failed) shader draws with the built-in one.
+                                rpass.set_pipeline(self.pipeline_for(shader));
+                                rpass.set_vertex_buffer(0, self.instance_buffer.buffer.slice(..));
+                                bound_shader = Some(shader);
+                            }
+                            rpass.set_bind_group(1, &sheet.bind_group, &[]);
+                            rpass.draw(0..4, range);
+                        }
+                        Batch::Shapes(range) => {
+                            if bound_shader.is_some() {
+                                rpass.set_pipeline(&self.shape_pipeline);
+                                rpass.set_vertex_buffer(0, self.shape_buffer.buffer.slice(..));
+                                bound_shader = None;
+                            }
+                            rpass.draw(0..4, range);
+                        }
                     }
-                    rpass.set_bind_group(1, &sheet.bind_group, &[]);
-                    rpass.draw(0..4, range);
                 }
             }
         }
@@ -625,20 +688,91 @@ fn prelude_line_count() -> usize {
     SHADER_PRELUDE.lines().count() + 1
 }
 
-/// Adds instance `idx` to the last draw call when it uses the same shader and
-/// spritesheet, or starts a new one.
-fn push_instance(
-    batches: &mut Vec<(u64, u64, std::ops::Range<u32>)>,
-    shader: u64,
-    sheet: u64,
-    idx: u32,
-) {
-    if let Some((last_shader, last_sheet, range)) = batches.last_mut()
+/// Adds sprite instance `idx` to the last draw call when it draws sprites with the
+/// same shader and spritesheet, or starts a new one.
+fn push_sprite(batches: &mut Vec<Batch>, shader: u64, sheet: u64, idx: u32) {
+    if let Some(Batch::Sprites { shader: last_shader, sheet: last_sheet, range }) = batches.last_mut()
         && *last_shader == shader && *last_sheet == sheet && range.end == idx {
             range.end += 1;
             return;
         }
-    batches.push((shader, sheet, idx..idx + 1));
+    batches.push(Batch::Sprites { shader, sheet, range: idx..idx + 1 });
+}
+
+/// Adds shape instance `idx` to the last draw call when it draws shapes, or starts a
+/// new one.
+fn push_shape(batches: &mut Vec<Batch>, idx: u32) {
+    if let Some(Batch::Shapes(range)) = batches.last_mut()
+        && range.end == idx {
+            range.end += 1;
+            return;
+        }
+    batches.push(Batch::Shapes(idx..idx + 1));
+}
+
+/// Instance of `shape`, `None` when it covers nothing (empty or not finite).
+/// `srgb_surface`: the surface expects linear colours, which `color` is converted to.
+fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
+    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b) } = *shape;
+    let values = [x, y, width, height, angle, outline.unwrap_or(0.0)];
+    if values.iter().any(|v| !v.is_finite()) || width <= 0.0 || height <= 0.0 || outline == Some(0.0) {
+        return None;
+    }
+    let channel = |c| surface_channel(c, srgb_surface);
+    let kind = match kind {
+        ShapeKind::Rectangle => 0.0,
+        ShapeKind::Ellipse => 1.0,
+    };
+    Some(ShapeInstance {
+        rect: [x, y, width, height],
+        color: [channel(r), channel(g), channel(b), 1.0],
+        params: [kind, f32::from(u8::from(outline.is_some())), outline.unwrap_or(0.0), angle],
+    })
+}
+
+fn create_shape_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    module: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    let attribute = |location: u32| wgpu::VertexAttribute {
+        offset: 16 * u64::from(location),
+        shader_location: location,
+        format: wgpu::VertexFormat::Float32x4,
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("apica_shape_pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_shape"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<ShapeInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[attribute(0), attribute(1), attribute(2)],
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_shape"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn create_pipeline(
@@ -694,11 +828,73 @@ fn create_pipeline(
     })
 }
 
-fn rgb_to_color((r, g, b): (u8, u8, u8)) -> wgpu::Color {
+/// Channel of a `0xRRGGBB` colour (sRGB, as the application wrote it) as the surface
+/// expects it: an sRGB surface takes linear values and encodes them back.
+fn surface_channel(c: u8, srgb_surface: bool) -> f32 {
+    let c = f32::from(c) / 255.0;
+    if !srgb_surface {
+        c
+    } else if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rgb_to_color((r, g, b): (u8, u8, u8), srgb_surface: bool) -> wgpu::Color {
+    let channel = |c| f64::from(surface_channel(c, srgb_surface));
     wgpu::Color {
-        r: f64::from(r) / 255.0,
-        g: f64::from(g) / 255.0,
-        b: f64::from(b) / 255.0,
+        r: channel(r),
+        g: channel(g),
+        b: channel(b),
         a: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Validates a WGSL module as the renderer builds it (prelude first).
+    fn validate(source: &str) {
+        let module = naga::front::wgsl::parse_str(&format!("{SHADER_PRELUDE}\n{source}"))
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn builtin_shaders_are_valid() {
+        validate(BUILTIN_SHADER);
+        validate(SHAPE_SHADER);
+    }
+
+    #[test]
+    fn shape_instances() {
+        let red = (255, 0, 0);
+        let rect = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 1.0, 2.0, 3.0, 4.0, red), false).unwrap();
+        assert_eq!(rect.rect, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(rect.color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(rect.params, [0.0, 0.0, 0.0, 0.0]);
+
+        let ring = shape_instance(&Shape::ellipse(10.0, 10.0, 5.0, 2.0, red).outlined(1.5), false).unwrap();
+        assert_eq!(ring.rect, [5.0, 8.0, 10.0, 4.0]);
+        assert_eq!(ring.params, [1.0, 1.0, 1.5, 0.0]);
+
+        // A vertical line: a rectangle as long as the segment, turned a quarter turn.
+        let line = shape_instance(&Shape::line(0.0, 0.0, 0.0, 10.0, 2.0, red), false).unwrap();
+        assert_eq!(line.rect, [-5.0, 4.0, 10.0, 2.0]);
+        assert!((line.params[3] - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+
+        // sRGB surfaces take linear values.
+        let grey = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 1.0, 1.0, (128, 255, 0)), true).unwrap();
+        assert!((grey.color[0] - 0.2158).abs() < 1e-3 && grey.color[1] == 1.0 && grey.color[2] == 0.0);
+
+        // Shapes that cover nothing are dropped.
+        assert!(shape_instance(&Shape::ellipse(0.0, 0.0, 0.0, 3.0, red), false).is_none());
+        assert!(shape_instance(&Shape::boxed(ShapeKind::Rectangle, f32::NAN, 0.0, 1.0, 1.0, red), false).is_none());
+        assert!(shape_instance(&Shape::line(1.0, 1.0, 1.0, 1.0, 2.0, red), false).is_none());
+        assert!(shape_instance(&Shape::ellipse(0.0, 0.0, 3.0, 3.0, red).outlined(0.0), false).is_none());
     }
 }

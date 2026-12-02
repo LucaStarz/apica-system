@@ -1,3 +1,5 @@
+use apica_common::bytecodes::SpecificationBytecode;
+
 #[derive(Debug, Clone)]
 pub struct AppSpecs {
     pub id: String,
@@ -8,6 +10,15 @@ pub struct AppSpecs {
     pub renderer_width: u64,
     pub renderer_height: u64,
     pub logger_enabled: bool,
+    pub icon: Option<String>,
+    /// Specifications the application declares (the others keep their default).
+    pub declared: Vec<SpecificationBytecode>,
+}
+
+impl AppSpecs {
+    pub fn declares(&self, spec: SpecificationBytecode) -> bool {
+        self.declared.contains(&spec)
+    }
 }
 
 impl Default for AppSpecs {
@@ -21,6 +32,8 @@ impl Default for AppSpecs {
             renderer_width: 800,
             renderer_height: 600,
             logger_enabled: false,
+            icon: None,
+            declared: Vec::new(),
         }
     }
 }

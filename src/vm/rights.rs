@@ -58,7 +58,8 @@ pub const fn required_rights(bytecode: BuiltinFunctionBytecode) -> VmRights {
         | B::SetSystemFavoriteColor
         | B::LoadNewApicaDistribuable
         | B::GetInstalledApps
-        | B::GetAppVersion => VmRights::Menu,
+        | B::GetAppVersion
+        | B::LoadAppIcon => VmRights::Menu,
 
         B::LoadApplication | B::QuitApplication
         | B::SetWindowTitle
