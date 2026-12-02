@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0]
+
+Requires `apica-common` 0.6.0.
+
+### Added
+
+- `APICA::LoadNewApicaDistribuable()` (requires `MENU`): opens the system file manager
+  (`rfd`, `gui` feature) to pick an Apica Distribuable (`.apd`), checks that the archive
+  contains `<NAME>.apb` (`NAME` being the name of the file) and extracts it into
+  `apps/<NAME>/`, replacing a previous installation. Returns `NAME`, `null` if the user
+  cancelled; a refused file (not a ZIP, missing bytecode, unsafe entry, invalid name,
+  `APICA_MENU`) throws `DistribuableInstallError` and changes nothing.
+- System settings (require `MENU` to set): `SetSystemBirthday` / `GetSystemBirthday`
+  (`"MM-DD"`, `null` until set), `SetSystemHourFormat` / `GetSystemHourFormat`
+  (`APICA::HourFormat.H12` or `H24`, default `H24`) and `SetSystemFavoriteColor` / `GetSystemFavoriteColor`
+  (`0xRRGGBB`, default `0x3A7BD5`). An invalid value throws `ArgumentError`.
+- `tests/apb/builtins/functions.apb` calls the new settings builtins.
+
 ## [0.5.0]
 
 Requires `apica-common` 0.5.0.
@@ -128,5 +146,7 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.6.0
+[0.5.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.5.0
 [0.4.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.4.0

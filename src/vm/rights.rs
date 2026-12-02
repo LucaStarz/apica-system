@@ -52,7 +52,11 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
 pub const fn required_rights(bytecode: BuiltinFunctionBytecode) -> VmRights {
     use BuiltinFunctionBytecode as B;
     match bytecode {
-        B::SetSystemLanguage => VmRights::Menu,
+        B::SetSystemLanguage
+        | B::SetSystemBirthday
+        | B::SetSystemHourFormat
+        | B::SetSystemFavoriteColor
+        | B::LoadNewApicaDistribuable => VmRights::Menu,
 
         B::LoadApplication | B::QuitApplication
         | B::SetWindowTitle

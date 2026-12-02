@@ -127,6 +127,11 @@ pub fn eval_builtin_function(
             }
             Ok(Element::init(Value::Null))
         }
+        B::LoadNewApicaDistribuable => match host.load_new_distribuable() {
+            Ok(Some(app_name)) => Ok(Element::init(Value::string(app_name))),
+            Ok(None) => Ok(Element::init(Value::String(None))),
+            Err(reason) => Err(Signal::error(errors::DISTRIBUABLE_INSTALL_ERROR, reason)),
+        },
 
         B::LogInfo => {
             host.log(LogLevel::Info, &join_log_args(args), false);
@@ -266,6 +271,46 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
         B::GetSystemLanguage => Ok(Element::init(Value::string(host.get_system_language()))),
+        B::SetSystemBirthday => {
+            let birthday = extract_str(arg(args, 0, "SetSystemBirthday")?, "SetSystemBirthday")?;
+            if !host.set_system_birthday(birthday) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid birthday `{birthday}` in `APICA::SetSystemBirthday`: expected \"MM-DD\""),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::GetSystemBirthday => Ok(Element::init(match host.get_system_birthday() {
+            Some(birthday) => Value::string(birthday),
+            None => Value::String(None),
+        })),
+        B::SetSystemHourFormat => {
+            let format = extract_u64(arg(args, 0, "SetSystemHourFormat")?, "SetSystemHourFormat")?;
+            if !host.set_system_hour_format(format) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid hour format `{format}` in `APICA::SetSystemHourFormat`: expected a member of `APICA::HourFormat`"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::GetSystemHourFormat => Ok(Element::init(Value::UnsignedInteger(Some(
+            host.get_system_hour_format(),
+        )))),
+        B::SetSystemFavoriteColor => {
+            let color = extract_u64(arg(args, 0, "SetSystemFavoriteColor")?, "SetSystemFavoriteColor")?;
+            if !host.set_system_favorite_color(color) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid color `{color:#X}` in `APICA::SetSystemFavoriteColor`: expected 0xRRGGBB"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::GetSystemFavoriteColor => Ok(Element::init(Value::UnsignedInteger(Some(
+            host.get_system_favorite_color(),
+        )))),
 
         B::GetDeltaTime => Ok(Element::init(Value::Float(Some(host.get_delta_time())))),
         B::GetFormattedDateTime => {
@@ -567,6 +612,108 @@ mod tests {
         eval_builtin_function(BuiltinFunctionBytecode::SetSystemLanguage, &[s("en")], VmRights::Menu, &mut host)
             .unwrap();
         assert_eq!(host.language, "en");
+    }
+
+    #[test]
+    fn system_settings_require_menu_rights() {
+        let settings = [
+            (BuiltinFunctionBytecode::SetSystemBirthday, s("12-25")),
+            (BuiltinFunctionBytecode::SetSystemHourFormat, u(12)),
+            (BuiltinFunctionBytecode::SetSystemFavoriteColor, u(0xFF8800)),
+        ];
+        for rights in [VmRights::Mod, VmRights::App] {
+            let mut host = HeadlessHost::new();
+            for (bytecode, value) in &settings {
+                let result = eval_builtin_function(*bytecode, std::slice::from_ref(value), rights, &mut host);
+                assert_eq!(error_name(result), errors::PERMISSION_DENIED_ERROR);
+            }
+            assert_eq!(host.birthday, None);
+            assert_eq!(host.hour_format, 24);
+        }
+    }
+
+    #[test]
+    fn system_settings() {
+        let mut host = HeadlessHost::new();
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element]| {
+            eval_builtin_function(bytecode, args, VmRights::Menu, host)
+        };
+        use BuiltinFunctionBytecode as B;
+
+        // Birthday: `null` until set, `"MM-DD"`.
+        assert!(matches!(call(&mut host, B::GetSystemBirthday, &[]).unwrap().value, Value::String(None)));
+        call(&mut host, B::SetSystemBirthday, &[s("02-29")]).unwrap();
+        assert!(matches!(
+            call(&mut host, B::GetSystemBirthday, &[]).unwrap().value,
+            Value::String(Some(ref b)) if b.as_ref() == "02-29"
+        ));
+        for bad in ["2-29", "02-30", "13-01", "00-10", "04-31", "12-00", "12/25", "+1-01", ""] {
+            assert_eq!(error_name(call(&mut host, B::SetSystemBirthday, &[s(bad)])), errors::ARGUMENT_ERROR, "{bad}");
+        }
+        assert_eq!(host.birthday, Some((2, 29)), "a refused birthday changes nothing");
+
+        // Hour format: a member of `APICA::HourFormat` (H12 = 12, H24 = 24).
+        assert!(matches!(call(&mut host, B::GetSystemHourFormat, &[]).unwrap().value, Value::UnsignedInteger(Some(24))));
+        call(&mut host, B::SetSystemHourFormat, &[u(12)]).unwrap();
+        assert!(matches!(call(&mut host, B::GetSystemHourFormat, &[]).unwrap().value, Value::UnsignedInteger(Some(12))));
+        assert_eq!(error_name(call(&mut host, B::SetSystemHourFormat, &[u(13)])), errors::ARGUMENT_ERROR);
+        assert_eq!(host.hour_format, 12);
+
+        // Favorite color: 0xRRGGBB.
+        call(&mut host, B::SetSystemFavoriteColor, &[u(0xFF8800)]).unwrap();
+        assert!(matches!(
+            call(&mut host, B::GetSystemFavoriteColor, &[]).unwrap().value,
+            Value::UnsignedInteger(Some(0xFF8800))
+        ));
+        assert_eq!(error_name(call(&mut host, B::SetSystemFavoriteColor, &[u(0x100_0000)])), errors::ARGUMENT_ERROR);
+        assert_eq!(host.favorite_color, 0xFF8800);
+    }
+
+    #[test]
+    fn load_new_distribuable_requires_menu_rights() {
+        for rights in [VmRights::Mod, VmRights::App] {
+            let mut host = HeadlessHost::new();
+            host.distribuable_picker = Box::new(|| panic!("the file manager must not open"));
+            let result =
+                eval_builtin_function(BuiltinFunctionBytecode::LoadNewApicaDistribuable, &[], rights, &mut host);
+            assert_eq!(error_name(result), errors::PERMISSION_DENIED_ERROR);
+        }
+    }
+
+    #[test]
+    fn load_new_distribuable_installs_the_picked_file() {
+        let call = |host: &mut HeadlessHost| {
+            eval_builtin_function(BuiltinFunctionBytecode::LoadNewApicaDistribuable, &[], VmRights::Menu, host)
+        };
+        let root = app_dir_with(&[]);
+        let mut host = HeadlessHost::new();
+        host.apps_dir = root.join("apps");
+        std::fs::create_dir_all(&host.apps_dir).unwrap();
+
+        // Cancelled: `null`.
+        host.distribuable_picker = Box::new(|| None);
+        assert!(matches!(call(&mut host).unwrap().value, Value::String(None)));
+
+        // Refused: `DistribuableInstallError`.
+        let not_a_zip = root.join("Game.apd");
+        std::fs::write(&not_a_zip, "not a zip").unwrap();
+        host.distribuable_picker = Box::new(move || Some(not_a_zip.clone()));
+        assert_eq!(error_name(call(&mut host)), errors::DISTRIBUABLE_INSTALL_ERROR);
+
+        // Installed: the name of the application.
+        let apd = root.join("Game.apd");
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&apd).unwrap());
+            zip.start_file("Game.apb", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"bytecode").unwrap();
+            zip.finish().unwrap();
+        }
+        host.distribuable_picker = Box::new(move || Some(apd.clone()));
+        let result = call(&mut host).unwrap();
+        assert!(matches!(result.value, Value::String(Some(ref n)) if n.as_ref() == "Game"));
+        assert!(host.apps_dir.join("Game/Game.apb").is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod datetime;
+pub mod distribuable;
 pub mod headless;
 pub mod paths;
 pub mod types;
@@ -14,6 +15,10 @@ pub trait Host {
 
     fn quit_application(&mut self);
     fn load_application(&mut self, app_name: &str) -> bool;
+    /// Lets the user pick an Apica Distribuable (`.apd`) and installs it into the apps
+    /// directory: `Ok(Some(name))` once installed, `Ok(None)` if the user cancelled,
+    /// `Err` with the reason the file was refused.
+    fn load_new_distribuable(&mut self) -> Result<Option<String>, String>;
 
     fn set_window_title(&mut self, title: &str);
     fn set_window_resizable(&mut self, resizable: bool);
@@ -35,6 +40,16 @@ pub trait Host {
 
     fn set_system_language(&mut self, lang: &str) -> bool;
     fn get_system_language(&self) -> &str;
+    /// Sets the birthday from `"MM-DD"`; `false` if it is not a valid day of the year.
+    fn set_system_birthday(&mut self, birthday: &str) -> bool;
+    /// The birthday as `"MM-DD"`, `None` until it is set.
+    fn get_system_birthday(&self) -> Option<String>;
+    /// `false` unless `format` is a member of `APICA::HourFormat` (`ApicaHourFormat`).
+    fn set_system_hour_format(&mut self, format: u64) -> bool;
+    fn get_system_hour_format(&self) -> u64;
+    /// `false` unless `color` is a `0xRRGGBB` value.
+    fn set_system_favorite_color(&mut self, color: u64) -> bool;
+    fn get_system_favorite_color(&self) -> u64;
 
     fn get_delta_time(&self) -> f64;
     /// Formats a millisecond timestamp (UTC); `Err` holds the reason the format is invalid.

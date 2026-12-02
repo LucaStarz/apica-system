@@ -69,7 +69,7 @@ Unhandled exceptions are written to the application's log file
 
 | Right  | Who has it      | Unlocks                                                    |
 | ------ | --------------- | ---------------------------------------------------------- |
-| `MENU` | `APICA_MENU`    | `LoadApp`, `SetSystemLanguage`                             |
+| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `SetSystem…` (language, birthday, hour format, favorite color) |
 | `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
 | `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
 
@@ -80,14 +80,35 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Area         | `APICA::` functions                                                              |
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
-| Applications | `QuitApp`, `LoadApp`                                                             |
+| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`                                 |
 | Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`   |
 | Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`         |
 | Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
 | Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`                                        |
 | Shaders      | `LoadShader`, `UnloadShader`, `UseShader`                                        |
-| System       | `GetSystemLanguage`, `SetSystemLanguage`                                         |
+| System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
 | Time         | `GetDeltaTime`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
+
+### System settings
+
+| Setting        | Value                                   | Default    |
+| -------------- | --------------------------------------- | ---------- |
+| Language       | two lowercase letters (`"en"`)          | `"fr"`     |
+| Birthday       | `"MM-DD"` (`"02-29"` allowed)           | `null`     |
+| Hour format    | `APICA::HourFormat.H12` or `.H24`       | `H24`      |
+| Favorite color | `0xRRGGBB`                              | `0x3A7BD5` |
+
+The settings are kept in memory while the runtime runs. An invalid value throws
+`InvalidLanguageError` (language) or `ArgumentError` and leaves the setting unchanged.
+
+### Installing applications
+
+`APICA::LoadNewApicaDistribuable()` (`MENU` right) opens the system file manager to
+pick an Apica Distribuable (`.apd`, made by `apic pack`). The archive must contain
+`<NAME>.apb`, `NAME` being the name of the `.apd` file; it is extracted into
+`apps/<NAME>/` (replacing a previous installation, never `APICA_MENU`) and the function
+returns `NAME`, or `null` if the user cancelled. A refused file throws
+`DistribuableInstallError` and leaves the apps directory unchanged.
 
 Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
 `details`, `stack_trace` on errors.
