@@ -32,12 +32,15 @@
 //! | `%F`   | `%Y-%m-%d`                           |              |
 //! | `%T` `%X` | `%H:%M:%S`                        |              |
 //! | `%R`   | `%H:%M`                              |              |
+//! | `%L`   | time in the system hour format: `%H:%M` (`H24`) or `%I:%M %p` (`H12`) | `09:05` |
 //! | `%D` `%x` | `%m/%d/%y`                        |              |
 //! | `%c`   | `%a %b %e %H:%M:%S %Y`               |              |
 //! | `%n` `%t` `%%` | newline, tab, `%`            |              |
 //!
 //! Numeric specifiers accept a padding flag: `%-d` (no padding), `%_d` (spaces),
 //! `%0e` (zeros).
+
+use apica_common::constants::hour_format::ApicaHourFormat;
 
 const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September",
@@ -145,9 +148,10 @@ fn push_num(out: &mut String, value: i64, width: usize, default_pad: char, pad: 
 }
 
 /// Formats `timestamp_ms` (milliseconds since the Unix epoch, UTC) with a
-/// `strftime`-style `format`. Returns an error message for an unknown or
+/// `strftime`-style `format`; `hour_format` (`12` or `24`, see `ApicaHourFormat`) is
+/// the system hour format used by `%L`. Returns an error message for an unknown or
 /// incomplete specifier.
-pub fn format_datetime(timestamp_ms: u64, format: &str) -> Result<String, String> {
+pub fn format_datetime(timestamp_ms: u64, format: &str, hour_format: u64) -> Result<String, String> {
     let dt = DateTime::from_millis(timestamp_ms);
     let nanos = dt.millisecond * 1_000_000;
     let mut out = String::with_capacity(format.len() + 16);
@@ -225,6 +229,12 @@ pub fn format_datetime(timestamp_ms: u64, format: &str) -> Result<String, String
             'F' => out.push_str(&format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)),
             'T' | 'X' => out.push_str(&format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second)),
             'R' => out.push_str(&format!("{:02}:{:02}", dt.hour, dt.minute)),
+            'L' if hour_format == ApicaHourFormat::H12 as u64 => out.push_str(&format!(
+                "{hour12:02}:{:02} {}",
+                dt.minute,
+                if dt.hour < 12 { "AM" } else { "PM" }
+            )),
+            'L' => out.push_str(&format!("{:02}:{:02}", dt.hour, dt.minute)),
             'D' | 'x' => out.push_str(&format!(
                 "{:02}/{:02}/{:02}",
                 dt.month,
@@ -259,12 +269,20 @@ mod tests {
     const TS: u64 = 1_772_874_302_026;
 
     fn fmt(format: &str) -> String {
-        format_datetime(TS, format).unwrap()
+        format_datetime(TS, format, 24).unwrap()
+    }
+
+    #[test]
+    fn system_hour_format() {
+        let ts = 1_772_874_302_026 + 5 * 3_600_000; // 14:05:02 UTC
+        assert_eq!(format_datetime(ts, "%L", 24).unwrap(), "14:05");
+        assert_eq!(format_datetime(ts, "%L", 12).unwrap(), "02:05 PM");
+        assert_eq!(format_datetime(1_772_874_302_026, "%L", 12).unwrap(), "09:05 AM");
     }
 
     #[test]
     fn epoch() {
-        assert_eq!(format_datetime(0, "%F %T %A").unwrap(), "1970-01-01 00:00:00 Thursday");
+        assert_eq!(format_datetime(0, "%F %T %A", 24).unwrap(), "1970-01-01 00:00:00 Thursday");
     }
 
     #[test]
@@ -303,28 +321,28 @@ mod tests {
 
     #[test]
     fn noon_and_midnight_in_12h() {
-        assert_eq!(format_datetime(0, "%I %p").unwrap(), "12 AM");
-        assert_eq!(format_datetime(12 * 3_600_000, "%I %p").unwrap(), "12 PM");
+        assert_eq!(format_datetime(0, "%I %p", 24).unwrap(), "12 AM");
+        assert_eq!(format_datetime(12 * 3_600_000, "%I %p", 24).unwrap(), "12 PM");
     }
 
     #[test]
     fn leap_years() {
         // 2024-12-31 (leap year) and 2000-02-29.
-        assert_eq!(format_datetime(1_735_603_200_000, "%F %j").unwrap(), "2024-12-31 366");
-        assert_eq!(format_datetime(951_782_400_000, "%F %j").unwrap(), "2000-02-29 060");
+        assert_eq!(format_datetime(1_735_603_200_000, "%F %j", 24).unwrap(), "2024-12-31 366");
+        assert_eq!(format_datetime(951_782_400_000, "%F %j", 24).unwrap(), "2000-02-29 060");
     }
 
     #[test]
     fn huge_timestamp_does_not_panic() {
-        assert!(format_datetime(u64::MAX, "%c %j %s").is_ok());
+        assert!(format_datetime(u64::MAX, "%c %j %s", 24).is_ok());
     }
 
     #[test]
     fn invalid_specifiers() {
-        assert!(format_datetime(TS, "%Q").is_err());
-        assert!(format_datetime(TS, "%").is_err());
-        assert!(format_datetime(TS, "%-").is_err());
-        assert!(format_datetime(TS, "%4f").is_err());
-        assert!(format_datetime(TS, "%.3").is_err());
+        assert!(format_datetime(TS, "%Q", 24).is_err());
+        assert!(format_datetime(TS, "%", 24).is_err());
+        assert!(format_datetime(TS, "%-", 24).is_err());
+        assert!(format_datetime(TS, "%4f", 24).is_err());
+        assert!(format_datetime(TS, "%.3", 24).is_err());
     }
 }

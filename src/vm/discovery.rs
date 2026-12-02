@@ -9,17 +9,66 @@
 
 use crate::vm::reader::{BytecodeReader, VmError};
 use apica_common::bytecodes::{ApicaBytecode, SpecificationBytecode, TypeBytecode};
+use crate::vm::specs::AppSpecs;
+use apica_common::bytecodes::format::BYTECODE_VERSION;
 use std::collections::HashMap;
 
 pub fn discover_functions(code: &[u8], start_pc: usize) -> HashMap<u16, usize> {
     let mut map = HashMap::new();
     // Malformed bytecode stops the discovery: the functions found so far are kept,
     // and the error surfaces when the top level runs.
-    let _ = scan(code, start_pc, &mut map);
+    let _ = scan(code, start_pc, &mut map, None);
     map
 }
 
-fn scan(code: &[u8], start_pc: usize, map: &mut HashMap<u16, usize>) -> Result<(), VmError> {
+/// Specs of a whole `.apb` file (header included), read without running it.
+pub fn read_specs(code: &[u8]) -> Result<AppSpecs, VmError> {
+    let mut r = BytecodeReader::new(code, 0);
+    let version = r.read_u64()?;
+    if version > BYTECODE_VERSION {
+        return Err(VmError::UnsupportedVersion(version));
+    }
+    let mut specs = AppSpecs::default();
+    scan(code, r.pc, &mut HashMap::new(), Some(&mut specs))?;
+    Ok(specs)
+}
+
+/// A minimal `.apb` for tests: the header, the `id` and `version` specs, then `Halt`.
+#[cfg(test)]
+pub fn apb_with_specs(id: &str, version: &str) -> Vec<u8> {
+    let mut code = BYTECODE_VERSION.to_le_bytes().to_vec();
+    for (spec, text) in [(SpecificationBytecode::Id, id), (SpecificationBytecode::Version, version)] {
+        code.push(ApicaBytecode::Specification as u8);
+        code.extend_from_slice(&(spec as u16).to_le_bytes());
+        code.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        code.extend_from_slice(text.as_bytes());
+    }
+    code.push(ApicaBytecode::Halt as u8);
+    code
+}
+
+/// Value of the specification `spec`, read into `specs`.
+pub fn read_spec_value(spec: SpecificationBytecode, r: &mut BytecodeReader, specs: &mut AppSpecs) -> Result<(), VmError> {
+    use SpecificationBytecode as S;
+    match spec {
+        S::Title => specs.title = r.read_str()?.to_string(),
+        S::Id => specs.id = r.read_str()?.to_string(),
+        S::Version => specs.version = r.read_str()?.to_string(),
+        S::LoggerActivation => specs.logger_enabled = r.read_bool()?,
+        S::WindowWidth => specs.window_width = r.read_u64()?,
+        S::WindowHeight => specs.window_height = r.read_u64()?,
+        S::RendererWidth => specs.renderer_width = r.read_u64()?,
+        S::RendererHeight => specs.renderer_height = r.read_u64()?,
+    }
+    Ok(())
+}
+
+fn scan(
+    code: &[u8],
+    start_pc: usize,
+    map: &mut HashMap<u16, usize>,
+    mut specs: Option<&mut AppSpecs>,
+) -> Result<(), VmError> {
     let mut r = BytecodeReader::new(code, start_pc);
     let mut next_func_idx: u16 = 0;
     // True between two top-level declarations.
@@ -41,6 +90,13 @@ fn scan(code: &[u8], start_pc: usize, map: &mut HashMap<u16, usize>) -> Result<(
                 r.read_u8()?;
                 let body_len = r.read_u32()? as usize;
                 r.pc = r.pc.saturating_add(body_len);
+            }
+            ApicaBytecode::Specification if specs.is_some() => {
+                let spec = SpecificationBytecode::from_u16(r.read_u16()?)
+                    .ok_or(VmError::CorruptedBytecode("Unknown SpecificationBytecode"))?;
+                if let Some(specs) = specs.as_deref_mut() {
+                    read_spec_value(spec, &mut r, specs)?;
+                }
             }
             other => skip_operands(other, &mut r)?,
         }
@@ -64,19 +120,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         A::Specification => {
             let spec = SpecificationBytecode::from_u16(r.read_u16()?)
                 .ok_or(VmError::CorruptedBytecode("Unknown SpecificationBytecode"))?;
-            match spec {
-                SpecificationBytecode::Title
-                | SpecificationBytecode::Id
-                | SpecificationBytecode::Version => {
-                    r.read_str()?;
-                }
-                SpecificationBytecode::LoggerActivation => {
-                    r.read_bool()?;
-                }
-                _ => {
-                    r.read_u64()?;
-                }
-            }
+            read_spec_value(spec, r, &mut AppSpecs::default())?;
         }
         A::Entrypoint => {
             r.read_u8()?;
@@ -191,8 +235,6 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         | A::GreaterThan
         | A::GreaterOrEquals
         | A::LogicalNot
-        | A::LogicalAnd
-        | A::LogicalOr
         | A::IndexAccess
         | A::IndexAssign
         | A::Dereference

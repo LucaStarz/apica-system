@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0]
+
+Requires `apica-common` 0.7.0.
+
+### Added
+
+- The system settings (language, birthday, hour format, favorite color) are saved to
+  `settings.cfg`, next to `apps/`, after each change and loaded at startup; invalid
+  lines fall back to the defaults.
+- Date format specifier `%L`: the time in the system hour format, `%H:%M` (`H24`) or
+  `%I:%M %p` (`H12`).
+- `APICA::GetInstalledApps()` (requires `MENU`): names of the installed applications,
+  sorted, the menu excluded. `APICA::GetAppVersion(name)` (requires `MENU`): the
+  `version` spec of an installed application, `null` if it is not installed.
+- An application's `id` spec identifies it: installing an `.apd` whose bytecode has no
+  `id`, or the `id` of another installed application, throws `DistribuableInstallError`.
+- `vm::discovery::read_specs` reads the specs of a bytecode file without running it.
+
+### Changed
+
+- The VM applies the specs through `read_spec_value`, shared with the bytecode scans.
+- `host::apps` resolves application paths for the runtime and the new builtins.
+- `tests/apb/builtins/functions.apb` calls the new application builtins.
+
+### Removed
+
+- Execution of the `LogicalAnd` and `LogicalOr` opcodes, which the compiler never
+  emits (removed from `apica-common`).
+
 ## [0.6.0]
 
 Requires `apica-common` 0.6.0.
@@ -146,7 +175,8 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.7.0
 [0.6.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.6.0
 [0.5.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.5.0
 [0.4.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.4.0

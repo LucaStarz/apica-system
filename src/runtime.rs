@@ -1,4 +1,6 @@
 use crate::host::datetime::civil_from_days;
+use crate::host::apps::app_paths;
+use crate::host::settings::SETTINGS_FILE_NAME;
 use crate::host::types::AppHostState;
 use crate::host::{HeadlessHost, Host, LogLevel, is_valid_app_name};
 use crate::vm::builtins::{DEFAULT_MENU_APP, VmRights, clamp_dimension};
@@ -72,6 +74,7 @@ impl SystemRuntime {
 
         let mut host = HeadlessHost::new();
         host.apps_dir = apps_dir.clone();
+        host.use_settings_file(root_dir.join(SETTINGS_FILE_NAME));
 
         Ok(Self {
             apps_dir,
@@ -208,15 +211,14 @@ impl SystemRuntime {
 
         if self.host.quit_requested {
             self.host.quit_requested = false;
-            if let Some(mut active) = self.current_app.take() {
-                if let Err(err) = active
+            if let Some(mut active) = self.current_app.take()
+                && let Err(err) = active
                     .vm
                     .run_entrypoint(EntrypointBytecode::Quit, &mut self.host)
                 {
                     let msg = Self::format_vm_error(&err);
                     self.write_crash_to_log_file(&active.name, &msg);
                 }
-            }
             self.restore_parent_or_close();
             return Ok(true);
         }
@@ -232,20 +234,9 @@ impl SystemRuntime {
             });
         }
 
-        let sub_dir = self.apps_dir.join(app_name);
-        let candidate_nested = sub_dir.join(bytecode_file_name(app_name));
-        if candidate_nested.is_file() {
-            return Ok((sub_dir, candidate_nested));
-        }
-
-        let candidate_flat = self.apps_dir.join(bytecode_file_name(app_name));
-        if candidate_flat.is_file() {
-            return Ok((self.apps_dir.clone(), candidate_flat));
-        }
-
-        Err(RuntimeError::AppNotFound {
+        app_paths(&self.apps_dir, app_name).ok_or_else(|| RuntimeError::AppNotFound {
             app_name: app_name.to_string(),
-            searched: candidate_nested,
+            searched: self.apps_dir.join(app_name).join(bytecode_file_name(app_name)),
         })
     }
 

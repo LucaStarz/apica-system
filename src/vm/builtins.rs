@@ -132,6 +132,20 @@ pub fn eval_builtin_function(
             Ok(None) => Ok(Element::init(Value::String(None))),
             Err(reason) => Err(Signal::error(errors::DISTRIBUABLE_INSTALL_ERROR, reason)),
         },
+        B::GetInstalledApps => {
+            let items = host.get_installed_apps().into_iter().map(Value::string).collect();
+            Ok(Element::init(Value::List(Box::new(ListValue {
+                items: Some(items),
+                r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false),
+            }))))
+        }
+        B::GetAppVersion => {
+            let app_name = extract_str(arg(args, 0, "GetAppVersion")?, "GetAppVersion")?;
+            Ok(Element::init(match host.get_app_version(app_name) {
+                Some(version) => Value::string(version),
+                None => Value::String(None),
+            }))
+        }
 
         B::LogInfo => {
             host.log(LogLevel::Info, &join_log_args(args), false);
@@ -561,6 +575,7 @@ pub fn eval_member_access(receiver: &Element, member: &str) -> OperationResult {
 mod tests {
     use super::*;
     use crate::host::HeadlessHost;
+    use crate::vm::discovery::apb_with_specs;
     use crate::host::types::{BUILTIN_SHADER_ID, RenderCommand};
     use std::path::PathBuf;
 
@@ -605,13 +620,13 @@ mod tests {
             let result =
                 eval_builtin_function(BuiltinFunctionBytecode::SetSystemLanguage, &[s("en")], rights, &mut host);
             assert_eq!(error_name(result), errors::PERMISSION_DENIED_ERROR);
-            assert_eq!(host.language, "fr", "the language must not change");
+            assert_eq!(host.settings.language, "fr", "the language must not change");
         }
 
         let mut host = HeadlessHost::new();
         eval_builtin_function(BuiltinFunctionBytecode::SetSystemLanguage, &[s("en")], VmRights::Menu, &mut host)
             .unwrap();
-        assert_eq!(host.language, "en");
+        assert_eq!(host.settings.language, "en");
     }
 
     #[test]
@@ -627,8 +642,8 @@ mod tests {
                 let result = eval_builtin_function(*bytecode, std::slice::from_ref(value), rights, &mut host);
                 assert_eq!(error_name(result), errors::PERMISSION_DENIED_ERROR);
             }
-            assert_eq!(host.birthday, None);
-            assert_eq!(host.hour_format, 24);
+            assert_eq!(host.settings.birthday, None);
+            assert_eq!(host.settings.hour_format, 24);
         }
     }
 
@@ -650,14 +665,14 @@ mod tests {
         for bad in ["2-29", "02-30", "13-01", "00-10", "04-31", "12-00", "12/25", "+1-01", ""] {
             assert_eq!(error_name(call(&mut host, B::SetSystemBirthday, &[s(bad)])), errors::ARGUMENT_ERROR, "{bad}");
         }
-        assert_eq!(host.birthday, Some((2, 29)), "a refused birthday changes nothing");
+        assert_eq!(host.settings.birthday, Some((2, 29)), "a refused birthday changes nothing");
 
         // Hour format: a member of `APICA::HourFormat` (H12 = 12, H24 = 24).
         assert!(matches!(call(&mut host, B::GetSystemHourFormat, &[]).unwrap().value, Value::UnsignedInteger(Some(24))));
         call(&mut host, B::SetSystemHourFormat, &[u(12)]).unwrap();
         assert!(matches!(call(&mut host, B::GetSystemHourFormat, &[]).unwrap().value, Value::UnsignedInteger(Some(12))));
         assert_eq!(error_name(call(&mut host, B::SetSystemHourFormat, &[u(13)])), errors::ARGUMENT_ERROR);
-        assert_eq!(host.hour_format, 12);
+        assert_eq!(host.settings.hour_format, 12);
 
         // Favorite color: 0xRRGGBB.
         call(&mut host, B::SetSystemFavoriteColor, &[u(0xFF8800)]).unwrap();
@@ -666,7 +681,64 @@ mod tests {
             Value::UnsignedInteger(Some(0xFF8800))
         ));
         assert_eq!(error_name(call(&mut host, B::SetSystemFavoriteColor, &[u(0x100_0000)])), errors::ARGUMENT_ERROR);
-        assert_eq!(host.favorite_color, 0xFF8800);
+        assert_eq!(host.settings.favorite_color, 0xFF8800);
+    }
+
+    #[test]
+    fn installed_apps_and_versions() {
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element], rights| {
+            eval_builtin_function(bytecode, args, rights, host)
+        };
+        use BuiltinFunctionBytecode as B;
+        let root = app_dir_with(&[]);
+        let mut host = HeadlessHost::new();
+        host.apps_dir = root.clone();
+        for name in ["Zeta", "Alpha", DEFAULT_MENU_APP] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join(format!("{name}.apb")), apb_with_specs("x", "1.2.3")).unwrap();
+        }
+        std::fs::create_dir_all(root.join("Empty")).unwrap();
+
+        // The menu is not listed, nor a directory without bytecode.
+        let apps = call(&mut host, B::GetInstalledApps, &[], VmRights::Menu).unwrap();
+        let Value::List(list) = apps.value else { panic!("expected a list") };
+        let names: Vec<String> = list.items.unwrap().iter().map(|v| match v {
+            Value::String(Some(s)) => s.to_string(),
+            other => panic!("expected a string, got {other:?}"),
+        }).collect();
+        assert_eq!(names, ["Alpha", "Zeta"]);
+
+        let version = call(&mut host, B::GetAppVersion, &[s("Alpha")], VmRights::Menu).unwrap();
+        assert!(matches!(version.value, Value::String(Some(ref v)) if v.as_ref() == "1.2.3"));
+        let missing = call(&mut host, B::GetAppVersion, &[s("Nope")], VmRights::Menu).unwrap();
+        assert!(matches!(missing.value, Value::String(None)));
+
+        for bytecode in [B::GetInstalledApps, B::GetAppVersion] {
+            let result = call(&mut host, bytecode, &[s("Alpha")], VmRights::App);
+            assert_eq!(error_name(result), errors::PERMISSION_DENIED_ERROR);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_are_saved_and_loaded() {
+        let root = app_dir_with(&[]);
+        let path = root.join("settings.cfg");
+        let mut host = HeadlessHost::new();
+        host.use_settings_file(path.clone());
+        use BuiltinFunctionBytecode as B;
+        eval_builtin_function(B::SetSystemLanguage, &[s("en")], VmRights::Menu, &mut host).unwrap();
+        eval_builtin_function(B::SetSystemHourFormat, &[u(12)], VmRights::Menu, &mut host).unwrap();
+        // A refused value is not saved.
+        assert!(eval_builtin_function(B::SetSystemBirthday, &[s("02-30")], VmRights::Menu, &mut host).is_err());
+
+        let mut reloaded = HeadlessHost::new();
+        reloaded.use_settings_file(path);
+        assert_eq!(reloaded.settings, host.settings);
+        assert_eq!(reloaded.settings.language, "en");
+        assert_eq!(reloaded.settings.hour_format, 12);
+        assert_eq!(reloaded.settings.birthday, None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -706,7 +778,7 @@ mod tests {
             use std::io::Write;
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&apd).unwrap());
             zip.start_file("Game.apb", zip::write::SimpleFileOptions::default()).unwrap();
-            zip.write_all(b"bytecode").unwrap();
+            zip.write_all(&apb_with_specs("com.example.game", "1.0.0")).unwrap();
             zip.finish().unwrap();
         }
         host.distribuable_picker = Box::new(move || Some(apd.clone()));

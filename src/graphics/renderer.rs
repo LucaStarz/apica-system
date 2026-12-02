@@ -463,11 +463,10 @@ impl GpuRenderer {
                     }
                 }
                 RenderCommand::UnloadFont { id } => {
-                    if let Some(sheet_id) = self.fonts.remove(id) {
-                        if sheet_id != BUILTIN_FONT_SHEET_ID {
+                    if let Some(sheet_id) = self.fonts.remove(id)
+                        && sheet_id != BUILTIN_FONT_SHEET_ID {
                             self.spritesheets.remove(&sheet_id);
                         }
-                    }
                 }
                 RenderCommand::DisplayText {
                     font,
@@ -634,12 +633,11 @@ fn push_instance(
     sheet: u64,
     idx: u32,
 ) {
-    if let Some((last_shader, last_sheet, range)) = batches.last_mut() {
-        if *last_shader == shader && *last_sheet == sheet && range.end == idx {
+    if let Some((last_shader, last_sheet, range)) = batches.last_mut()
+        && *last_shader == shader && *last_sheet == sheet && range.end == idx {
             range.end += 1;
             return;
         }
-    }
     batches.push((shader, sheet, idx..idx + 1));
 }
 

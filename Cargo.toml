@@ -1,6 +1,6 @@
 [package]
 name = "apica-system"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 
@@ -13,7 +13,7 @@ default = ["gui"]
 gui = ["dep:winit", "dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:image", "dep:rfd"]
 
 [dependencies]
-apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.6.0" }
+apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.7.0" }
 winit = { version = "0.30.13", optional = true }
 wgpu = { version = "30.0.2", optional = true }
 pollster = { version = "1.0.2", optional = true }

@@ -1,7 +1,9 @@
+pub mod apps;
 pub mod datetime;
 pub mod distribuable;
 pub mod headless;
 pub mod paths;
+pub mod settings;
 pub mod types;
 
 pub use headless::HeadlessHost;
@@ -51,8 +53,15 @@ pub trait Host {
     fn set_system_favorite_color(&mut self, color: u64) -> bool;
     fn get_system_favorite_color(&self) -> u64;
 
+    /// Names of the installed applications, sorted, the menu excluded.
+    fn get_installed_apps(&self) -> Vec<String>;
+    /// `version` spec of the installed application `app_name`, `None` if it is not
+    /// installed or cannot be read.
+    fn get_app_version(&self, app_name: &str) -> Option<String>;
+
     fn get_delta_time(&self) -> f64;
-    /// Formats a millisecond timestamp (UTC); `Err` holds the reason the format is invalid.
+    /// Formats a millisecond timestamp (UTC), `%L` following the system hour format;
+    /// `Err` holds the reason the format is invalid.
     fn get_formatted_datetime(&self, timestamp: u64, format: &str) -> Result<String, String>;
     fn get_actual_formatted_datetime(&self, format: &str) -> Result<String, String>;
     fn get_actual_milli_timestamp(&self) -> u64;

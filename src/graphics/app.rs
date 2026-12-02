@@ -52,11 +52,10 @@ impl ApicaWindowApp {
         if self.runtime.host.window_size != self.applied_size {
             let (w, h) = self.runtime.host.window_size;
             // When the new size is applied immediately, no `Resized` event may follow.
-            if let Some(physical) = window.request_inner_size(LogicalSize::new(w, h)) {
-                if let Some(renderer) = &mut self.renderer {
+            if let Some(physical) = window.request_inner_size(LogicalSize::new(w, h))
+                && let Some(renderer) = &mut self.renderer {
                     renderer.resize(physical.width, physical.height);
                 }
-            }
             self.applied_size = (w, h);
         }
         window.set_resizable(self.runtime.host.resizable);

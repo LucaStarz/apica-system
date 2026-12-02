@@ -3,7 +3,9 @@
 //! `.apd` file). The archive is extracted into `apps/<NAME>/`, replacing a previous
 //! installation of the application.
 
+use crate::host::apps::app_with_id;
 use crate::host::paths::is_valid_app_name;
+use crate::vm::discovery::read_specs;
 use crate::vm::rights::DEFAULT_MENU_APP;
 use apica_common::constants::files::{DISTRIBUABLE_EXTENSION, bytecode_file_name};
 use std::fs::{self, File};
@@ -52,9 +54,23 @@ pub fn install_distribuable(apps_dir: &Path, apd: &Path) -> Result<String, Strin
     let mut archive =
         ZipArchive::new(file).map_err(|err| format!("`{}` is not a valid archive: {err}", apd.display()))?;
     let apb = bytecode_file_name(&app_name);
-    let has_bytecode = archive.by_name(&apb).map(|entry| entry.is_file()).unwrap_or(false);
-    if !has_bytecode {
-        return Err(format!("`{}` does not contain `{apb}`", apd.display()));
+    let bytecode = match archive.by_name(&apb) {
+        Ok(mut entry) if entry.is_file() => {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut entry, &mut bytes)
+                .map_err(|err| format!("Failed to read `{apb}`: {err}"))?;
+            bytes
+        }
+        _ => return Err(format!("`{}` does not contain `{apb}`", apd.display())),
+    };
+
+    // The `id` spec identifies the application: two installed applications never share it.
+    let specs = read_specs(&bytecode).map_err(|err| format!("`{apb}` is not a valid bytecode file: {err:?}"))?;
+    if specs.id.is_empty() {
+        return Err(format!("`{apb}` has no `id` spec"));
+    }
+    if let Some(other) = app_with_id(apps_dir, &specs.id, &app_name) {
+        return Err(format!("The id `{}` is already used by the application `{other}`", specs.id));
     }
 
     // Extracted next to the final directory, then swapped in: a failed extraction
@@ -69,12 +85,11 @@ pub fn install_distribuable(apps_dir: &Path, apd: &Path) -> Result<String, Strin
     let target = apps_dir.join(&app_name);
     let previous = apps_dir.join(format!(".{app_name}.previous"));
     let _ = fs::remove_dir_all(&previous);
-    if target.exists() {
-        if let Err(err) = fs::rename(&target, &previous) {
+    if target.exists()
+        && let Err(err) = fs::rename(&target, &previous) {
             let _ = fs::remove_dir_all(&staging);
             return Err(format!("Failed to replace `{}`: {err}", target.display()));
         }
-    }
     if let Err(err) = fs::rename(&staging, &target) {
         let _ = fs::rename(&previous, &target);
         let _ = fs::remove_dir_all(&staging);
@@ -113,6 +128,7 @@ fn extract(archive: &mut ZipArchive<File>, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::discovery::apb_with_specs;
     use std::io::Write;
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
@@ -122,6 +138,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("apps")).unwrap();
         dir
+    }
+
+    fn apb(id: &str, version: &str) -> String {
+        String::from_utf8(apb_with_specs(id, version)).unwrap()
     }
 
     fn archive(path: &Path, entries: &[(&str, &str)]) {
@@ -142,15 +162,17 @@ mod tests {
         let root = scratch("ok");
         let apps = root.join("apps");
         let apd = root.join("Game.apd");
-        archive(&apd, &[("Game.apb", "v1"), ("assets/", ""), ("assets/img/a.png", "png")]);
+        let v1 = apb("com.example.game", "1.0.0");
+        archive(&apd, &[("Game.apb", &v1), ("assets/", ""), ("assets/img/a.png", "png")]);
         assert_eq!(install_distribuable(&apps, &apd).unwrap(), "Game");
-        assert_eq!(fs::read_to_string(apps.join("Game/Game.apb")).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(apps.join("Game/Game.apb")).unwrap(), v1);
         assert_eq!(fs::read_to_string(apps.join("Game/assets/img/a.png")).unwrap(), "png");
 
-        // A new version replaces the whole directory.
-        archive(&apd, &[("Game.apb", "v2")]);
+        // A new version (same id) replaces the whole directory.
+        let v2 = apb("com.example.game", "2.0.0");
+        archive(&apd, &[("Game.apb", &v2)]);
         assert_eq!(install_distribuable(&apps, &apd).unwrap(), "Game");
-        assert_eq!(fs::read_to_string(apps.join("Game/Game.apb")).unwrap(), "v2");
+        assert_eq!(fs::read_to_string(apps.join("Game/Game.apb")).unwrap(), v2);
         assert!(!apps.join("Game/assets").exists());
         let leftovers: Vec<_> = fs::read_dir(&apps).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(leftovers, ["Game"]);
@@ -171,13 +193,36 @@ mod tests {
         assert!(err("APICA_MENU.apd", &[("APICA_MENU.apb", "")]).contains("cannot be replaced"));
         assert!(err("Game.apd", &[("Other.apb", "")]).contains("does not contain `Game.apb`"));
         assert!(err("Game.apd", &[("Game.apb/", "")]).contains("does not contain `Game.apb`"));
-        assert!(err("Game.apd", &[("Game.apb", ""), ("../evil", "")]).contains("unsafe entry"));
+        let valid = apb("com.example.game", "1.0.0");
+        assert!(err("Game.apd", &[("Game.apb", &valid), ("../evil", "")]).contains("unsafe entry"));
+
+        assert!(err("Game.apd", &[("Game.apb", "not bytecode")]).contains("not a valid bytecode file"));
+        assert!(err("Game.apd", &[("Game.apb", &apb("", "1.0.0"))]).contains("has no `id` spec"));
 
         fs::write(root.join("Broken.apd"), "not a zip").unwrap();
         assert!(install_distribuable(&apps, &root.join("Broken.apd")).unwrap_err().contains("not a valid archive"));
 
         // Nothing was installed, no staging directory is left.
         assert_eq!(fs::read_dir(&apps).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_id_belongs_to_a_single_application() {
+        let root = scratch("id");
+        let apps = root.join("apps");
+        let first = root.join("Game.apd");
+        archive(&first, &[("Game.apb", &apb("com.example.game", "1.0.0"))]);
+        install_distribuable(&apps, &first).unwrap();
+
+        let copy = root.join("Copy.apd");
+        archive(&copy, &[("Copy.apb", &apb("com.example.game", "1.0.0"))]);
+        let err = install_distribuable(&apps, &copy).unwrap_err();
+        assert!(err.contains("already used by the application `Game`"), "{err}");
+        assert!(!apps.join("Copy").exists());
+
+        archive(&copy, &[("Copy.apb", &apb("com.example.copy", "1.0.0"))]);
+        assert_eq!(install_distribuable(&apps, &copy).unwrap(), "Copy");
         let _ = fs::remove_dir_all(root);
     }
 }

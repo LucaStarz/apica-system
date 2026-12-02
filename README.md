@@ -45,6 +45,7 @@ apps/
 logs/
   2026-11-28/
     APICA_MENU.log        # written when the app's `logger` spec is true
+settings.cfg              # system settings, written when the menu changes one
 ```
 
 `apps/` and `logs/` are created if they are missing. At boot, the runtime starts
@@ -69,7 +70,7 @@ Unhandled exceptions are written to the application's log file
 
 | Right  | Who has it      | Unlocks                                                    |
 | ------ | --------------- | ---------------------------------------------------------- |
-| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `SetSystem…` (language, birthday, hour format, favorite color) |
+| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `SetSystem…` (language, birthday, hour format, favorite color) |
 | `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
 | `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
 
@@ -80,7 +81,7 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Area         | `APICA::` functions                                                              |
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
-| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`                                 |
+| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion` |
 | Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`   |
 | Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`         |
 | Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
@@ -98,8 +99,10 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Hour format    | `APICA::HourFormat.H12` or `.H24`       | `H24`      |
 | Favorite color | `0xRRGGBB`                              | `0x3A7BD5` |
 
-The settings are kept in memory while the runtime runs. An invalid value throws
-`InvalidLanguageError` (language) or `ArgumentError` and leaves the setting unchanged.
+The settings are saved to `settings.cfg` (one `key=value` per line) after each change
+and loaded at startup; a missing file or an invalid line gives the default. An invalid
+value throws `InvalidLanguageError` (language) or `ArgumentError` and leaves the setting
+unchanged. The `%L` date specifier shows the time in the system hour format.
 
 ### Installing applications
 
@@ -107,8 +110,13 @@ The settings are kept in memory while the runtime runs. An invalid value throws
 pick an Apica Distribuable (`.apd`, made by `apic pack`). The archive must contain
 `<NAME>.apb`, `NAME` being the name of the `.apd` file; it is extracted into
 `apps/<NAME>/` (replacing a previous installation, never `APICA_MENU`) and the function
-returns `NAME`, or `null` if the user cancelled. A refused file throws
-`DistribuableInstallError` and leaves the apps directory unchanged.
+returns `NAME`, or `null` if the user cancelled. The bytecode must have an `id` spec
+that no other installed application uses (reinstalling `NAME` keeps its `id`). A
+refused file throws `DistribuableInstallError` and leaves the apps directory unchanged.
+
+`APICA::GetInstalledApps()` lists the installed applications (sorted, the menu
+excluded) and `APICA::GetAppVersion(name)` reads the `version` spec of one of them
+without running it.
 
 Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
 `details`, `stack_trace` on errors.
@@ -139,7 +147,7 @@ in the application's log and draws with the built-in shader.
 `GetFormattedDateTime(timestamp, format)` and `GetActualFormattedDateTime(format)` take
 millisecond timestamps and format them in UTC with `strftime`-style specifiers: `%Y`,
 `%y`, `%m`, `%B`, `%b`, `%d`, `%e`, `%j`, `%A`, `%a`, `%u`, `%w`, `%H`, `%I`, `%p`,
-`%M`, `%S`, `%f`, `%3f`, `%.3f`, `%s`, `%F`, `%T`, `%R`, `%D`, `%c`, `%%`… with the
+`%M`, `%S`, `%f`, `%3f`, `%.3f`, `%s`, `%F`, `%T`, `%R`, `%L`, `%D`, `%c`, `%%`… with the
 `-` (no padding), `_` (spaces) and `0` flags. The full list is in
 [`src/host/datetime.rs`](src/host/datetime.rs).
 

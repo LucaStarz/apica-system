@@ -4,7 +4,7 @@ use crate::host::Host;
 use crate::vm::builtins::{
     VmRights, clamp_dimension, eval_builtin_function, eval_builtin_method, eval_member_access,
 };
-use crate::vm::discovery::discover_functions;
+use crate::vm::discovery::{discover_functions, read_spec_value};
 use crate::vm::reader::{BytecodeReader, VmError};
 use apica_common::bytecodes::{
     ApicaBytecode, BuiltinFunctionBytecode, BuiltinMethodBytecode, EntrypointBytecode,
@@ -294,45 +294,19 @@ impl VirtualMachine {
 
                 ApicaBytecode::Specification => {
                     let mut r = BytecodeReader::new(&self.code, pc);
-                    let spec_raw = r.read_u16()?;
-                    let spec = SpecificationBytecode::from_u16(spec_raw)
+                    let spec = SpecificationBytecode::from_u16(r.read_u16()?)
                         .ok_or(VmError::CorruptedBytecode("Unknown SpecificationBytecode"))?;
+                    read_spec_value(spec, &mut r, &mut self.specs)?;
+                    let specs = &self.specs;
                     match spec {
-                        SpecificationBytecode::Title => {
-                            let s = r.read_str()?.to_string();
-                            host.set_window_title(&s);
-                            self.specs.title = s;
-                        }
-                        SpecificationBytecode::Id => {
-                            self.specs.id = r.read_str()?.to_string();
-                        }
-                        SpecificationBytecode::Version => {
-                            self.specs.version = r.read_str()?.to_string();
-                        }
-                        SpecificationBytecode::LoggerActivation => {
-                            self.specs.logger_enabled = r.read_bool()?;
-                        }
-                        SpecificationBytecode::WindowWidth => {
-                            let w = r.read_u64()?;
-                            self.specs.window_width = w;
-                            host.set_window_size(clamp_dimension(w), clamp_dimension(self.specs.window_height));
-                        }
-                        SpecificationBytecode::WindowHeight => {
-                            let h = r.read_u64()?;
-                            self.specs.window_height = h;
-                            host.set_window_size(clamp_dimension(self.specs.window_width), clamp_dimension(h));
-                        }
-                        SpecificationBytecode::RendererWidth => {
-                            let rw = r.read_u64()?;
-                            self.specs.renderer_width = rw;
-                            host.set_logical_size(clamp_dimension(rw), clamp_dimension(self.specs.renderer_height));
-                        }
-                        SpecificationBytecode::RendererHeight => {
-                            let rh = r.read_u64()?;
-                            self.specs.renderer_height = rh;
-                            host.set_logical_size(clamp_dimension(self.specs.renderer_width), clamp_dimension(rh));
-                        }
-                        _ => {}
+                        SpecificationBytecode::Title => host.set_window_title(&specs.title),
+                        SpecificationBytecode::WindowWidth | SpecificationBytecode::WindowHeight => host
+                            .set_window_size(clamp_dimension(specs.window_width), clamp_dimension(specs.window_height)),
+                        SpecificationBytecode::RendererWidth | SpecificationBytecode::RendererHeight => host
+                            .set_logical_size(clamp_dimension(specs.renderer_width), clamp_dimension(specs.renderer_height)),
+                        SpecificationBytecode::Id
+                        | SpecificationBytecode::Version
+                        | SpecificationBytecode::LoggerActivation => {}
                     }
                     pc = r.pc;
                 }
@@ -864,17 +838,6 @@ impl VirtualMachine {
                     }
                 }
 
-                ApicaBytecode::LogicalAnd => {
-                    let right = self.pop()?;
-                    let left = self.pop()?;
-                    self.push(ops::logical_and(&left, &right))?;
-                }
-                ApicaBytecode::LogicalOr => {
-                    let right = self.pop()?;
-                    let left = self.pop()?;
-                    self.push(ops::logical_or(&left, &right))?;
-                }
-
                 ApicaBytecode::Cast => {
                     let right_type = self.pop()?;
                     let left = self.pop()?;
@@ -1042,7 +1005,7 @@ impl VirtualMachine {
 
                     let mut entries = HashMap::with_capacity(count);
                     let mut build_err = None;
-                    for pair in raw_items.chunks_exact(2) {
+                    for pair in raw_items.as_chunks::<2>().0 {
                         let converted_key = match ops::convert(&pair[0], &key_type, false) {
                             Ok(k) => k,
                             Err(sig) => {
