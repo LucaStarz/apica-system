@@ -1,9 +1,11 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
 use crate::host::types::{
-    AppHostState, BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, RenderCommand, SpritesheetMeta,
+    AppHostState, BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR, DEFAULT_FAVORITE_COLOR, DEFAULT_HOUR_FORMAT, KeyState, LogLevel, RenderCommand, SpritesheetMeta,
 };
 use crate::host::Host;
+use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
+use apica_common::constants::hour_format::ApicaHourFormat;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -15,11 +17,21 @@ pub struct HeadlessHost {
     pub quit_requested: bool,
     pub requested_next_app: Option<String>,
     pub current_app_dir: PathBuf,
+    /// Directory holding the applications, where distribuables are installed.
+    pub apps_dir: PathBuf,
+    /// Asks the user for an `.apd` file (the system file manager by default).
+    pub distribuable_picker: Box<dyn FnMut() -> Option<PathBuf>>,
     pub window_title: String,
     pub window_size: (u32, u32),
     pub logical_size: (u32, u32),
     pub resizable: bool,
     pub language: String,
+    /// `(month, day)`, `None` until set.
+    pub birthday: Option<(u8, u8)>,
+    /// A member of `APICA::HourFormat` (`ApicaHourFormat`).
+    pub hour_format: u64,
+    /// `0xRRGGBB`.
+    pub favorite_color: u64,
     pub delta_time: f64,
     pub keys: HashMap<u64, KeyState>,
     pub spritesheets: HashMap<u64, SpritesheetMeta>,
@@ -49,11 +61,16 @@ impl HeadlessHost {
             quit_requested: false,
             requested_next_app: None,
             current_app_dir: PathBuf::new(),
+            apps_dir: PathBuf::new(),
+            distribuable_picker: Box::new(pick_distribuable_file),
             window_title: String::from("Apica"),
             window_size: (800, 600),
             logical_size: (800, 600),
             resizable: true,
             language: String::from("fr"),
+            birthday: None,
+            hour_format: DEFAULT_HOUR_FORMAT,
+            favorite_color: DEFAULT_FAVORITE_COLOR,
             delta_time: 1.0 / 60.0,
             keys: HashMap::new(),
             spritesheets: HashMap::new(),
@@ -221,6 +238,26 @@ impl HeadlessHost {
     }
 }
 
+/// `"MM-DD"` as `(month, day)`, `None` unless it is a day of the year (`02-29` included).
+fn parse_birthday(text: &str) -> Option<(u8, u8)> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b'-' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u8> {
+        let part = &text[range];
+        part.bytes().all(|b| b.is_ascii_digit()).then(|| part.parse().ok())?
+    };
+    let (month, day) = (number(0..2)?, number(3..5)?);
+    let days_in_month = match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    (1..=days_in_month).contains(&day).then_some((month, day))
+}
+
 impl Host for HeadlessHost {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool) {
         let mut text = message.to_string();
@@ -251,6 +288,13 @@ impl Host for HeadlessHost {
         }
         self.requested_next_app = Some(app_name.to_string());
         true
+    }
+
+    fn load_new_distribuable(&mut self) -> Result<Option<String>, String> {
+        let Some(apd) = (self.distribuable_picker)() else {
+            return Ok(None);
+        };
+        install_distribuable(&self.apps_dir, &apd).map(Some)
     }
 
     fn set_window_title(&mut self, title: &str) {
@@ -354,6 +398,47 @@ impl Host for HeadlessHost {
 
     fn get_system_language(&self) -> &str {
         &self.language
+    }
+
+    fn set_system_birthday(&mut self, birthday: &str) -> bool {
+        match parse_birthday(birthday) {
+            Some(date) => {
+                self.birthday = Some(date);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn get_system_birthday(&self) -> Option<String> {
+        self.birthday.map(|(month, day)| format!("{month:02}-{day:02}"))
+    }
+
+    fn set_system_hour_format(&mut self, format: u64) -> bool {
+        match ApicaHourFormat::from_u64(format) {
+            Some(format) => {
+                self.hour_format = format as u64;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn get_system_hour_format(&self) -> u64 {
+        self.hour_format
+    }
+
+    fn set_system_favorite_color(&mut self, color: u64) -> bool {
+        if color <= 0xFF_FFFF {
+            self.favorite_color = color;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn get_system_favorite_color(&self) -> u64 {
+        self.favorite_color
     }
 
     fn get_delta_time(&self) -> f64 {

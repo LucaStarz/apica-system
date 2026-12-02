@@ -6,6 +6,9 @@ pub const BUILTIN_SHADER_ID: u64 = 0;
 
 /// Clear colour of an application that never called `SetWindowClearColor`.
 pub const DEFAULT_CLEAR_COLOR: (u8, u8, u8) = (20, 20, 26);
+pub const DEFAULT_HOUR_FORMAT: u64 = apica_common::constants::hour_format::ApicaHourFormat::H24 as u64;
+/// `0xRRGGBB`.
+pub const DEFAULT_FAVORITE_COLOR: u64 = 0x3A7B_D5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {

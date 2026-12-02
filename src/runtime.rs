@@ -70,12 +70,15 @@ impl SystemRuntime {
                 .map_err(|_| RuntimeError::LogsDirectoryCreationFailed(logs_dir.clone()))?;
         }
 
+        let mut host = HeadlessHost::new();
+        host.apps_dir = apps_dir.clone();
+
         Ok(Self {
             apps_dir,
             logs_dir,
             paused_stack: Vec::new(),
             current_app: None,
-            host: HeadlessHost::new(),
+            host,
             abort_flag: Arc::new(AtomicBool::new(false)),
         })
     }
