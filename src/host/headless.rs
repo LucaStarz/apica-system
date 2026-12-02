@@ -1,11 +1,12 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
 use crate::host::types::{
-    AppHostState, BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, RenderCommand, SpritesheetMeta,
+    AppHostState, BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, RenderCommand, Shape, SpritesheetMeta,
 };
 use crate::host::Host;
 use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
-use crate::host::apps::{app_specs, launchable_apps};
+use crate::host::apps::{app_paths, app_specs, launchable_apps};
+use crate::vm::specs::AppSpecs;
 use crate::host::settings::{SystemSettings, format_birthday, is_valid_language, parse_birthday};
 use apica_common::constants::hour_format::ApicaHourFormat;
 use std::collections::{HashMap, HashSet};
@@ -96,6 +97,26 @@ impl HeadlessHost {
             let message = format!("Failed to save the settings to `{}`: {err}", path.display());
             self.log(LogLevel::Warning, &message, true);
         }
+    }
+
+    /// Registers a spritesheet of the current application loaded from `full_path`.
+    fn register_spritesheet(&mut self, full_path: PathBuf, columns: u64, rows: u64) -> u64 {
+        let id = self.alloc_id();
+        self.spritesheets.insert(
+            id,
+            SpritesheetMeta {
+                columns,
+                rows,
+                frames: columns.saturating_mul(rows),
+            },
+        );
+        self.render_commands.push(RenderCommand::LoadSpritesheet2D {
+            id,
+            full_path,
+            columns,
+            rows,
+        });
+        id
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -332,22 +353,36 @@ impl Host for HeadlessHost {
         if !is_safe_asset_path(path) || columns == 0 || rows == 0 {
             return None;
         }
-        let id = self.alloc_id();
-        self.spritesheets.insert(
-            id,
-            SpritesheetMeta {
-                columns,
-                rows,
-                frames: columns.saturating_mul(rows),
-            },
-        );
-        self.render_commands.push(RenderCommand::LoadSpritesheet2D {
-            id,
-            full_path: self.current_app_dir.join(path),
-            columns,
-            rows,
+        let full_path = self.current_app_dir.join(path);
+        Some(self.register_spritesheet(full_path, columns, rows))
+    }
+
+    fn load_app_icon(&mut self, app_name: &str) -> Option<u64> {
+        let (app_dir, _) = app_paths(&self.apps_dir, app_name)?;
+        let icon = app_specs(&self.apps_dir, app_name)?.icon?;
+        if !is_safe_asset_path(&icon) {
+            return None;
+        }
+        let full_path = app_dir.join(icon);
+        #[cfg(feature = "gui")]
+        if image::image_dimensions(&full_path).is_err() {
+            return None;
+        }
+        #[cfg(not(feature = "gui"))]
+        if !full_path.is_file() {
+            return None;
+        }
+        Some(self.register_spritesheet(full_path, 1, 1))
+    }
+
+    fn draw_sprite_2d_scaled_at(&mut self, id: u64, frame: u64, x: f64, y: f64, width: f64, height: f64) {
+        self.render_commands.push(RenderCommand::DrawSprite2D {
+            spritesheet: id,
+            frame,
+            x: x as f32,
+            y: y as f32,
+            size: Some((width as f32, height as f32)),
         });
-        Some(id)
     }
 
     fn unload_spritesheet_2d(&mut self, id: u64) {
@@ -365,6 +400,7 @@ impl Host for HeadlessHost {
             frame,
             x: x as f32,
             y: y as f32,
+            size: None,
         });
     }
 
@@ -432,8 +468,14 @@ impl Host for HeadlessHost {
         self.settings.favorite_color
     }
 
-    fn get_installed_apps(&self) -> Vec<String> {
+    fn get_installed_apps(&self) -> Vec<(String, Option<AppSpecs>)> {
         launchable_apps(&self.apps_dir)
+            .into_iter()
+            .map(|name| {
+                let specs = app_specs(&self.apps_dir, &name);
+                (name, specs)
+            })
+            .collect()
     }
 
     fn get_app_version(&self, app_name: &str) -> Option<String> {
@@ -488,6 +530,10 @@ impl Host for HeadlessHost {
             y: y as f32,
             size: size as f32,
         });
+    }
+
+    fn draw_shape(&mut self, shape: Shape) {
+        self.render_commands.push(RenderCommand::DrawShape(shape));
     }
 
     fn load_shader(

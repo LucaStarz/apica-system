@@ -7,10 +7,11 @@ pub mod settings;
 pub mod types;
 
 pub use headless::HeadlessHost;
+use crate::vm::specs::AppSpecs;
 pub use paths::is_valid_app_name;
 #[cfg(feature = "gui")]
 pub use types::RenderCommand;
-pub use types::LogLevel;
+pub use types::{LogLevel, Shape, ShapeKind};
 
 pub trait Host {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool);
@@ -36,6 +37,8 @@ pub trait Host {
     fn load_spritesheet_2d(&mut self, path: &str, columns: u64, rows: u64) -> Option<u64>;
     fn unload_spritesheet_2d(&mut self, id: u64);
     fn draw_sprite_2d_at(&mut self, id: u64, frame: u64, x: f64, y: f64);
+    /// Draws the frame stretched to `width` x `height` logical pixels.
+    fn draw_sprite_2d_scaled_at(&mut self, id: u64, frame: u64, x: f64, y: f64, width: f64, height: f64);
     fn get_spritesheet_2d_columns(&self, id: u64) -> u64;
     fn get_spritesheet_2d_rows(&self, id: u64) -> u64;
     fn get_spritesheet_2d_frames(&self, id: u64) -> u64;
@@ -53,8 +56,12 @@ pub trait Host {
     fn set_system_favorite_color(&mut self, color: u64) -> bool;
     fn get_system_favorite_color(&self) -> u64;
 
-    /// Names of the installed applications, sorted, the menu excluded.
-    fn get_installed_apps(&self) -> Vec<String>;
+    /// Installed applications, sorted by name, the menu excluded: the name and the
+    /// specs, `None` when the bytecode cannot be read.
+    fn get_installed_apps(&self) -> Vec<(String, Option<AppSpecs>)>;
+    /// Loads the `icon` image of the installed application `app_name` as a one-frame
+    /// spritesheet; `None` if it declares none or the image cannot be read.
+    fn load_app_icon(&mut self, app_name: &str) -> Option<u64>;
     /// `version` spec of the installed application `app_name`, `None` if it is not
     /// installed or cannot be read.
     fn get_app_version(&self, app_name: &str) -> Option<String>;
@@ -69,6 +76,7 @@ pub trait Host {
     fn load_font(&mut self, path: &str) -> Option<u64>;
     fn unload_font(&mut self, id: u64);
     fn display_text_at(&mut self, font: u64, text: &str, x: f64, y: f64, size: f64);
+    fn draw_shape(&mut self, shape: Shape);
 
     /// Reads the given WGSL stages from the application directory; `Err` holds the
     /// reason the shader cannot be loaded.

@@ -105,16 +105,17 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apica-common"
-version = "0.7.0"
-source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.7.0#feb8b02bfcc78a3fbcc4f4bb1742c79d4a11539c"
+version = "0.8.0"
+source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.8.0#2acbf3c2c02658896aee574662c620d4e26941d6"
 
 [[package]]
 name = "apica-system"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "apica-common",
  "bytemuck",
  "image",
+ "naga",
  "pollster",
  "rfd",
  "wgpu",

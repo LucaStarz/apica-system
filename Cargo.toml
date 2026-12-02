@@ -1,6 +1,6 @@
 [package]
 name = "apica-system"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 
@@ -13,7 +13,7 @@ default = ["gui"]
 gui = ["dep:winit", "dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:image", "dep:rfd"]
 
 [dependencies]
-apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.7.0" }
+apica-common = { git = "https://github.com/LucaStarz/apica-common.git", tag = "v0.8.0" }
 winit = { version = "0.30.13", optional = true }
 wgpu = { version = "30.0.2", optional = true }
 pollster = { version = "1.0.2", optional = true }
@@ -21,6 +21,10 @@ bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 image = { version = "0.25.10", optional = true }
 rfd = { version = "0.18.0", optional = true }
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+# Validates the built-in WGSL shaders (the version wgpu uses).
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 
 [profile.release]
 opt-level = 3

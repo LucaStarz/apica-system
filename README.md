@@ -70,7 +70,7 @@ Unhandled exceptions are written to the application's log file
 
 | Right  | Who has it      | Unlocks                                                    |
 | ------ | --------------- | ---------------------------------------------------------- |
-| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `SetSystem…` (language, birthday, hour format, favorite color) |
+| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `SetSystem…` (language, birthday, hour format, favorite color) |
 | `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
 | `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
 
@@ -81,10 +81,11 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Area         | `APICA::` functions                                                              |
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
-| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion` |
+| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon` |
 | Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`   |
 | Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`         |
-| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
+| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
+| Shapes       | `DrawRectangleAt`, `DrawCircleAt`, `DrawEllipseAt` and their `…OutlineAt` variants, `DrawLineAt` |
 | Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`                                        |
 | Shaders      | `LoadShader`, `UnloadShader`, `UseShader`                                        |
 | System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
@@ -114,12 +115,44 @@ returns `NAME`, or `null` if the user cancelled. The bytecode must have an `id` 
 that no other installed application uses (reinstalling `NAME` keeps its `id`). A
 refused file throws `DistribuableInstallError` and leaves the apps directory unchanged.
 
-`APICA::GetInstalledApps()` lists the installed applications (sorted, the menu
-excluded) and `APICA::GetAppVersion(name)` reads the `version` spec of one of them
-without running it.
+`APICA::GetInstalledApps()` lists the installed applications (sorted by name, the menu
+excluded) without running them, as `list<struct<APICA::AppInfo>!>!`. An
+`APICA::AppInfo` has read-only attributes: `name` (`string!`, the name of the bytecode
+file, used by `LoadApp`) and one per specification, null when the application does not
+declare it: `id`, `title`, `version`, `icon` (`string`), `width`, `height`,
+`renderer_width`, `renderer_height` (`uint`) and `logger` (`bool`). An application whose
+bytecode cannot be read has only its name. `APICA::GetAppVersion(name)` reads the
+`version` spec of one application.
+
+`APICA::LoadAppIcon(name)` loads the image named by the `icon` spec of an installed
+application (relative to its directory) as a one-frame spritesheet, or returns `null`
+when it has no icon or the image cannot be read. `APICA::DrawSprite2DScaledAt(sheet,
+frame, x, y, width, height)` draws a frame at a given size, whatever the image's.
+
+The menu shows each application as a card with its icon (a default one otherwise), its
+title and its version (`???` when not declared); Enter launches it.
 
 Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
-`details`, `stack_trace` on errors.
+`details`, `stack_trace` on errors. Methods that modify their receiver (see the
+compiler's README): `push`, `pop`, `insert`, `remove_at`, `remove` and `clear`.
+
+### Shapes
+
+| Function                                                   | Draws                                      |
+| ---------------------------------------------------------- | ------------------------------------------ |
+| `DrawRectangleAt(x, y, width, height, color)`              | a rectangle, `(x, y)` being its top-left corner |
+| `DrawRectangleOutlineAt(x, y, width, height, thickness, color)` | the outline of that rectangle, drawn inside it |
+| `DrawCircleAt(x, y, radius, color)`                        | a disc centred on `(x, y)`                 |
+| `DrawCircleOutlineAt(x, y, radius, thickness, color)`      | the outline of that circle, drawn inside it |
+| `DrawEllipseAt(x, y, radius_x, radius_y, color)`           | an ellipse centred on `(x, y)`             |
+| `DrawEllipseOutlineAt(x, y, radius_x, radius_y, thickness, color)` | the outline of that ellipse, drawn inside it |
+| `DrawLineAt(x1, y1, x2, y2, thickness, color)`             | a segment from `(x1, y1)` to `(x2, y2)`    |
+
+Positions and lengths are logical pixels (`float`, integers accepted); the colour is
+`0xRRGGBB`, like the favorite color. A negative length or a colour above `0xFFFFFF`
+throws `ArgumentError`; a shape of size zero draws nothing. Edges are anti-aliased.
+Shapes are drawn in call order with sprites and text, always with the built-in shape
+shader (`UseShader` does not apply to them).
 
 ### Shaders
 

@@ -123,6 +123,11 @@ impl<'a> BytecodeReader<'a> {
             contained.push(self.read_type_value(depth + 1)?);
         }
 
+        if kind == TypeBytecode::Struct {
+            // `struct<Name>`: the name of the structure follows.
+            let name = self.read_str()?;
+            return Ok(TypeValue::structure(name, is_nullable));
+        }
         Ok(TypeValue::with_contained(kind, is_nullable, contained))
     }
 }

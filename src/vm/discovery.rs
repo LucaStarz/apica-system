@@ -36,8 +36,14 @@ pub fn read_specs(code: &[u8]) -> Result<AppSpecs, VmError> {
 /// A minimal `.apb` for tests: the header, the `id` and `version` specs, then `Halt`.
 #[cfg(test)]
 pub fn apb_with_specs(id: &str, version: &str) -> Vec<u8> {
+    apb_with_string_specs(&[(SpecificationBytecode::Id, id), (SpecificationBytecode::Version, version)])
+}
+
+/// A minimal `.apb` for tests declaring the given string specs.
+#[cfg(test)]
+pub fn apb_with_string_specs(specs: &[(SpecificationBytecode, &str)]) -> Vec<u8> {
     let mut code = BYTECODE_VERSION.to_le_bytes().to_vec();
-    for (spec, text) in [(SpecificationBytecode::Id, id), (SpecificationBytecode::Version, version)] {
+    for &(spec, text) in specs {
         code.push(ApicaBytecode::Specification as u8);
         code.extend_from_slice(&(spec as u16).to_le_bytes());
         code.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -59,6 +65,10 @@ pub fn read_spec_value(spec: SpecificationBytecode, r: &mut BytecodeReader, spec
         S::WindowHeight => specs.window_height = r.read_u64()?,
         S::RendererWidth => specs.renderer_width = r.read_u64()?,
         S::RendererHeight => specs.renderer_height = r.read_u64()?,
+        S::Icon => specs.icon = Some(r.read_str()?.to_string()),
+    }
+    if !specs.declares(spec) {
+        specs.declared.push(spec);
     }
     Ok(())
 }
@@ -175,7 +185,16 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             r.read_u8()?;
             r.read_bool()?;
         }
-        A::BuiltinFunctionCall => {
+        A::BuildStruct => {
+            r.read_str()?;
+            for _ in 0..r.read_u16()? {
+                r.read_str()?;
+            }
+        }
+        A::FieldGet | A::FieldRef | A::FieldSet => {
+            r.read_u16()?;
+        }
+        A::BuiltinFunctionCall | A::BuiltinMethodCallOnPlace => {
             r.read_u32()?;
             r.read_u8()?;
         }
