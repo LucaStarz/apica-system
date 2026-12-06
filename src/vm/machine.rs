@@ -663,7 +663,27 @@ impl VirtualMachine {
                     let method = BuiltinMethodBytecode::from_u32(id_raw)
                         .ok_or(VmError::CorruptedBytecode("Unknown BuiltinMethodBytecode"))?;
                     let receiver = self.pop()?;
-                    match eval_builtin_method(&receiver, method) {
+                    match eval_builtin_method(&receiver, method, &[], host) {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::BuiltinMethodCallWithArguments => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let id_raw = r.read_u32()?;
+                    let argc = r.read_u8()? as usize;
+                    pc = r.pc;
+
+                    let method = BuiltinMethodBytecode::from_u32(id_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown BuiltinMethodBytecode"))?;
+                    if argc + 1 > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split = self.stack.len() - argc;
+                    let args: Vec<Element> = self.stack.drain(split..).collect();
+                    let receiver = self.pop()?;
+                    match eval_builtin_method(&receiver, method, &args, host) {
                         Ok(result) => self.push(result)?,
                         Err(signal) => self.dispatch_signal(signal, &mut pc)?,
                     }
@@ -686,8 +706,14 @@ impl VirtualMachine {
                     let result = match &receiver.value {
                         Value::Reference(reference) => {
                             let reference = (**reference).clone();
-                            self.resolve_ref_target(&reference)
-                                .and_then(|target| ops::methods::call_on_place(target, method, &args))
+                            self.resolve_ref_target(&reference).and_then(|target| {
+                                if method == BuiltinMethodBytecode::Shuffle {
+                                    // The generator of the system, so that `SetRandomSeed` applies.
+                                    ops::methods::shuffle(target, |n| host.rng().below(n))
+                                } else {
+                                    ops::methods::call_on_place(target, method, &args)
+                                }
+                            })
                         }
                         _ => Err(Signal::error(
                             errors::METHOD_ERROR,

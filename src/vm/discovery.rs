@@ -194,7 +194,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         A::FieldGet | A::FieldRef | A::FieldSet => {
             r.read_u16()?;
         }
-        A::BuiltinFunctionCall | A::BuiltinMethodCallOnPlace => {
+        A::BuiltinFunctionCall | A::BuiltinMethodCallOnPlace | A::BuiltinMethodCallWithArguments => {
             r.read_u32()?;
             r.read_u8()?;
         }

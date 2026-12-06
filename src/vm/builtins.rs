@@ -1,12 +1,15 @@
 pub use crate::vm::rights::{DEFAULT_MENU_APP, VmRights, check_rights, required_rights};
 
-use crate::host::{Host, LogLevel, Shape, ShapeKind};
+use crate::host::random::noise_2d;
+use crate::host::types::{NO_TINT, argb_channels};
+use crate::host::{Camera, Host, LogLevel, Rgba, Shape, ShapeKind};
 use apica_common::bytecodes::{BuiltinFunctionBytecode, BuiltinMethodBytecode};
 use apica_common::constants::errors;
 use apica_common::operations::repr;
 use apica_common::results::{Element, OperationResult, Signal};
 use apica_common::constants::app_info::{APP_INFO_FIELDS, APP_INFO_STRUCT_NAME};
 use apica_common::values::{ListValue, StructValue, TypeValue, Value};
+use apica_common::values::dict_value::DictKey;
 use crate::vm::specs::AppSpecs;
 
 /// Argument `index` of `APICA::{func_name}`, as an `ArgumentError` when it is missing
@@ -74,30 +77,42 @@ fn extract_str<'a>(el: &'a Element, func_name: &str) -> Result<&'a str, Signal> 
     }
 }
 
-/// Red, green and blue channels of a colour.
-type Rgb = (u8, u8, u8);
-
-/// `0xRRGGBB` colour argument of a shape builtin.
-fn extract_color(el: &Element, func_name: &str) -> Result<Rgb, Signal> {
+/// `0xAARRGGBB` colour argument of a drawing builtin.
+fn extract_color(el: &Element, func_name: &str) -> Result<Rgba, Signal> {
     let color = extract_u64(el, func_name)?;
-    if color > 0xFF_FF_FF {
+    let color = u32::try_from(color).map_err(|_| {
+        Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid color `{color:#X}` in `APICA::{func_name}`: expected 0xAARRGGBB"),
+        )
+    })?;
+    Ok(argb_channels(color))
+}
+
+/// Opaque alpha of an `0xAARRGGBB` colour.
+const OPAQUE: u64 = 0xFF00_0000;
+
+/// A colour channel (`0` to `255`) of `APICA::RGBColor` / `RGBAColor`.
+fn extract_channel(args: &[Element], index: usize, name: &str, func_name: &str) -> Result<u64, Signal> {
+    let value = extract_u64(arg(args, index, func_name)?, func_name)?;
+    if value > 0xFF {
         return Err(Signal::error(
             errors::ARGUMENT_ERROR,
-            format!("Invalid color `{color:#X}` in `APICA::{func_name}`: expected 0xRRGGBB"),
+            format!("Invalid {name} `{value}` in `APICA::{func_name}`: expected 0 to 255"),
         ));
     }
-    Ok(((color >> 16) as u8, (color >> 8) as u8, color as u8))
+    Ok(value)
 }
 
 /// Arguments of a shape builtin: the coordinates `args[..coords]` (any float), then the
 /// lengths up to the last argument (sizes, radii, thickness: never negative), then
-/// the `0xRRGGBB` colour.
+/// the `0xAARRGGBB` colour.
 fn shape_args<const N: usize>(
     args: &[Element],
     coords: usize,
     names: [&str; N],
     func_name: &str,
-) -> Result<([f32; N], Rgb), Signal> {
+) -> Result<([f32; N], Rgba), Signal> {
     let values = shape_lengths(args, 0, coords, names, func_name)?;
     let color = extract_color(arg(args, N, func_name)?, func_name)?;
     Ok((values.map(|v| v as f32), color))
@@ -177,6 +192,311 @@ fn datetime_format_error(reason: &str, func_name: &str) -> Signal {
         errors::ARGUMENT_ERROR,
         format!("{reason} in `APICA::{func_name}`"),
     )
+}
+
+#[inline]
+fn extract_i64(el: &Element, func_name: &str) -> Result<i64, Signal> {
+    match &el.value {
+        Value::Integer(Some(v)) => Ok(*v),
+        Value::UnsignedInteger(Some(v)) if i64::try_from(*v).is_ok() => Ok(*v as i64),
+        Value::Boolean(Some(b)) => Ok(i64::from(*b)),
+        Value::Character(Some(c)) => Ok(i64::from(*c)),
+        _ => Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid integer argument in `APICA::{func_name}`"),
+        )),
+    }
+}
+
+/// A number given to a numeric builtin (`APICA::Abs`, `APICA::Min`…).
+#[derive(Debug, Clone, Copy)]
+enum Num {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
+
+/// Kind of the result of a numeric builtin: `float` if an argument is a float, else
+/// `int` if one is an int, else `uint` (the rule the compiler types them with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumKind {
+    Int,
+    Uint,
+    Float,
+}
+
+impl Num {
+    fn from_element(el: &Element, func_name: &str) -> Result<Self, Signal> {
+        match &el.value {
+            Value::Integer(Some(v)) => Ok(Self::Int(*v)),
+            Value::UnsignedInteger(Some(v)) => Ok(Self::Uint(*v)),
+            Value::Float(Some(v)) => Ok(Self::Float(*v)),
+            Value::Boolean(Some(b)) => Ok(Self::Uint(u64::from(*b))),
+            Value::Character(Some(c)) => Ok(Self::Uint(u64::from(*c))),
+            _ => Err(Signal::error(
+                errors::ARGUMENT_ERROR,
+                format!("Expected a non-null number in `APICA::{func_name}`"),
+            )),
+        }
+    }
+
+    fn kind_of(nums: &[Self]) -> NumKind {
+        if nums.iter().any(|n| matches!(n, Self::Float(_))) {
+            NumKind::Float
+        } else if nums.iter().any(|n| matches!(n, Self::Int(_))) {
+            NumKind::Int
+        } else {
+            NumKind::Uint
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Uint(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+
+    /// Wraps like the arithmetic operators for a `uint` above `i64::MAX`.
+    fn as_i64(self) -> i64 {
+        match self {
+            Self::Int(v) => v,
+            Self::Uint(v) => v as i64,
+            Self::Float(v) => v as i64,
+        }
+    }
+
+    fn as_u64(self) -> u64 {
+        match self {
+            Self::Int(v) => v as u64,
+            Self::Uint(v) => v,
+            Self::Float(v) => v as u64,
+        }
+    }
+}
+
+/// The arguments of a numeric builtin and the kind of its result.
+fn numeric_args<const N: usize>(args: &[Element], func_name: &str) -> Result<([Num; N], NumKind), Signal> {
+    let mut nums = [Num::Uint(0); N];
+    for (i, num) in nums.iter_mut().enumerate() {
+        *num = Num::from_element(arg(args, i, func_name)?, func_name)?;
+    }
+    let kind = Num::kind_of(&nums);
+    Ok((nums, kind))
+}
+
+fn float_value(v: f64) -> OperationResult {
+    Ok(Element::init(Value::Float(Some(v))))
+}
+
+fn uint_value(v: u64) -> OperationResult {
+    Ok(Element::init(Value::UnsignedInteger(Some(v))))
+}
+
+fn bool_value(v: bool) -> OperationResult {
+    Ok(Element::init(Value::Boolean(Some(v))))
+}
+
+/// Arguments of a collision builtin: `coords` lists the `(first, count)` runs of
+/// coordinates (any float); the other arguments are sizes or radii, never negative.
+fn collision_args<const N: usize>(
+    args: &[Element],
+    coords: &[(usize, usize)],
+    names: [&str; N],
+    func_name: &str,
+) -> Result<[f64; N], Signal> {
+    let mut values = [0.0; N];
+    for (i, value) in values.iter_mut().enumerate() {
+        let v = extract_f64(arg(args, i, func_name)?, func_name)?;
+        let is_coord = coords.iter().any(|&(first, count)| (first..first + count).contains(&i));
+        if !is_coord && (v.is_nan() || v < 0.0) {
+            return Err(Signal::error(
+                errors::ARGUMENT_ERROR,
+                format!("Invalid {} `{v}` in `APICA::{func_name}`: expected a positive number", names[i]),
+            ));
+        }
+        *value = v;
+    }
+    Ok(values)
+}
+
+/// The float arguments `args[..N]` of a math builtin.
+fn float_args<const N: usize>(args: &[Element], func_name: &str) -> Result<[f64; N], Signal> {
+    let mut values = [0.0; N];
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = extract_f64(arg(args, i, func_name)?, func_name)?;
+    }
+    Ok(values)
+}
+
+/// A volume argument, from 0 (silent) to 1.
+fn extract_volume(args: &[Element], index: usize, func_name: &str) -> Result<f64, Signal> {
+    unit_arg(args, index, "volume", func_name)
+}
+
+/// A float argument from 0 to 1.
+fn unit_arg(args: &[Element], index: usize, name: &str, func_name: &str) -> Result<f64, Signal> {
+    let v = extract_f64(arg(args, index, func_name)?, func_name)?;
+    if !(0.0..=1.0).contains(&v) {
+        return Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid {name} `{v}` in `APICA::{func_name}`: expected 0 to 1"),
+        ));
+    }
+    Ok(v)
+}
+
+/// `0xAARRGGBB` value of a colour.
+fn argb_value((r, g, b, a): Rgba) -> OperationResult {
+    uint_value(u64::from(a) << 24 | u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b))
+}
+
+/// Opaque colour of `hue` (degrees, any value), `saturation` and `value` (0 to 1).
+fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> Rgba {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let chroma = value * saturation;
+    let x = chroma * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u8 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = value - chroma;
+    let channel = |c: f64| ((c + m) * 255.0).round() as u8;
+    (channel(r), channel(g), channel(b), 255)
+}
+
+/// Easing of `t` (clamped to 0..1), cubic: slow start, slow end or both.
+fn ease(bytecode: BuiltinFunctionBytecode, t: f64) -> f64 {
+    let t = if t.is_nan() { t } else { t.clamp(0.0, 1.0) };
+    match bytecode {
+        BuiltinFunctionBytecode::EaseIn => t * t * t,
+        BuiltinFunctionBytecode::EaseOut => 1.0 - (1.0 - t).powi(3),
+        _ if t < 0.5 => 4.0 * t * t * t,
+        _ => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
+    }
+}
+
+/// `APICA::Wrap(value, min, max)`: `value` brought into `[min, max)`.
+fn wrap(args: &[Element]) -> OperationResult {
+    let ([value, min, max], kind) = numeric_args(args, "Wrap")?;
+    let empty_range = |lo: &dyn std::fmt::Display, hi: &dyn std::fmt::Display| {
+        Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid range in `APICA::Wrap`: min `{lo}` must be less than max `{hi}`"),
+        )
+    };
+    let value = match kind {
+        NumKind::Float => {
+            let (v, lo, hi) = (value.as_f64(), min.as_f64(), max.as_f64());
+            if lo.is_nan() || hi.is_nan() || lo >= hi || !(hi - lo).is_finite() {
+                return Err(empty_range(&lo, &hi));
+            }
+            // `rem_euclid` can round up to the span itself.
+            let wrapped = lo + (v - lo).rem_euclid(hi - lo);
+            Value::Float(Some(if wrapped >= hi { lo } else { wrapped }))
+        }
+        NumKind::Int => {
+            let (v, lo, hi) = (i128::from(value.as_i64()), i128::from(min.as_i64()), i128::from(max.as_i64()));
+            if lo >= hi {
+                return Err(empty_range(&lo, &hi));
+            }
+            Value::Integer(Some((lo + (v - lo).rem_euclid(hi - lo)) as i64))
+        }
+        NumKind::Uint => {
+            let (v, lo, hi) = (i128::from(value.as_u64()), i128::from(min.as_u64()), i128::from(max.as_u64()));
+            if lo >= hi {
+                return Err(empty_range(&lo, &hi));
+            }
+            Value::UnsignedInteger(Some((lo + (v - lo).rem_euclid(hi - lo)) as u64))
+        }
+    };
+    Ok(Element::init(value))
+}
+
+fn min_greater_than_max(min: impl std::fmt::Display, max: impl std::fmt::Display, func_name: &str) -> Signal {
+    Signal::error(
+        errors::ARGUMENT_ERROR,
+        format!("Invalid range in `APICA::{func_name}`: min `{min}` is greater than max `{max}`"),
+    )
+}
+
+/// `APICA::Min` (`want_max` false) or `APICA::Max`.
+fn min_max(args: &[Element], want_max: bool, func_name: &str) -> OperationResult {
+    let ([a, b], kind) = numeric_args(args, func_name)?;
+    let value = match kind {
+        NumKind::Float => {
+            let (a, b) = (a.as_f64(), b.as_f64());
+            Value::Float(Some(if want_max { a.max(b) } else { a.min(b) }))
+        }
+        NumKind::Int => {
+            let (a, b) = (a.as_i64(), b.as_i64());
+            Value::Integer(Some(if want_max { a.max(b) } else { a.min(b) }))
+        }
+        NumKind::Uint => {
+            let (a, b) = (a.as_u64(), b.as_u64());
+            Value::UnsignedInteger(Some(if want_max { a.max(b) } else { a.min(b) }))
+        }
+    };
+    Ok(Element::init(value))
+}
+
+/// Splits an optional `0x`, `0o` or `0b` prefix (any case) off `digits`.
+fn split_radix(digits: &str) -> (u32, &str) {
+    let lower = digits.get(..2).map(str::to_ascii_lowercase);
+    match lower.as_deref() {
+        Some("0x") => (16, &digits[2..]),
+        Some("0o") => (8, &digits[2..]),
+        Some("0b") => (2, &digits[2..]),
+        _ => (10, digits),
+    }
+}
+
+/// Unsigned magnitude of `digits` (prefix allowed, no sign).
+fn parse_magnitude(digits: &str) -> Option<u64> {
+    let (radix, digits) = split_radix(digits);
+    // `from_str_radix` would accept a sign here.
+    if !digits.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// `APICA::ParseInt`: decimal, or `0x`, `0o`, `0b` prefixed, with an optional sign.
+pub fn parse_int(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let magnitude = parse_magnitude(digits)?;
+    if negative {
+        if magnitude > 1u64 << 63 {
+            return None;
+        }
+        Some((magnitude as i64).wrapping_neg())
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// `APICA::ParseUint`: like `parse_int`, `-` refused.
+pub fn parse_uint(text: &str) -> Option<u64> {
+    let text = text.trim();
+    parse_magnitude(text.strip_prefix('+').unwrap_or(text))
+}
+
+/// `APICA::ParseFloat`: a finite decimal number (`1.5`, `-2`, `3e8`).
+pub fn parse_float(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(|c| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E')) {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn join_log_args(args: &[Element]) -> String {
@@ -414,18 +734,12 @@ pub fn eval_builtin_function(
             host.get_system_hour_format(),
         )))),
         B::SetSystemFavoriteColor => {
-            let color = extract_u64(arg(args, 0, "SetSystemFavoriteColor")?, "SetSystemFavoriteColor")?;
-            if !host.set_system_favorite_color(color) {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid color `{color:#X}` in `APICA::SetSystemFavoriteColor`: expected 0xRRGGBB"),
-                ));
-            }
+            // An `0xAARRGGBB` colour: the setting keeps its red, green and blue.
+            let (r, g, b, _) = extract_color(arg(args, 0, "SetSystemFavoriteColor")?, "SetSystemFavoriteColor")?;
+            host.set_system_favorite_color(u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b));
             Ok(Element::init(Value::Null))
         }
-        B::GetSystemFavoriteColor => Ok(Element::init(Value::UnsignedInteger(Some(
-            host.get_system_favorite_color(),
-        )))),
+        B::GetSystemFavoriteColor => uint_value(OPAQUE | host.get_system_favorite_color()),
 
         B::GetDeltaTime => Ok(Element::init(Value::Float(Some(host.get_delta_time())))),
         B::GetFormattedDateTime => {
@@ -463,7 +777,18 @@ pub fn eval_builtin_function(
             let x = extract_f64(arg(args, 2, "DisplayTextAt")?, "DisplayTextAt")?;
             let y = extract_f64(arg(args, 3, "DisplayTextAt")?, "DisplayTextAt")?;
             let size = extract_f64(arg(args, 4, "DisplayTextAt")?, "DisplayTextAt")?;
-            host.display_text_at(font, text, x, y, size);
+            host.display_text_at(font, text, (x, y), size, NO_TINT);
+            Ok(Element::init(Value::Null))
+        }
+        B::DisplayTextColoredAt => {
+            let name = "DisplayTextColoredAt";
+            let font = extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let x = extract_f64(arg(args, 2, name)?, name)?;
+            let y = extract_f64(arg(args, 3, name)?, name)?;
+            let size = extract_f64(arg(args, 4, name)?, name)?;
+            let color = extract_color(arg(args, 5, name)?, name)?;
+            host.display_text_at(font, text, (x, y), size, color);
             Ok(Element::init(Value::Null))
         }
 
@@ -557,10 +882,693 @@ pub fn eval_builtin_function(
             }
             Ok(Element::init(Value::Null))
         }
+
+        B::RandomInt => {
+            let min = extract_i64(arg(args, 0, "RandomInt")?, "RandomInt")?;
+            let max = extract_i64(arg(args, 1, "RandomInt")?, "RandomInt")?;
+            if min > max {
+                return Err(min_greater_than_max(min, max, "RandomInt"));
+            }
+            Ok(Element::init(Value::Integer(Some(host.rng().range_i64(min, max)))))
+        }
+        B::RandomUint => {
+            let min = extract_u64(arg(args, 0, "RandomUint")?, "RandomUint")?;
+            let max = extract_u64(arg(args, 1, "RandomUint")?, "RandomUint")?;
+            if min > max {
+                return Err(min_greater_than_max(min, max, "RandomUint"));
+            }
+            Ok(Element::init(Value::UnsignedInteger(Some(host.rng().range_u64(min, max)))))
+        }
+        B::RandomFloat => float_value(host.rng().unit_f64()),
+        B::RandomFloatRange => {
+            let [min, max] = float_args(args, "RandomFloatRange")?;
+            if !min.is_finite() || !max.is_finite() {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid range `{min}`..`{max}` in `APICA::RandomFloatRange`: expected finite numbers"),
+                ));
+            }
+            if min > max {
+                return Err(min_greater_than_max(min, max, "RandomFloatRange"));
+            }
+            let value = min + (max - min) * host.rng().unit_f64();
+            // Rounding can reach `max`, excluded.
+            float_value(if value < max { value } else { min })
+        }
+        B::RandomBool => Ok(Element::init(Value::Boolean(Some(host.rng().next_u64() >> 63 == 1)))),
+        B::Chance => {
+            let [probability] = float_args(args, "Chance")?;
+            if probability.is_nan() {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    "Invalid probability `NaN` in `APICA::Chance`",
+                ));
+            }
+            // Below 0: never, from 1: always.
+            Ok(Element::init(Value::Boolean(Some(host.rng().unit_f64() < probability))))
+        }
+        B::SetRandomSeed => {
+            let seed = extract_u64(arg(args, 0, "SetRandomSeed")?, "SetRandomSeed")?;
+            *host.rng() = crate::host::random::Rng::from_seed(seed);
+            Ok(Element::init(Value::Null))
+        }
+
+        B::Abs => {
+            let ([x], _) = numeric_args(args, "Abs")?;
+            Ok(Element::init(match x {
+                Num::Int(v) => Value::Integer(Some(v.wrapping_abs())),
+                Num::Uint(v) => Value::UnsignedInteger(Some(v)),
+                Num::Float(v) => Value::Float(Some(v.abs())),
+            }))
+        }
+        B::Sign => {
+            let ([x], _) = numeric_args(args, "Sign")?;
+            Ok(Element::init(match x {
+                Num::Int(v) => Value::Integer(Some(v.signum())),
+                Num::Uint(v) => Value::UnsignedInteger(Some(v.min(1))),
+                Num::Float(v) => Value::Float(Some(if v == 0.0 || v.is_nan() { v } else { v.signum() })),
+            }))
+        }
+        B::Min => min_max(args, false, "Min"),
+        B::Max => min_max(args, true, "Max"),
+        B::Clamp => {
+            let ([value, min, max], kind) = numeric_args(args, "Clamp")?;
+            let value = match kind {
+                NumKind::Float => {
+                    let (v, lo, hi) = (value.as_f64(), min.as_f64(), max.as_f64());
+                    if lo.is_nan() || hi.is_nan() || lo > hi {
+                        return Err(min_greater_than_max(lo, hi, "Clamp"));
+                    }
+                    Value::Float(Some(v.max(lo).min(hi)))
+                }
+                NumKind::Int => {
+                    let (v, lo, hi) = (value.as_i64(), min.as_i64(), max.as_i64());
+                    if lo > hi {
+                        return Err(min_greater_than_max(lo, hi, "Clamp"));
+                    }
+                    Value::Integer(Some(v.clamp(lo, hi)))
+                }
+                NumKind::Uint => {
+                    let (v, lo, hi) = (value.as_u64(), min.as_u64(), max.as_u64());
+                    if lo > hi {
+                        return Err(min_greater_than_max(lo, hi, "Clamp"));
+                    }
+                    Value::UnsignedInteger(Some(v.clamp(lo, hi)))
+                }
+            };
+            Ok(Element::init(value))
+        }
+        B::Sqrt => {
+            let [x] = float_args(args, "Sqrt")?;
+            if x < 0.0 {
+                return Err(Signal::error(
+                    errors::NEGATIVE_OPERAND_ERROR,
+                    format!("Square root of the negative number `{x}` in `APICA::Sqrt`"),
+                ));
+            }
+            float_value(x.sqrt())
+        }
+        B::Pow => {
+            let [base, exponent] = float_args(args, "Pow")?;
+            float_value(base.powf(exponent))
+        }
+        B::Floor => float_value(float_args::<1>(args, "Floor")?[0].floor()),
+        B::Ceil => float_value(float_args::<1>(args, "Ceil")?[0].ceil()),
+        B::Round => float_value(float_args::<1>(args, "Round")?[0].round()),
+        B::Lerp => {
+            let [a, b, t] = float_args(args, "Lerp")?;
+            float_value(a + (b - a) * t)
+        }
+        B::Sin => float_value(float_args::<1>(args, "Sin")?[0].sin()),
+        B::Cos => float_value(float_args::<1>(args, "Cos")?[0].cos()),
+        B::Tan => float_value(float_args::<1>(args, "Tan")?[0].tan()),
+        B::Atan2 => {
+            let [y, x] = float_args(args, "Atan2")?;
+            float_value(y.atan2(x))
+        }
+        B::ToRadians => float_value(float_args::<1>(args, "ToRadians")?[0].to_radians()),
+        B::ToDegrees => float_value(float_args::<1>(args, "ToDegrees")?[0].to_degrees()),
+        B::Distance => {
+            let [x1, y1, x2, y2] = float_args(args, "Distance")?;
+            float_value((x2 - x1).hypot(y2 - y1))
+        }
+        B::Angle => {
+            let [x1, y1, x2, y2] = float_args(args, "Angle")?;
+            float_value((y2 - y1).atan2(x2 - x1))
+        }
+
+        B::ParseInt => {
+            let text = extract_str(arg(args, 0, "ParseInt")?, "ParseInt")?;
+            Ok(Element::init(Value::Integer(parse_int(text))))
+        }
+        B::ParseUint => {
+            let text = extract_str(arg(args, 0, "ParseUint")?, "ParseUint")?;
+            Ok(Element::init(Value::UnsignedInteger(parse_uint(text))))
+        }
+        B::ParseFloat => {
+            let text = extract_str(arg(args, 0, "ParseFloat")?, "ParseFloat")?;
+            Ok(Element::init(Value::Float(parse_float(text))))
+        }
+
+        B::GetMouseX => float_value(host.get_mouse_position().0),
+        B::GetMouseY => float_value(host.get_mouse_position().1),
+        B::GetMouseWheel => float_value(host.get_mouse_wheel()),
+        B::IsMouseButtonJustReleased => {
+            let b = extract_u64(arg(args, 0, "IsMouseButtonJustReleased")?, "IsMouseButtonJustReleased")?;
+            Ok(Element::init(Value::Boolean(Some(host.is_mouse_button_just_released(b)))))
+        }
+        B::IsMouseButtonReleased => {
+            let b = extract_u64(arg(args, 0, "IsMouseButtonReleased")?, "IsMouseButtonReleased")?;
+            Ok(Element::init(Value::Boolean(Some(host.is_mouse_button_released(b)))))
+        }
+        B::IsMouseButtonJustPressed => {
+            let b = extract_u64(arg(args, 0, "IsMouseButtonJustPressed")?, "IsMouseButtonJustPressed")?;
+            Ok(Element::init(Value::Boolean(Some(host.is_mouse_button_just_pressed(b)))))
+        }
+        B::IsMouseButtonPressed => {
+            let b = extract_u64(arg(args, 0, "IsMouseButtonPressed")?, "IsMouseButtonPressed")?;
+            Ok(Element::init(Value::Boolean(Some(host.is_mouse_button_pressed(b)))))
+        }
+
+        B::GetWindowWidth => uint_value(host.get_window_size().0.into()),
+        B::GetWindowHeight => uint_value(host.get_window_size().1.into()),
+        B::GetRendererWidth => uint_value(host.get_renderer_size().0.into()),
+        B::GetRendererHeight => uint_value(host.get_renderer_size().1.into()),
+        B::GetFPS => uint_value(host.get_fps()),
+        B::GetElapsedTime => float_value(host.get_elapsed_time()),
+        B::MeasureTextWidth | B::MeasureTextHeight => {
+            let name = if bytecode == B::MeasureTextWidth { "MeasureTextWidth" } else { "MeasureTextHeight" };
+            // Every font has the same layout: the font is not needed yet.
+            extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let [size] = shape_lengths(args, 2, 0, ["size"], name)?;
+            let (width, height) = crate::host::text::measure_text(text, size);
+            float_value(if bytecode == B::MeasureTextWidth { width } else { height })
+        }
+
+        B::DrawSprite2DExAt => {
+            let name = "DrawSprite2DExAt";
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let frame = extract_u64(arg(args, 1, name)?, name)?;
+            let [x, y, width, height] = shape_lengths(args, 2, 2, ["x", "y", "width", "height"], name)?;
+            let rotation = extract_f64(arg(args, 6, name)?, name)?;
+            let flip_x = extract_bool(arg(args, 7, name)?, name)?;
+            let flip_y = extract_bool(arg(args, 8, name)?, name)?;
+            let tint = extract_color(arg(args, 9, name)?, name)?;
+            host.draw_sprite_2d_ex_at(id, frame, (x, y), (width, height), rotation, (flip_x, flip_y), tint);
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawTriangleAt => {
+            let ([x1, y1, x2, y2, x3, y3], color) =
+                shape_args(args, 6, ["x1", "y1", "x2", "y2", "x3", "y3"], "DrawTriangleAt")?;
+            host.draw_shape(Shape::triangle([[x1, y1], [x2, y2], [x3, y3]], color));
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawTriangleOutlineAt => {
+            let ([x1, y1, x2, y2, x3, y3, t], color) = shape_args(
+                args,
+                6,
+                ["x1", "y1", "x2", "y2", "x3", "y3", "thickness"],
+                "DrawTriangleOutlineAt",
+            )?;
+            host.draw_shape(Shape::triangle([[x1, y1], [x2, y2], [x3, y3]], color).outlined(t));
+            Ok(Element::init(Value::Null))
+        }
+        B::SetCamera => {
+            let [x, y, zoom] = float_args(args, "SetCamera")?;
+            if !(x.is_finite() && y.is_finite() && zoom.is_finite() && zoom > 0.0) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid camera ({x}, {y}) x{zoom} in `APICA::SetCamera`: expected finite numbers and a positive zoom"),
+                ));
+            }
+            let camera = Camera::centred_on(x, y, zoom, host.get_renderer_size());
+            host.set_camera(camera);
+            Ok(Element::init(Value::Null))
+        }
+        B::ResetCamera => {
+            host.set_camera(Camera::IDENTITY);
+            Ok(Element::init(Value::Null))
+        }
+        B::GetMouseWorldX | B::GetMouseWorldY => {
+            let (mx, my) = host.get_mouse_position();
+            let (wx, wy) = host.get_camera().to_world(mx, my);
+            float_value(if bytecode == B::GetMouseWorldX { wx } else { wy })
+        }
+        B::RGBColor => {
+            let r = extract_channel(args, 0, "red", "RGBColor")?;
+            let g = extract_channel(args, 1, "green", "RGBColor")?;
+            let b = extract_channel(args, 2, "blue", "RGBColor")?;
+            uint_value(OPAQUE | r << 16 | g << 8 | b)
+        }
+        B::RGBAColor => {
+            let r = extract_channel(args, 0, "red", "RGBAColor")?;
+            let g = extract_channel(args, 1, "green", "RGBAColor")?;
+            let b = extract_channel(args, 2, "blue", "RGBAColor")?;
+            let a = extract_channel(args, 3, "alpha", "RGBAColor")?;
+            uint_value(a << 24 | r << 16 | g << 8 | b)
+        }
+        B::HSVColor => {
+            let hue = extract_f64(arg(args, 0, "HSVColor")?, "HSVColor")?;
+            if !hue.is_finite() {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid hue `{hue}` in `APICA::HSVColor`: expected a finite number of degrees"),
+                ));
+            }
+            let saturation = unit_arg(args, 1, "saturation", "HSVColor")?;
+            let value = unit_arg(args, 2, "value", "HSVColor")?;
+            argb_value(hsv_to_rgb(hue, saturation, value))
+        }
+        B::LerpColor => {
+            let from = extract_color(arg(args, 0, "LerpColor")?, "LerpColor")?;
+            let to = extract_color(arg(args, 1, "LerpColor")?, "LerpColor")?;
+            let t = extract_f64(arg(args, 2, "LerpColor")?, "LerpColor")?;
+            let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+            let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
+            argb_value((mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2), mix(from.3, to.3)))
+        }
+        B::ColorWithAlpha => {
+            let (r, g, b, _) = extract_color(arg(args, 0, "ColorWithAlpha")?, "ColorWithAlpha")?;
+            let alpha = extract_channel(args, 1, "alpha", "ColorWithAlpha")?;
+            argb_value((r, g, b, alpha as u8))
+        }
+
+        B::EaseIn | B::EaseOut | B::EaseInOut => {
+            let name = match bytecode {
+                B::EaseIn => "EaseIn",
+                B::EaseOut => "EaseOut",
+                _ => "EaseInOut",
+            };
+            let [t] = float_args(args, name)?;
+            float_value(ease(bytecode, t))
+        }
+        B::Wrap => wrap(args),
+        B::MoveTowards => {
+            let [current, target, step] = float_args(args, "MoveTowards")?;
+            if step.is_nan() || step < 0.0 {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid max_step `{step}` in `APICA::MoveTowards`: expected a positive number"),
+                ));
+            }
+            let distance = target - current;
+            float_value(if distance.abs() <= step { target } else { current + step.copysign(distance) })
+        }
+        B::Asin | B::Acos => {
+            let name = if bytecode == B::Asin { "Asin" } else { "Acos" };
+            let [x] = float_args(args, name)?;
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid value `{x}` in `APICA::{name}`: expected -1 to 1"),
+                ));
+            }
+            float_value(if bytecode == B::Asin { x.asin() } else { x.acos() })
+        }
+        B::Log => {
+            let [x] = float_args(args, "Log")?;
+            if x.is_nan() || x <= 0.0 {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid value `{x}` in `APICA::Log`: expected a number above 0"),
+                ));
+            }
+            float_value(x.ln())
+        }
+        B::Exp => float_value(float_args::<1>(args, "Exp")?[0].exp()),
+        B::Noise2D => {
+            let [x, y] = float_args(args, "Noise2D")?;
+            let seed = extract_u64(arg(args, 2, "Noise2D")?, "Noise2D")?;
+            if !(x.is_finite() && y.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid point ({x}, {y}) in `APICA::Noise2D`: expected finite numbers"),
+                ));
+            }
+            float_value(noise_2d(x, y, seed))
+        }
+
+        B::ShakeCamera => {
+            let [intensity, duration] =
+                shape_lengths(args, 0, 0, ["intensity", "duration"], "ShakeCamera")?;
+            if !(intensity.is_finite() && duration.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    "Invalid shake in `APICA::ShakeCamera`: expected finite numbers".to_string(),
+                ));
+            }
+            host.shake_camera(intensity, duration);
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawRoundedRectangleAt => {
+            let ([x, y, w, h, r], color) =
+                shape_args(args, 2, ["x", "y", "width", "height", "radius"], "DrawRoundedRectangleAt")?;
+            host.draw_shape(Shape::rounded(x, y, w, h, r, color));
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawRoundedRectangleOutlineAt => {
+            let ([x, y, w, h, r, t], color) = shape_args(
+                args,
+                2,
+                ["x", "y", "width", "height", "radius", "thickness"],
+                "DrawRoundedRectangleOutlineAt",
+            )?;
+            host.draw_shape(Shape::rounded(x, y, w, h, r, color).outlined(t));
+            Ok(Element::init(Value::Null))
+        }
+
+        B::LoadSound => {
+            let path = extract_str(arg(args, 0, "LoadSound")?, "LoadSound")?;
+            let id = host
+                .load_sound(path)
+                .map_err(|reason| Signal::error(errors::ARGUMENT_ERROR, format!("{reason} in `APICA::LoadSound`")))?;
+            uint_value(id)
+        }
+        B::UnloadSound => {
+            let id = extract_u64(arg(args, 0, "UnloadSound")?, "UnloadSound")?;
+            host.unload_sound(id);
+            Ok(Element::init(Value::Null))
+        }
+        B::PlaySound | B::PlayMusic => {
+            let name = if bytecode == B::PlaySound { "PlaySound" } else { "PlayMusic" };
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let played = if bytecode == B::PlaySound {
+                let volume = extract_volume(args, 1, name)?;
+                host.play_sound(id, volume)
+            } else {
+                let looping = extract_bool(arg(args, 1, name)?, name)?;
+                let volume = extract_volume(args, 2, name)?;
+                host.play_music(id, looping, volume)
+            };
+            if !played {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Unknown sound `{id}` in `APICA::{name}`: load it with `APICA::LoadSound`"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::StopMusic => {
+            host.stop_music();
+            Ok(Element::init(Value::Null))
+        }
+        B::PauseMusic => {
+            host.pause_music();
+            Ok(Element::init(Value::Null))
+        }
+        B::ResumeMusic => {
+            host.resume_music();
+            Ok(Element::init(Value::Null))
+        }
+        B::SetMusicVolume => {
+            let volume = extract_volume(args, 0, "SetMusicVolume")?;
+            host.set_music_volume(volume);
+            Ok(Element::init(Value::Null))
+        }
+        B::SetMasterVolume => {
+            let volume = extract_volume(args, 0, "SetMasterVolume")?;
+            host.set_master_volume(volume);
+            Ok(Element::init(Value::Null))
+        }
+        B::GetMasterVolume => float_value(host.get_master_volume()),
+
+        B::CheckRectsCollision => {
+            let [x1, y1, w1, h1, x2, y2, w2, h2] = collision_args(
+                args,
+                &[(0, 2), (4, 2)],
+                ["x1", "y1", "width1", "height1", "x2", "y2", "width2", "height2"],
+                "CheckRectsCollision",
+            )?;
+            bool_value(x1 < x2 + w2 && x2 < x1 + w1 && y1 < y2 + h2 && y2 < y1 + h1)
+        }
+        B::CheckCirclesCollision => {
+            let [x1, y1, r1, x2, y2, r2] = collision_args(
+                args,
+                &[(0, 2), (3, 2)],
+                ["x1", "y1", "radius1", "x2", "y2", "radius2"],
+                "CheckCirclesCollision",
+            )?;
+            bool_value((x2 - x1).hypot(y2 - y1) < r1 + r2)
+        }
+        B::CheckCircleRectCollision => {
+            let [cx, cy, r, x, y, w, h] = collision_args(
+                args,
+                &[(0, 2), (3, 2)],
+                ["cx", "cy", "radius", "x", "y", "width", "height"],
+                "CheckCircleRectCollision",
+            )?;
+            // Distance from the centre to the closest point of the rectangle.
+            let (nx, ny) = (cx.clamp(x, x + w), cy.clamp(y, y + h));
+            bool_value((cx - nx).hypot(cy - ny) < r)
+        }
+        B::IsPointInRect => {
+            let [px, py, x, y, w, h] =
+                collision_args(args, &[(0, 4)], ["px", "py", "x", "y", "width", "height"], "IsPointInRect")?;
+            bool_value(x <= px && px < x + w && y <= py && py < y + h)
+        }
+        B::IsPointInCircle => {
+            let [px, py, cx, cy, r] =
+                collision_args(args, &[(0, 4)], ["px", "py", "cx", "cy", "radius"], "IsPointInCircle")?;
+            bool_value((px - cx).hypot(py - cy) <= r)
+        }
     }
 }
 
-pub fn eval_builtin_method(receiver: &Element, method: BuiltinMethodBytecode) -> OperationResult {
+/// Calls `method`, which does not modify `receiver`, with `args`.
+pub fn eval_builtin_method(
+    receiver: &Element,
+    method: BuiltinMethodBytecode,
+    args: &[Element],
+    host: &mut dyn Host,
+) -> OperationResult {
+    if method == BuiltinMethodBytecode::RandomChoice {
+        let items = receiver_list(receiver, method)?.0;
+        if items.is_empty() {
+            return Err(Signal::error(
+                errors::INDEX_OUT_OF_BOUNDS_ERROR,
+                "Method `random_choice` called on an empty list",
+            ));
+        }
+        let index = host.rng().below(items.len() as u64) as usize;
+        return Ok(Element::init(items[index].clone()));
+    }
+    eval_pure_method(receiver, method, args)
+}
+
+/// Argument `index` of the method `name`.
+fn method_arg(args: &[Element], index: usize, method: BuiltinMethodBytecode) -> Result<&Element, Signal> {
+    args.get(index).ok_or_else(|| {
+        Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Missing argument #{} of `{}`", index + 1, method.source_name()),
+        )
+    })
+}
+
+/// Error of a method called on a value it does not take.
+fn wrong_receiver(receiver: &Element, method: BuiltinMethodBytecode) -> Signal {
+    let name = method.source_name();
+    if receiver.value.is_null() {
+        return Signal::null_method_error(name);
+    }
+    Signal::error(
+        errors::METHOD_ERROR,
+        format!(
+            "Method `{name}` is only available on {}",
+            apica_common::operations::methods::receivers(method)
+        ),
+    )
+}
+
+fn receiver_str(receiver: &Element, method: BuiltinMethodBytecode) -> Result<&str, Signal> {
+    match &receiver.value {
+        Value::String(Some(s)) => Ok(s),
+        _ => Err(wrong_receiver(receiver, method)),
+    }
+}
+
+/// Items and element type of a list receiver.
+fn receiver_list(receiver: &Element, method: BuiltinMethodBytecode) -> Result<(&Vec<Value>, &TypeValue), Signal> {
+    match &receiver.value {
+        Value::List(list) => match &list.items {
+            Some(items) => Ok((items, &list.r#type)),
+            None => Err(Signal::null_method_error(method.source_name())),
+        },
+        _ => Err(wrong_receiver(receiver, method)),
+    }
+}
+
+fn receiver_dict(receiver: &Element, method: BuiltinMethodBytecode) -> Result<&apica_common::values::dict_value::DictValue, Signal> {
+    match &receiver.value {
+        Value::Dict(dict) if dict.entries.is_some() => Ok(dict),
+        Value::Dict(_) => Err(Signal::null_method_error(method.source_name())),
+        _ => Err(wrong_receiver(receiver, method)),
+    }
+}
+
+/// A `string` or `char` argument of a string method.
+fn text_arg(el: &Element, method: BuiltinMethodBytecode) -> Result<String, Signal> {
+    match &el.value {
+        Value::String(Some(s)) => Ok(s.to_string()),
+        Value::Character(Some(c)) => Ok(char::from_u32(*c).map(String::from).unwrap_or_default()),
+        Value::Null | Value::String(None) | Value::Character(None) => Err(Signal::not_nullable_operation_error()),
+        _ => Err(Signal::error(
+            errors::TYPE_ERROR,
+            format!("Method `{}` expects a <string> or a <char>", method.source_name()),
+        )),
+    }
+}
+
+/// Character index `arg` in a text of `len` characters, from the end when negative;
+/// `len` (the end) included.
+fn char_position(arg: &Element, len: usize, method: BuiltinMethodBytecode) -> Result<usize, Signal> {
+    let raw = match arg.value {
+        Value::Integer(Some(i)) => i128::from(i),
+        Value::UnsignedInteger(Some(u)) => i128::from(u),
+        _ => return Err(Signal::error(errors::INDEX_ERROR, "Index must be an <int> or a <uint>")),
+    };
+    let len = len as i128;
+    let resolved = if raw < 0 { len + raw } else { raw };
+    if !(0..=len).contains(&resolved) {
+        return Err(Signal::error(
+            errors::INDEX_OUT_OF_BOUNDS_ERROR,
+            format!("Index {raw} out of bounds in `{}`", method.source_name()),
+        ));
+    }
+    Ok(resolved as usize)
+}
+
+/// Whether two values are equal for `contains` and `index_of`, like `==`.
+fn values_equal(a: &Value, b: &Element) -> bool {
+    apica_common::operations::equals(&Element::init(a.clone()), b)
+        .is_ok_and(|e| matches!(e.value, Value::Boolean(Some(true))))
+}
+
+/// A total order of dictionary keys, for `keys` and `values`: numbers, then booleans,
+/// characters and strings.
+fn dict_key_order(a: &DictKey, b: &DictKey) -> std::cmp::Ordering {
+    let rank = |k: &DictKey| match k {
+        DictKey::Integer(i) => (0, i128::from(*i)),
+        DictKey::UnsignedInteger(u) => (0, i128::from(*u)),
+        DictKey::Boolean(b) => (1, i128::from(*b)),
+        DictKey::Character(c) => (2, i128::from(*c)),
+        DictKey::String(_) => (3, 0),
+    };
+    match (a, b) {
+        (DictKey::String(x), DictKey::String(y)) => x.cmp(y),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn string_list(items: Vec<Value>) -> Value {
+    Value::List(Box::new(ListValue {
+        items: Some(items),
+        r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false),
+    }))
+}
+
+/// The methods that need nothing but their receiver and arguments.
+fn eval_pure_method(receiver: &Element, method: BuiltinMethodBytecode, args: &[Element]) -> OperationResult {
+    use BuiltinMethodBytecode as M;
+    let result = match method {
+        M::Contains => match &receiver.value {
+            Value::List(_) => {
+                let needle = method_arg(args, 0, method)?;
+                Value::Boolean(Some(receiver_list(receiver, method)?.0.iter().any(|v| values_equal(v, needle))))
+            }
+            _ => {
+                let text = receiver_str(receiver, method)?;
+                Value::Boolean(Some(text.contains(&text_arg(method_arg(args, 0, method)?, method)?)))
+            }
+        },
+        M::StartsWith => {
+            let text = receiver_str(receiver, method)?;
+            Value::Boolean(Some(text.starts_with(&text_arg(method_arg(args, 0, method)?, method)?)))
+        }
+        M::EndsWith => {
+            let text = receiver_str(receiver, method)?;
+            Value::Boolean(Some(text.ends_with(&text_arg(method_arg(args, 0, method)?, method)?)))
+        }
+        M::ToUpper => Value::string(receiver_str(receiver, method)?.to_uppercase()),
+        M::ToLower => Value::string(receiver_str(receiver, method)?.to_lowercase()),
+        M::Trim => Value::string(receiver_str(receiver, method)?.trim()),
+        M::Split => {
+            let text = receiver_str(receiver, method)?;
+            let separator = text_arg(method_arg(args, 0, method)?, method)?;
+            let parts: Vec<Value> = if separator.is_empty() {
+                text.chars().map(|c| Value::string(c.to_string())).collect()
+            } else {
+                text.split(separator.as_str()).map(Value::string).collect()
+            };
+            string_list(parts)
+        }
+        M::Replace => {
+            let text = receiver_str(receiver, method)?;
+            let from = text_arg(method_arg(args, 0, method)?, method)?;
+            let to = text_arg(method_arg(args, 1, method)?, method)?;
+            if from.is_empty() {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    "Method `replace` cannot replace an empty text",
+                ));
+            }
+            Value::string(text.replace(&from, &to))
+        }
+        M::Substring => {
+            let text = receiver_str(receiver, method)?;
+            let len = text.chars().count();
+            let start = char_position(method_arg(args, 0, method)?, len, method)?;
+            let end = char_position(method_arg(args, 1, method)?, len, method)?;
+            if start > end {
+                return Err(Signal::error(
+                    errors::INDEX_OUT_OF_BOUNDS_ERROR,
+                    format!("Invalid range in `substring`: start {start} is after end {end}"),
+                ));
+            }
+            Value::string(text.chars().skip(start).take(end - start).collect::<String>())
+        }
+        M::IndexOf => match &receiver.value {
+            Value::List(_) => {
+                let needle = method_arg(args, 0, method)?;
+                let items = receiver_list(receiver, method)?.0;
+                Value::UnsignedInteger(items.iter().position(|v| values_equal(v, needle)).map(|i| i as u64))
+            }
+            _ => {
+                let text = receiver_str(receiver, method)?;
+                let needle = text_arg(method_arg(args, 0, method)?, method)?;
+                Value::UnsignedInteger(text.find(&needle).map(|byte| text[..byte].chars().count() as u64))
+            }
+        },
+        M::Keys | M::Values => {
+            let dict = receiver_dict(receiver, method)?;
+            let mut entries: Vec<(&DictKey, &Value)> = dict.entries.iter().flatten().collect();
+            entries.sort_by(|a, b| dict_key_order(a.0, b.0));
+            let (items, r#type) = if method == M::Keys {
+                let mut key_type = dict.key_type.clone();
+                key_type.is_nullable = false;
+                (entries.iter().map(|(k, _)| k.to_value()).collect(), key_type)
+            } else {
+                (entries.iter().map(|(_, v)| (*v).clone()).collect(), dict.value_type.clone())
+            };
+            Value::List(Box::new(ListValue { items: Some(items), r#type }))
+        }
+        M::HasKey => {
+            let dict = receiver_dict(receiver, method)?;
+            let key = method_arg(args, 0, method)?;
+            let found = apica_common::operations::convert(key, &dict.key_type, true)
+                .ok()
+                .and_then(|k| DictKey::from_value(&k.value).ok())
+                .is_some_and(|k| dict.entries.as_ref().is_some_and(|e| e.contains_key(&k)));
+            Value::Boolean(Some(found))
+        }
+        _ => return eval_receiver_method(receiver, method),
+    };
+    Ok(Element::init(result))
+}
+
+/// The methods without arguments of the first bytecode versions.
+fn eval_receiver_method(receiver: &Element, method: BuiltinMethodBytecode) -> OperationResult {
     use BuiltinMethodBytecode as M;
     match method {
         M::Length => match &receiver.value {
@@ -701,21 +1709,27 @@ pub fn eval_builtin_method(receiver: &Element, method: BuiltinMethodBytecode) ->
                 errors::METHOD_ERROR,
                 "`stack_trace` requires an error value",
             )),
-        },        // Methods modifying their receiver run on a place (`BuiltinMethodCallOnPlace`).
-        M::Push | M::Pop | M::Insert | M::RemoveAt | M::Remove | M::Clear => Err(Signal::error(
+        },
+        // Methods modifying their receiver run on a place (`BuiltinMethodCallOnPlace`).
+        M::Push | M::Pop | M::Insert | M::RemoveAt | M::Remove | M::Clear | M::Reverse | M::Sort
+        | M::Shuffle => Err(Signal::error(
             errors::METHOD_ERROR,
             format!("Method `{}` modifies its receiver: call it on a variable", method.source_name()),
         )),
+        // Handled by `eval_pure_method` and `eval_builtin_method`.
+        M::Contains | M::StartsWith | M::EndsWith | M::ToUpper | M::ToLower | M::Trim | M::Split
+        | M::Replace | M::Substring | M::IndexOf | M::RandomChoice | M::Keys | M::Values
+        | M::HasKey => eval_pure_method(receiver, method, &[]),
     }
 }
 
 pub fn eval_member_access(receiver: &Element, member: &str) -> OperationResult {
     match member {
-        "name" => eval_builtin_method(receiver, BuiltinMethodBytecode::Name),
-        "details" => eval_builtin_method(receiver, BuiltinMethodBytecode::Details),
-        "stack_trace" => eval_builtin_method(receiver, BuiltinMethodBytecode::StackTrace),
-        "length" => eval_builtin_method(receiver, BuiltinMethodBytecode::Length),
-        "is_empty" => eval_builtin_method(receiver, BuiltinMethodBytecode::IsEmpty),
+        "name" => eval_receiver_method(receiver, BuiltinMethodBytecode::Name),
+        "details" => eval_receiver_method(receiver, BuiltinMethodBytecode::Details),
+        "stack_trace" => eval_receiver_method(receiver, BuiltinMethodBytecode::StackTrace),
+        "length" => eval_receiver_method(receiver, BuiltinMethodBytecode::Length),
+        "is_empty" => eval_receiver_method(receiver, BuiltinMethodBytecode::IsEmpty),
         _ => Err(Signal::error(
             errors::MEMBER_ACCESS_ERROR,
             format!("Unknown member `{member}`"),
@@ -723,11 +1737,11 @@ pub fn eval_member_access(receiver: &Element, member: &str) -> OperationResult {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host::HeadlessHost;
     use crate::vm::discovery::apb_with_specs;
-    use crate::host::types::{BUILTIN_SHADER_ID, RenderCommand, Shape, ShapeKind};
+    use crate::host::types::{BUILTIN_SHADER_ID, Camera, NO_TINT, RenderCommand, Shape, ShapeKind};
     use std::path::PathBuf;
 
     fn s(text: &str) -> Element {
@@ -825,13 +1839,13 @@ mod tests {
         assert_eq!(error_name(call(&mut host, B::SetSystemHourFormat, &[u(13)])), errors::ARGUMENT_ERROR);
         assert_eq!(host.settings.hour_format, 12);
 
-        // Favorite color: 0xRRGGBB.
-        call(&mut host, B::SetSystemFavoriteColor, &[u(0xFF8800)]).unwrap();
+        // Favorite color: given as 0xAARRGGBB, kept opaque.
+        call(&mut host, B::SetSystemFavoriteColor, &[u(0x40FF_8800)]).unwrap();
         assert!(matches!(
             call(&mut host, B::GetSystemFavoriteColor, &[]).unwrap().value,
-            Value::UnsignedInteger(Some(0xFF8800))
+            Value::UnsignedInteger(Some(0xFFFF_8800))
         ));
-        assert_eq!(error_name(call(&mut host, B::SetSystemFavoriteColor, &[u(0x100_0000)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::SetSystemFavoriteColor, &[u(0x1_0000_0000)])), errors::ARGUMENT_ERROR);
         assert_eq!(host.settings.favorite_color, 0xFF8800);
     }
 
@@ -943,7 +1957,17 @@ mod tests {
         eval_builtin_function(B::DrawSprite2DScaledAt, &[u(3), u(1), f(-2.0), u(4), u(32), f(16.5)], VmRights::App, &mut host).unwrap();
         assert_eq!(
             host.render_commands.pop(),
-            Some(RenderCommand::DrawSprite2D { spritesheet: 3, frame: 1, x: -2.0, y: 4.0, size: Some((32.0, 16.5)) })
+            Some(RenderCommand::DrawSprite2D {
+                spritesheet: 3,
+                frame: 1,
+                x: -2.0,
+                y: 4.0,
+                size: Some((32.0, 16.5)),
+                angle: 0.0,
+                flip_x: false,
+                flip_y: false,
+                tint: NO_TINT,
+            })
         );
         let result = eval_builtin_function(B::DrawSprite2DScaledAt, &[u(3), u(1), u(0), u(0), f(-1.0), u(1)], VmRights::App, &mut host);
         assert_eq!(error_name(result), errors::ARGUMENT_ERROR);
@@ -1138,47 +2162,733 @@ mod tests {
                 .map_err(|signal| error_name(Err(signal)))?;
             Ok(host.render_commands.pop().expect("a draw command"))
         };
-        let orange = (0xFF, 0x88, 0x00);
+        let orange = (0xFF, 0x88, 0x00, 0xFF);
 
         assert_eq!(
-            draw(B::DrawRectangleAt, &[i(-4), f(2.5), u(10), f(6.0), u(0xFF8800)]),
+            draw(B::DrawRectangleAt, &[i(-4), f(2.5), u(10), f(6.0), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::boxed(ShapeKind::Rectangle, -4.0, 2.5, 10.0, 6.0, orange)))
         );
         assert_eq!(
-            draw(B::DrawRectangleOutlineAt, &[u(0), u(0), u(8), u(8), f(1.5), u(0xFF8800)]),
+            draw(B::DrawRectangleOutlineAt, &[u(0), u(0), u(8), u(8), f(1.5), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 8.0, 8.0, orange).outlined(1.5)))
         );
         // Circles and ellipses are placed by their centre.
         assert_eq!(
-            draw(B::DrawCircleAt, &[u(50), u(40), u(10), u(0xFF8800)]),
+            draw(B::DrawCircleAt, &[u(50), u(40), u(10), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::boxed(ShapeKind::Ellipse, 40.0, 30.0, 20.0, 20.0, orange)))
         );
         assert_eq!(
-            draw(B::DrawCircleOutlineAt, &[u(50), u(40), u(10), u(2), u(0xFF8800)]),
+            draw(B::DrawCircleOutlineAt, &[u(50), u(40), u(10), u(2), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::ellipse(50.0, 40.0, 10.0, 10.0, orange).outlined(2.0)))
         );
         assert_eq!(
-            draw(B::DrawEllipseAt, &[u(50), u(40), u(10), u(5), u(0xFF8800)]),
+            draw(B::DrawEllipseAt, &[u(50), u(40), u(10), u(5), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::boxed(ShapeKind::Ellipse, 40.0, 35.0, 20.0, 10.0, orange)))
         );
         assert_eq!(
-            draw(B::DrawEllipseOutlineAt, &[u(50), u(40), u(10), u(5), u(1), u(0xFF8800)]),
+            draw(B::DrawEllipseOutlineAt, &[u(50), u(40), u(10), u(5), u(1), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::ellipse(50.0, 40.0, 10.0, 5.0, orange).outlined(1.0)))
         );
         // A horizontal line from (0, 10) to (20, 10), 4 pixels thick.
         assert_eq!(
-            draw(B::DrawLineAt, &[u(0), u(10), u(20), u(10), u(4), u(0xFF8800)]),
+            draw(B::DrawLineAt, &[u(0), u(10), u(20), u(10), u(4), u(0xFFFF8800)]),
             Ok(RenderCommand::DrawShape(Shape::boxed(ShapeKind::Rectangle, 0.0, 8.0, 20.0, 4.0, orange)))
         );
         // Line ends may be negative.
         assert!(draw(B::DrawLineAt, &[i(-5), i(-5), u(5), u(5), u(1), u(0)]).is_ok());
 
         let argument_error = Err(errors::ARGUMENT_ERROR.to_string());
-        assert_eq!(draw(B::DrawCircleAt, &[u(0), u(0), u(5), u(0x100_0000)]), argument_error, "colour above 0xFFFFFF");
+        assert_eq!(draw(B::DrawCircleAt, &[u(0), u(0), u(5), u(0x1_0000_0000)]), argument_error, "colour above 0xFFFFFFFF");
         assert_eq!(draw(B::DrawCircleAt, &[u(0), u(0), i(-5), u(0)]), argument_error, "negative radius");
         assert_eq!(draw(B::DrawRectangleAt, &[u(0), u(0), f(f64::NAN), u(1), u(0)]), argument_error, "NaN width");
         assert_eq!(draw(B::DrawLineAt, &[u(0), u(0), u(1), u(1), f(-1.0), u(0)]), argument_error, "negative thickness");
         assert_eq!(draw(B::DrawRectangleAt, &[u(0), u(0), u(1)]), argument_error, "missing arguments");
         assert!(host.render_commands.is_empty(), "a refused shape is not drawn");
+        let mut draw = |bytecode, args: &[Element]| -> Result<RenderCommand, String> {
+            eval_builtin_function(bytecode, args, VmRights::App, &mut host)
+                .map_err(|signal| error_name(Err(signal)))?;
+            Ok(host.render_commands.pop().expect("a draw command"))
+        };
+
+        // Colours are 0xAARRGGBB: without alpha, a colour is fully transparent.
+        assert_eq!(
+            draw(B::DrawCircleAt, &[u(0), u(0), u(5), u(0x8000_00FF)]),
+            Ok(RenderCommand::DrawShape(Shape::ellipse(0.0, 0.0, 5.0, 5.0, (0, 0, 0xFF, 0x80))))
+        );
+        assert_eq!(
+            draw(B::DrawCircleAt, &[u(0), u(0), u(5), u(0xFF8800)]),
+            Ok(RenderCommand::DrawShape(Shape::ellipse(0.0, 0.0, 5.0, 5.0, (0xFF, 0x88, 0x00, 0x00))))
+        );
+
+        // Triangles, by their three corners.
+        assert_eq!(
+            draw(B::DrawTriangleAt, &[i(-2), u(0), u(8), f(0.5), u(3), u(9), u(0xFFFF8800)]),
+            Ok(RenderCommand::DrawShape(Shape::triangle([[-2.0, 0.0], [8.0, 0.5], [3.0, 9.0]], orange)))
+        );
+        assert_eq!(
+            draw(B::DrawTriangleOutlineAt, &[u(0), u(0), u(8), u(0), u(0), u(8), u(2), u(0xFFFF8800)]),
+            Ok(RenderCommand::DrawShape(Shape::triangle([[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], orange).outlined(2.0)))
+        );
+        assert_eq!(
+            draw(B::DrawTriangleOutlineAt, &[u(0), u(0), u(8), u(0), u(0), u(8), i(-1), u(0)]),
+            argument_error,
+            "negative thickness"
+        );
+        assert_eq!(draw(B::DrawTriangleAt, &[u(0), u(0), u(8), u(0), u(0), u(8)]), argument_error, "missing colour");
+    }
+
+    #[test]
+    fn transformed_sprites() {
+        use BuiltinFunctionBytecode as B;
+        let f = |v: f64| Element::init(Value::Float(Some(v)));
+        let b = |v: bool| Element::init(Value::Boolean(Some(v)));
+        let mut host = HeadlessHost::new();
+        let args = [u(3), u(1), f(-2.0), u(4), u(32), u(16), f(1.5), b(true), b(false), u(0x80FF_0000)];
+        eval_builtin_function(B::DrawSprite2DExAt, &args, VmRights::App, &mut host).unwrap();
+        assert_eq!(
+            host.render_commands.pop(),
+            Some(RenderCommand::DrawSprite2D {
+                spritesheet: 3,
+                frame: 1,
+                x: -2.0,
+                y: 4.0,
+                size: Some((32.0, 16.0)),
+                angle: 1.5,
+                flip_x: true,
+                flip_y: false,
+                tint: (0xFF, 0, 0, 0x80),
+            })
+        );
+        let mut bad = args.clone();
+        bad[4] = f(-1.0);
+        let result = eval_builtin_function(B::DrawSprite2DExAt, &bad, VmRights::App, &mut host);
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "negative width");
+        let mut bad = args.clone();
+        bad[9] = u(0x1_0000_0000);
+        let result = eval_builtin_function(B::DrawSprite2DExAt, &bad, VmRights::App, &mut host);
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "colour above 0xFFFFFFFF");
+        let result = eval_builtin_function(B::DrawSprite2DExAt, &args[..9], VmRights::App, &mut host);
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "missing tint");
+        assert!(host.render_commands.is_empty());
+    }
+
+    #[test]
+    fn camera() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.logical_size = (400, 300);
+        host.mouse_position = (200.0, 150.0);
+        let world = |host: &mut HeadlessHost| (run(host, B::GetMouseWorldX, &[]), run(host, B::GetMouseWorldY, &[]));
+        assert_eq!(world(&mut host), (Value::Float(Some(200.0)), Value::Float(Some(150.0))), "no camera");
+
+        // The camera centres the screen on (1000, -50), twice as big.
+        run(&mut host, B::SetCamera, &[u(1000), int(-50), float(2.0)]);
+        let camera = Camera::centred_on(1000.0, -50.0, 2.0, (400, 300));
+        assert_eq!(host.render_commands.last(), Some(&RenderCommand::SetCamera(camera)));
+        assert_eq!(host.get_camera(), camera);
+        assert_eq!(world(&mut host), (Value::Float(Some(1000.0)), Value::Float(Some(-50.0))));
+        host.mouse_position = (0.0, 0.0);
+        assert_eq!(world(&mut host), (Value::Float(Some(900.0)), Value::Float(Some(-125.0))));
+
+        for args in [[u(0), u(0), u(0)], [u(0), u(0), float(-1.0)], [float(f64::NAN), u(0), u(1)], [u(0), u(0), float(f64::INFINITY)]] {
+            let result = eval_builtin_function(B::SetCamera, &args, VmRights::App, &mut host);
+            assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "{args:?}");
+        }
+        assert_eq!(host.get_camera(), camera, "a refused camera changes nothing");
+
+        // The camera is part of the application state.
+        let state = host.take_app_state();
+        assert_eq!(host.get_camera(), Camera::IDENTITY, "the next application starts without a camera");
+        host.render_commands.clear();
+        host.restore_app_state(state);
+        assert_eq!(host.get_camera(), camera);
+        assert!(host.render_commands.contains(&RenderCommand::SetCamera(camera)));
+
+        run(&mut host, B::ResetCamera, &[]);
+        assert_eq!(host.get_camera(), Camera::IDENTITY);
+        assert_eq!(host.render_commands.last(), Some(&RenderCommand::SetCamera(Camera::IDENTITY)));
+    }
+
+    #[test]
+    fn rgb_colors() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        assert_eq!(run(&mut host, B::RGBColor, &[u(0xFF), u(0x88), u(0)]), Value::UnsignedInteger(Some(0xFFFF_8800)));
+        assert_eq!(run(&mut host, B::RGBAColor, &[u(0x12), u(0x34), u(0x56), u(0x78)]), Value::UnsignedInteger(Some(0x7812_3456)));
+        assert_eq!(run(&mut host, B::RGBAColor, &[u(0), u(0), u(0), u(0)]), Value::UnsignedInteger(Some(0)));
+        for (bytecode, args) in [
+            (B::RGBColor, vec![u(256), u(0), u(0)]),
+            (B::RGBColor, vec![u(0), int(-1), u(0)]),
+            (B::RGBColor, vec![u(0), u(0)]),
+            (B::RGBAColor, vec![u(0), u(0), u(0), u(300)]),
+        ] {
+            let result = eval_builtin_function(bytecode, &args, VmRights::App, &mut host);
+            assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "{bytecode:?} {args:?}");
+        }
+    }
+
+    fn int(v: i64) -> Element {
+        Element::init(Value::Integer(Some(v)))
+    }
+
+    fn float(v: f64) -> Element {
+        Element::init(Value::Float(Some(v)))
+    }
+
+    fn run(host: &mut HeadlessHost, bytecode: BuiltinFunctionBytecode, args: &[Element]) -> Value {
+        eval_builtin_function(bytecode, args, VmRights::Mod, host).unwrap().value
+    }
+
+    #[test]
+    fn random() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let draws = |host: &mut HeadlessHost| -> Vec<String> {
+            (0..20).map(|_| repr(&Element::init(run(host, B::RandomInt, &[int(-5), int(5)])))).collect()
+        };
+        run(&mut host, B::SetRandomSeed, &[u(1234)]);
+        let first = draws(&mut host);
+        run(&mut host, B::SetRandomSeed, &[u(1234)]);
+        assert_eq!(draws(&mut host), first, "the same seed gives the same values");
+
+        for _ in 0..200 {
+            let Value::Integer(Some(v)) = run(&mut host, B::RandomInt, &[int(-5), int(5)]) else { panic!() };
+            assert!((-5..=5).contains(&v));
+            let Value::UnsignedInteger(Some(v)) = run(&mut host, B::RandomUint, &[u(3), u(4)]) else { panic!() };
+            assert!((3..=4).contains(&v));
+            let Value::Float(Some(v)) = run(&mut host, B::RandomFloat, &[]) else { panic!() };
+            assert!((0.0..1.0).contains(&v));
+            let Value::Float(Some(v)) = run(&mut host, B::RandomFloatRange, &[float(-1.0), float(1.0)]) else { panic!() };
+            assert!((-1.0..1.0).contains(&v));
+            assert!(matches!(run(&mut host, B::RandomBool, &[]), Value::Boolean(Some(_))));
+        }
+        assert!(matches!(run(&mut host, B::RandomInt, &[int(7), int(7)]), Value::Integer(Some(7))));
+        assert!(matches!(run(&mut host, B::RandomFloatRange, &[float(2.0), float(2.0)]), Value::Float(Some(2.0))));
+        assert!(matches!(run(&mut host, B::Chance, &[float(0.0)]), Value::Boolean(Some(false))));
+        assert!(matches!(run(&mut host, B::Chance, &[float(1.0)]), Value::Boolean(Some(true))));
+
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element]| {
+            eval_builtin_function(bytecode, args, VmRights::Mod, host)
+        };
+        assert_eq!(error_name(call(&mut host, B::RandomInt, &[int(2), int(1)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::RandomUint, &[u(2), u(1)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::RandomFloatRange, &[float(1.0), float(0.0)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::RandomFloatRange, &[float(0.0), float(f64::INFINITY)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::Chance, &[float(f64::NAN)])), errors::ARGUMENT_ERROR);
+    }
+
+    #[test]
+    fn numeric_builtins_keep_the_type_of_their_arguments() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let mut v = |bytecode, args: &[Element]| run(&mut host, bytecode, args);
+
+        assert!(matches!(v(B::Abs, &[int(-3)]), Value::Integer(Some(3))));
+        assert!(matches!(v(B::Abs, &[u(3)]), Value::UnsignedInteger(Some(3))));
+        assert!(matches!(v(B::Abs, &[float(-1.5)]), Value::Float(Some(1.5))));
+        assert!(matches!(v(B::Abs, &[int(i64::MIN)]), Value::Integer(Some(i64::MIN))), "wraps like `-`");
+        assert!(matches!(v(B::Sign, &[int(-9)]), Value::Integer(Some(-1))));
+        assert!(matches!(v(B::Sign, &[u(9)]), Value::UnsignedInteger(Some(1))));
+        assert!(matches!(v(B::Sign, &[u(0)]), Value::UnsignedInteger(Some(0))));
+        assert!(matches!(v(B::Sign, &[float(0.0)]), Value::Float(Some(0.0))));
+        assert!(matches!(v(B::Sign, &[float(-0.5)]), Value::Float(Some(-1.0))));
+
+        // `float` wins over `int`, `int` over `uint`.
+        assert!(matches!(v(B::Min, &[u(2), u(5)]), Value::UnsignedInteger(Some(2))));
+        assert!(matches!(v(B::Min, &[u(2), int(-5)]), Value::Integer(Some(-5))));
+        assert!(matches!(v(B::Max, &[u(2), float(0.5)]), Value::Float(Some(2.0))));
+        assert!(matches!(v(B::Max, &[int(-2), int(-1)]), Value::Integer(Some(-1))));
+
+        assert!(matches!(v(B::Clamp, &[int(15), u(0), u(10)]), Value::Integer(Some(10))));
+        assert!(matches!(v(B::Clamp, &[u(5), u(0), u(10)]), Value::UnsignedInteger(Some(5))));
+        assert!(matches!(v(B::Clamp, &[float(-1.0), u(0), u(1)]), Value::Float(Some(0.0))));
+        let call = |host: &mut HeadlessHost, args: &[Element]| {
+            eval_builtin_function(B::Clamp, args, VmRights::Mod, host)
+        };
+        assert_eq!(error_name(call(&mut host, &[u(1), u(10), u(0)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, &[float(1.0), float(f64::NAN), u(0)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, &[s("1"), u(0), u(1)])), errors::ARGUMENT_ERROR);
+    }
+
+    #[test]
+    fn float_math() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let mut f = |bytecode, args: &[Element]| match run(&mut host, bytecode, args) {
+            Value::Float(Some(v)) => v,
+            other => panic!("{bytecode:?} returned {other:?}"),
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+
+        assert_eq!(f(B::Sqrt, &[u(16)]), 4.0);
+        assert_eq!(f(B::Pow, &[u(2), int(-1)]), 0.5);
+        assert_eq!(f(B::Floor, &[float(-1.5)]), -2.0);
+        assert_eq!(f(B::Ceil, &[float(-1.5)]), -1.0);
+        assert_eq!(f(B::Round, &[float(2.5)]), 3.0);
+        assert_eq!(f(B::Round, &[float(-2.5)]), -3.0);
+        assert_eq!(f(B::Lerp, &[u(10), u(20), float(0.25)]), 12.5);
+        assert!(close(f(B::Sin, &[float(std::f64::consts::FRAC_PI_2)]), 1.0));
+        assert!(close(f(B::Cos, &[u(0)]), 1.0));
+        assert!(close(f(B::Tan, &[float(std::f64::consts::FRAC_PI_4)]), 1.0));
+        assert!(close(f(B::Atan2, &[u(1), u(0)]), std::f64::consts::FRAC_PI_2));
+        assert!(close(f(B::ToRadians, &[u(180)]), std::f64::consts::PI));
+        assert!(close(f(B::ToDegrees, &[float(std::f64::consts::PI)]), 180.0));
+        assert_eq!(f(B::Distance, &[u(0), u(0), u(3), u(4)]), 5.0);
+        assert!(close(f(B::Angle, &[u(0), u(0), u(0), u(1)]), std::f64::consts::FRAC_PI_2));
+
+        let result = eval_builtin_function(B::Sqrt, &[int(-1)], VmRights::Mod, &mut host);
+        assert_eq!(error_name(result), errors::NEGATIVE_OPERAND_ERROR);
+    }
+
+    #[test]
+    fn conversions() {
+        assert_eq!(parse_int("42"), Some(42));
+        assert_eq!(parse_int("  -42 "), Some(-42));
+        assert_eq!(parse_int("+7"), Some(7));
+        assert_eq!(parse_int("0xFF"), Some(255));
+        assert_eq!(parse_int("-0b101"), Some(-5));
+        assert_eq!(parse_int("0o17"), Some(15));
+        assert_eq!(parse_int("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_int("9223372036854775808"), None);
+        for bad in ["", "-", "0x", "1.5", "12a", "--1", "-+1", "0x-1", "one"] {
+            assert_eq!(parse_int(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_uint("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_uint("0x10"), Some(16));
+        assert_eq!(parse_uint("-1"), None);
+        assert_eq!(parse_float("1.5"), Some(1.5));
+        assert_eq!(parse_float(" -2 "), Some(-2.0));
+        assert_eq!(parse_float("3e2"), Some(300.0));
+        for bad in ["", "abc", "inf", "NaN", "1e400", "1,5"] {
+            assert_eq!(parse_float(bad), None, "{bad:?}");
+        }
+
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        assert!(matches!(run(&mut host, B::ParseInt, &[s("x")]), Value::Integer(None)));
+        assert!(matches!(run(&mut host, B::ParseUint, &[s("8")]), Value::UnsignedInteger(Some(8))));
+        assert!(matches!(run(&mut host, B::ParseFloat, &[s("0.5")]), Value::Float(Some(0.5))));
+    }
+
+    #[test]
+    fn mouse() {
+        use BuiltinFunctionBytecode as B;
+        use apica_common::constants::mouse_buttons::ApicaMouseButton as M;
+        let mut host = HeadlessHost::new();
+        host.mouse_position = (12.5, 40.0);
+        host.mouse_wheel = -2.0;
+        host.mouse_buttons.insert(
+            M::Left as u64,
+            crate::host::types::KeyState { pressed: true, just_pressed: true, just_released: false },
+        );
+        let mut v = |bytecode, args: &[Element]| run(&mut host, bytecode, args);
+        assert!(matches!(v(B::GetMouseX, &[]), Value::Float(Some(12.5))));
+        assert!(matches!(v(B::GetMouseY, &[]), Value::Float(Some(40.0))));
+        assert!(matches!(v(B::GetMouseWheel, &[]), Value::Float(Some(-2.0))));
+        let left = M::Left as u64;
+        let right = M::Right as u64;
+        assert!(matches!(v(B::IsMouseButtonPressed, &[u(left)]), Value::Boolean(Some(true))));
+        assert!(matches!(v(B::IsMouseButtonJustPressed, &[u(left)]), Value::Boolean(Some(true))));
+        assert!(matches!(v(B::IsMouseButtonReleased, &[u(left)]), Value::Boolean(Some(false))));
+        assert!(matches!(v(B::IsMouseButtonReleased, &[u(right)]), Value::Boolean(Some(true))));
+        assert!(matches!(v(B::IsMouseButtonJustReleased, &[u(right)]), Value::Boolean(Some(false))));
+
+        host.end_frame_inputs();
+        assert!(matches!(run(&mut host, B::IsMouseButtonJustPressed, &[u(left)]), Value::Boolean(Some(false))));
+        assert!(matches!(run(&mut host, B::IsMouseButtonPressed, &[u(left)]), Value::Boolean(Some(true))));
+        assert!(matches!(run(&mut host, B::GetMouseWheel, &[]), Value::Float(Some(0.0))), "the wheel is per frame");
+    }
+
+    #[test]
+    fn window_time_and_text() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.window_size = (1280, 720);
+        host.logical_size = (320, 180);
+        assert!(matches!(run(&mut host, B::GetWindowWidth, &[]), Value::UnsignedInteger(Some(1280))));
+        assert!(matches!(run(&mut host, B::GetWindowHeight, &[]), Value::UnsignedInteger(Some(720))));
+        assert!(matches!(run(&mut host, B::GetRendererWidth, &[]), Value::UnsignedInteger(Some(320))));
+        host.logical_size = (0, 0);
+        assert!(matches!(run(&mut host, B::GetRendererHeight, &[]), Value::UnsignedInteger(Some(720))), "no logical size: the window");
+
+        // Before a full second, the rate of the last frame; then the measure.
+        host.begin_frame(0.02);
+        assert!(matches!(run(&mut host, B::GetFPS, &[]), Value::UnsignedInteger(Some(50))));
+        for _ in 0..60 {
+            host.begin_frame(1.0 / 30.0);
+        }
+        assert!(matches!(run(&mut host, B::GetFPS, &[]), Value::UnsignedInteger(Some(30))));
+        let Value::Float(Some(elapsed)) = run(&mut host, B::GetElapsedTime, &[]) else { panic!() };
+        assert!((elapsed - 2.02).abs() < 1e-9, "{elapsed}");
+        // A paused application keeps its time; the next one starts from zero.
+        let state = host.take_app_state();
+        assert!(matches!(run(&mut host, B::GetElapsedTime, &[]), Value::Float(Some(0.0))));
+        host.restore_app_state(state);
+        assert!(matches!(run(&mut host, B::GetElapsedTime, &[]), Value::Float(Some(e)) if (e - 2.02).abs() < 1e-9));
+
+        assert!(matches!(run(&mut host, B::MeasureTextWidth, &[u(1), s("SCORE"), u(8)]), Value::Float(Some(40.0))));
+        assert!(matches!(run(&mut host, B::MeasureTextHeight, &[u(1), s("a\nb"), u(10)]), Value::Float(Some(22.0))));
+        let result = eval_builtin_function(B::MeasureTextWidth, &[u(1), s("a"), float(-1.0)], VmRights::Mod, &mut host);
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR);
+    }
+
+    #[test]
+    fn collisions() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let mut hit = |bytecode, values: &[f64]| {
+            let args: Vec<Element> = values.iter().map(|v| float(*v)).collect();
+            match run(&mut host, bytecode, &args) {
+                Value::Boolean(Some(b)) => b,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(hit(B::CheckRectsCollision, &[0.0, 0.0, 10.0, 10.0, 5.0, 5.0, 10.0, 10.0]));
+        assert!(!hit(B::CheckRectsCollision, &[0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0]), "touching edges");
+        assert!(hit(B::CheckRectsCollision, &[-5.0, -5.0, 6.0, 6.0, 0.0, 0.0, 1.0, 1.0]));
+        assert!(hit(B::CheckCirclesCollision, &[0.0, 0.0, 5.0, 8.0, 0.0, 4.0]));
+        assert!(!hit(B::CheckCirclesCollision, &[0.0, 0.0, 5.0, 10.0, 0.0, 5.0]), "touching circles");
+        assert!(hit(B::CheckCircleRectCollision, &[15.0, 5.0, 6.0, 0.0, 0.0, 10.0, 10.0]));
+        assert!(!hit(B::CheckCircleRectCollision, &[14.0, 14.0, 5.0, 0.0, 0.0, 10.0, 10.0]), "near the corner");
+        assert!(hit(B::CheckCircleRectCollision, &[5.0, 5.0, 1.0, 0.0, 0.0, 10.0, 10.0]), "centre inside");
+        assert!(hit(B::IsPointInRect, &[0.0, 0.0, 0.0, 0.0, 10.0, 10.0]));
+        assert!(!hit(B::IsPointInRect, &[10.0, 5.0, 0.0, 0.0, 10.0, 10.0]), "the right edge is outside");
+        assert!(hit(B::IsPointInCircle, &[3.0, 4.0, 0.0, 0.0, 5.0]));
+        assert!(!hit(B::IsPointInCircle, &[3.0, 4.1, 0.0, 0.0, 5.0]));
+
+        let result = eval_builtin_function(
+            B::IsPointInRect,
+            &[float(0.0), float(0.0), float(0.0), float(0.0), float(-1.0), float(1.0)],
+            VmRights::Mod,
+            &mut host,
+        );
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR);
+    }
+
+    fn method(host: &mut HeadlessHost, receiver: Value, method: BuiltinMethodBytecode, args: &[Element]) -> OperationResult {
+        eval_builtin_method(&Element::init(receiver), method, args, host)
+    }
+
+    fn text_of(result: OperationResult) -> String {
+        repr(&result.unwrap())
+    }
+
+    #[test]
+    fn string_methods() {
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let h = &mut host;
+        let text = || Value::string("  Héllo, World  ");
+        let c = |ch: char| Element::init(Value::Character(Some(ch as u32)));
+        assert_eq!(text_of(method(h, text(), M::Trim, &[])), "Héllo, World");
+        assert_eq!(text_of(method(h, text(), M::ToUpper, &[])), "  HÉLLO, WORLD  ");
+        assert_eq!(text_of(method(h, text(), M::ToLower, &[])), "  héllo, world  ");
+        assert_eq!(text_of(method(h, text(), M::Contains, &[s("World")])), "true");
+        assert_eq!(text_of(method(h, text(), M::Contains, &[c('z')])), "false");
+        assert_eq!(text_of(method(h, Value::string("abc"), M::StartsWith, &[s("ab")])), "true");
+        assert_eq!(text_of(method(h, Value::string("abc"), M::EndsWith, &[c('c')])), "true");
+        assert_eq!(text_of(method(h, Value::string("a,b,,c"), M::Split, &[c(',')])), "[a, b, , c]");
+        assert_eq!(text_of(method(h, Value::string("éa"), M::Split, &[s("")])), "[é, a]");
+        assert_eq!(text_of(method(h, Value::string("a-b-c"), M::Replace, &[s("-"), s("+")])), "a+b+c");
+        assert_eq!(text_of(method(h, Value::string("héllo"), M::Substring, &[u(1), u(3)])), "él");
+        assert_eq!(text_of(method(h, Value::string("héllo"), M::Substring, &[int(-3), u(5)])), "llo");
+        assert_eq!(text_of(method(h, Value::string("héllo"), M::IndexOf, &[c('l')])), "2", "a character index");
+        assert_eq!(text_of(method(h, Value::string("héllo"), M::IndexOf, &[s("z")])), "null");
+
+        assert_eq!(error_name(method(h, Value::string("abc"), M::Substring, &[u(2), u(1)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        assert_eq!(error_name(method(h, Value::string("abc"), M::Substring, &[u(0), u(4)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        assert_eq!(error_name(method(h, Value::string("abc"), M::Replace, &[s(""), s("x")])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(method(h, Value::string("abc"), M::Contains, &[u(1)])), errors::TYPE_ERROR);
+        assert_eq!(error_name(method(h, Value::String(None), M::Trim, &[])), errors::NULL_METHOD_ERROR);
+        assert_eq!(error_name(method(h, Value::Integer(Some(1)), M::Trim, &[])), errors::METHOD_ERROR);
+    }
+
+    #[test]
+    fn list_and_dict_methods() {
+        use apica_common::bytecodes::TypeBytecode as T;
+        use apica_common::values::dict_value::DictValue;
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let list = |items: Vec<Value>| {
+            Value::List(Box::new(ListValue { items: Some(items), r#type: TypeValue::new(T::Int, false) }))
+        };
+        let ints = || list(vec![Value::Integer(Some(4)), Value::Integer(Some(7)), Value::Integer(Some(4))]);
+        assert_eq!(text_of(method(&mut host, ints(), M::Contains, &[u(7)])), "true");
+        assert_eq!(text_of(method(&mut host, ints(), M::Contains, &[int(5)])), "false");
+        assert_eq!(text_of(method(&mut host, ints(), M::IndexOf, &[int(4)])), "0");
+        assert_eq!(text_of(method(&mut host, ints(), M::IndexOf, &[int(9)])), "null");
+        for _ in 0..20 {
+            let Value::Integer(Some(v)) = method(&mut host, ints(), M::RandomChoice, &[]).unwrap().value else { panic!() };
+            assert!(v == 4 || v == 7);
+        }
+        assert_eq!(error_name(method(&mut host, list(vec![]), M::RandomChoice, &[])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+
+        let mut entries = std::collections::HashMap::new();
+        for (k, v) in [("b", 2), ("a", 1), ("c", 3)] {
+            entries.insert(DictKey::String(k.into()), Value::Integer(Some(v)));
+        }
+        let dict = || Value::Dict(Box::new(DictValue {
+            key_type: TypeValue::new(T::String, false),
+            value_type: TypeValue::new(T::Int, false),
+            entries: Some(entries.clone()),
+        }));
+        assert_eq!(text_of(method(&mut host, dict(), M::Keys, &[])), "[a, b, c]", "sorted keys");
+        assert_eq!(text_of(method(&mut host, dict(), M::Values, &[])), "[1, 2, 3]", "in the order of the keys");
+        assert_eq!(text_of(method(&mut host, dict(), M::HasKey, &[s("b")])), "true");
+        assert_eq!(text_of(method(&mut host, dict(), M::HasKey, &[s("z")])), "false");
+        assert_eq!(text_of(method(&mut host, dict(), M::HasKey, &[u(1)])), "false", "a key of another type");
+        assert_eq!(error_name(method(&mut host, ints(), M::Keys, &[])), errors::METHOD_ERROR);
+
+        // `length` as a property, through `MemberAccess`.
+        assert_eq!(repr(&eval_member_access(&Element::init(ints()), "length").unwrap()), "3");
+    }
+
+    /// A valid WAV file: `samples` silent 16-bit mono samples at 8 kHz.
+    pub(crate) fn wav_bytes(samples: u32) -> Vec<u8> {
+        let data_len = samples * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        wav
+    }
+
+    #[test]
+    fn sounds_and_music() {
+        use crate::host::types::AudioCommand as A;
+        use BuiltinFunctionBytecode as B;
+        let dir = app_dir_with(&[("broken.wav", "not a sound")]);
+        std::fs::write(dir.join("jump.wav"), wav_bytes(800)).unwrap();
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = dir.clone();
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element]| {
+            eval_builtin_function(bytecode, args, VmRights::App, host)
+        };
+
+        let Value::UnsignedInteger(Some(jump)) = call(&mut host, B::LoadSound, &[s("jump.wav")]).unwrap().value else {
+            panic!("a sound id");
+        };
+        assert!(matches!(host.audio_commands.last(), Some(A::LoadSound { id, data }) if *id == jump && data.len() == 44 + 1600));
+        // Without audio output (no `gui` feature), the content of the file is not checked.
+        let refused: &[&str] = if cfg!(feature = "gui") {
+            &["missing.wav", "../jump.wav", "broken.wav"]
+        } else {
+            &["missing.wav", "../jump.wav"]
+        };
+        for path in refused {
+            assert_eq!(error_name(call(&mut host, B::LoadSound, &[s(path)])), errors::ARGUMENT_ERROR, "{path}");
+        }
+
+        host.audio_commands.clear();
+        call(&mut host, B::PlaySound, &[u(jump), float(0.5)]).unwrap();
+        call(&mut host, B::PlayMusic, &[u(jump), Element::init(Value::Boolean(Some(true))), u(1)]).unwrap();
+        call(&mut host, B::PauseMusic, &[]).unwrap();
+        call(&mut host, B::ResumeMusic, &[]).unwrap();
+        call(&mut host, B::SetMusicVolume, &[float(0.25)]).unwrap();
+        call(&mut host, B::SetMasterVolume, &[float(0.5)]).unwrap();
+        call(&mut host, B::StopMusic, &[]).unwrap();
+        assert_eq!(
+            host.audio_commands,
+            [
+                A::PlaySound { id: jump, volume: 0.5 },
+                A::PlayMusic { id: jump, looping: true, volume: 1.0 },
+                A::PauseMusic,
+                A::ResumeMusic,
+                A::SetMusicVolume(0.25),
+                A::SetMasterVolume(0.5),
+                A::StopMusic,
+            ]
+        );
+        assert_eq!(call(&mut host, B::GetMasterVolume, &[]).unwrap().value, Value::Float(Some(0.5)));
+
+        // Volumes go from 0 to 1, and only loaded sounds play.
+        for (bytecode, args) in [
+            (B::PlaySound, vec![u(jump), float(1.5)]),
+            (B::PlaySound, vec![u(jump), int(-1)]),
+            (B::SetMasterVolume, vec![float(f64::NAN)]),
+            (B::SetMusicVolume, vec![u(2)]),
+            (B::PlaySound, vec![u(jump + 100), u(1)]),
+            (B::PlayMusic, vec![u(jump + 100), Element::init(Value::Boolean(Some(false))), u(1)]),
+        ] {
+            assert_eq!(error_name(call(&mut host, bytecode, &args)), errors::ARGUMENT_ERROR, "{bytecode:?} {args:?}");
+        }
+
+        // A paused application keeps its sounds and its volume; its music waits.
+        host.audio_commands.clear();
+        let state = host.take_app_state();
+        assert_eq!(host.audio_commands, [A::SuspendApp]);
+        assert_eq!(host.get_master_volume(), 1.0, "the next application starts at full volume");
+        assert_eq!(error_name(call(&mut host, B::PlaySound, &[u(jump), u(1)])), errors::ARGUMENT_ERROR, "not its sound");
+        host.audio_commands.clear();
+        host.release_app_resources();
+        host.restore_app_state(state);
+        assert_eq!(host.audio_commands, [A::StopMusic, A::ResumeApp]);
+        assert_eq!(host.get_master_volume(), 0.5);
+        assert!(call(&mut host, B::PlaySound, &[u(jump), u(1)]).is_ok());
+
+        // Closing unloads every sound.
+        host.audio_commands.clear();
+        host.release_app_resources();
+        assert_eq!(host.audio_commands, [A::StopMusic, A::UnloadSound { id: jump }]);
+        assert_eq!(host.get_master_volume(), 1.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_utilities() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let color = |host: &mut HeadlessHost, bytecode, args: &[Element]| match run(host, bytecode, args) {
+            Value::UnsignedInteger(Some(c)) => c,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(color(&mut host, B::HSVColor, &[u(0), u(1), u(1)]), 0xFFFF_0000);
+        assert_eq!(color(&mut host, B::HSVColor, &[u(120), u(1), u(1)]), 0xFF00_FF00);
+        assert_eq!(color(&mut host, B::HSVColor, &[int(-120), u(1), u(1)]), 0xFF00_00FF, "hues wrap around");
+        assert_eq!(color(&mut host, B::HSVColor, &[u(30), float(0.0), float(0.5)]), 0xFF80_8080);
+        assert_eq!(color(&mut host, B::HSVColor, &[u(30), u(1), u(1)]), 0xFFFF_8000);
+        assert_eq!(color(&mut host, B::LerpColor, &[u(0xFF00_0000), u(0x00FF_FFFF), float(0.5)]), 0x8080_8080);
+        assert_eq!(color(&mut host, B::LerpColor, &[u(0xFF00_0000), u(0xFFFF_FFFF), u(3)]), 0xFFFF_FFFF, "t is clamped");
+        assert_eq!(color(&mut host, B::ColorWithAlpha, &[u(0xFF12_3456), u(0x40)]), 0x4012_3456);
+        for (bytecode, args) in [
+            (B::HSVColor, vec![u(0), float(1.5), u(1)]),
+            (B::HSVColor, vec![float(f64::INFINITY), u(1), u(1)]),
+            (B::LerpColor, vec![u(0x1_0000_0000), u(0), u(0)]),
+            (B::ColorWithAlpha, vec![u(0), u(256)]),
+        ] {
+            let result = eval_builtin_function(bytecode, &args, VmRights::App, &mut host);
+            assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "{bytecode:?} {args:?}");
+        }
+    }
+
+    #[test]
+    fn animation_and_maths_utilities() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let f = |host: &mut HeadlessHost, bytecode, args: &[Element]| match run(host, bytecode, args) {
+            Value::Float(Some(v)) => v,
+            other => panic!("{other:?}"),
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for bytecode in [B::EaseIn, B::EaseOut, B::EaseInOut] {
+            assert_eq!(f(&mut host, bytecode, &[u(0)]), 0.0);
+            assert_eq!(f(&mut host, bytecode, &[u(1)]), 1.0);
+            assert_eq!(f(&mut host, bytecode, &[u(2)]), 1.0, "t is clamped");
+        }
+        assert!(close(f(&mut host, B::EaseIn, &[float(0.5)]), 0.125));
+        assert!(close(f(&mut host, B::EaseOut, &[float(0.5)]), 0.875));
+        assert!(close(f(&mut host, B::EaseInOut, &[float(0.5)]), 0.5));
+        assert!(close(f(&mut host, B::EaseInOut, &[float(0.25)]), 0.0625));
+
+        // Wrap keeps the type of its arguments, like Clamp.
+        assert_eq!(run(&mut host, B::Wrap, &[int(-1), u(0), u(5)]), Value::Integer(Some(4)));
+        assert_eq!(run(&mut host, B::Wrap, &[u(12), u(10), u(13)]), Value::UnsignedInteger(Some(12)));
+        assert_eq!(run(&mut host, B::Wrap, &[u(2), u(10), u(13)]), Value::UnsignedInteger(Some(11)));
+        assert_eq!(run(&mut host, B::Wrap, &[int(i64::MAX), int(i64::MIN), int(i64::MAX)]), Value::Integer(Some(i64::MIN)));
+        assert_eq!(run(&mut host, B::Wrap, &[float(370.0), u(0), u(360)]), Value::Float(Some(10.0)));
+        assert_eq!(run(&mut host, B::Wrap, &[float(-0.5), u(0), u(1)]), Value::Float(Some(0.5)));
+        assert_eq!(run(&mut host, B::Wrap, &[float(-1e-20), u(0), u(1)]), Value::Float(Some(0.0)), "never max");
+
+        assert_eq!(f(&mut host, B::MoveTowards, &[u(0), u(10), u(3)]), 3.0);
+        assert_eq!(f(&mut host, B::MoveTowards, &[u(10), u(0), u(3)]), 7.0);
+        assert_eq!(f(&mut host, B::MoveTowards, &[u(9), u(10), u(3)]), 10.0, "does not go past the target");
+
+        assert!(close(f(&mut host, B::Asin, &[u(1)]), std::f64::consts::FRAC_PI_2));
+        assert!(close(f(&mut host, B::Acos, &[int(-1)]), std::f64::consts::PI));
+        assert!(close(f(&mut host, B::Log, &[float(std::f64::consts::E)]), 1.0));
+        assert!(close(f(&mut host, B::Exp, &[u(0)]), 1.0));
+        let n = f(&mut host, B::Noise2D, &[float(1.5), float(2.25), u(7)]);
+        assert!((-1.0..=1.0).contains(&n));
+        assert_eq!(f(&mut host, B::Noise2D, &[float(1.5), float(2.25), u(7)]), n);
+
+        for (bytecode, args) in [
+            (B::Wrap, vec![u(1), u(5), u(5)]),
+            (B::Wrap, vec![float(1.0), u(5), u(0)]),
+            (B::MoveTowards, vec![u(0), u(1), int(-1)]),
+            (B::Asin, vec![float(1.5)]),
+            (B::Acos, vec![int(-2)]),
+            (B::Log, vec![u(0)]),
+            (B::Noise2D, vec![float(f64::NAN), u(0), u(0)]),
+        ] {
+            let result = eval_builtin_function(bytecode, &args, VmRights::App, &mut host);
+            assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "{bytecode:?} {args:?}");
+        }
+    }
+
+    #[test]
+    fn shake_coloured_text_and_rounded_rectangles() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let shakes = |host: &HeadlessHost| -> Vec<(f32, f32)> {
+            host.render_commands
+                .iter()
+                .filter_map(|c| match c {
+                    RenderCommand::SetShake { x, y } => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        run(&mut host, B::ShakeCamera, &[u(8), float(0.5)]);
+        host.begin_frame(0.1);
+        let first = shakes(&host);
+        assert_eq!(first.len(), 1);
+        // 0.4 s left of 0.5: at most 80% of the intensity.
+        assert!(first[0].0.abs() <= 6.4 + 1e-4 && first[0].1.abs() <= 6.4 + 1e-4, "{first:?}");
+        for _ in 0..5 {
+            host.begin_frame(0.1);
+        }
+        assert_eq!(shakes(&host).last(), Some(&(0.0, 0.0)), "the shake ends");
+        let count = shakes(&host).len();
+        host.begin_frame(0.1);
+        assert_eq!(shakes(&host).len(), count, "a still screen sends nothing");
+        run(&mut host, B::ShakeCamera, &[u(8), u(10)]);
+        host.begin_frame(0.1);
+        run(&mut host, B::ShakeCamera, &[u(0), u(0)]);
+        assert_eq!(shakes(&host).last(), Some(&(0.0, 0.0)), "ShakeCamera(0, 0) stops it");
+        for args in [[int(-1), u(1)], [u(1), float(f64::INFINITY)]] {
+            let result = eval_builtin_function(B::ShakeCamera, &args, VmRights::App, &mut host);
+            assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "{args:?}");
+        }
+
+        host.render_commands.clear();
+        run(&mut host, B::DisplayTextColoredAt, &[u(0), s("Hi"), u(4), float(8.5), u(16), u(0x80FF_0000)]);
+        run(&mut host, B::DisplayTextAt, &[u(0), s("Hi"), u(4), u(8), u(16)]);
+        assert_eq!(
+            host.render_commands,
+            [
+                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.5, size: 16.0, color: (0xFF, 0, 0, 0x80) },
+                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.0, size: 16.0, color: NO_TINT },
+            ]
+        );
+
+        host.render_commands.clear();
+        run(&mut host, B::DrawRoundedRectangleAt, &[u(1), u(2), u(30), u(20), u(4), u(0xFFFF_FFFF)]);
+        run(&mut host, B::DrawRoundedRectangleOutlineAt, &[u(1), u(2), u(30), u(20), u(4), float(1.5), u(0xFFFF_FFFF)]);
+        let white = (255, 255, 255, 255);
+        assert_eq!(
+            host.render_commands,
+            [
+                RenderCommand::DrawShape(Shape::rounded(1.0, 2.0, 30.0, 20.0, 4.0, white)),
+                RenderCommand::DrawShape(Shape::rounded(1.0, 2.0, 30.0, 20.0, 4.0, white).outlined(1.5)),
+            ]
+        );
+        let result = eval_builtin_function(B::DrawRoundedRectangleAt, &[u(0), u(0), u(1), u(1), int(-1), u(0)], VmRights::App, &mut host);
+        assert_eq!(error_name(result), errors::ARGUMENT_ERROR, "negative radius");
+
+        // A paused application does not shake.
+        run(&mut host, B::ShakeCamera, &[u(8), u(10)]);
+        host.render_commands.clear();
+        let _ = host.take_app_state();
+        assert_eq!(shakes(&host), [(0.0, 0.0)]);
     }
 }

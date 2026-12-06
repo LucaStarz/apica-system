@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Shader id of the built-in shader, always available to `UseShader`.
 pub const BUILTIN_SHADER_ID: u64 = 0;
@@ -36,15 +37,42 @@ pub struct KeyState {
     pub just_released: bool,
 }
 
+impl KeyState {
+    /// Records a press (`true`) or release event of the key or button.
+    #[cfg(feature = "gui")]
+    pub fn update(&mut self, is_pressed: bool) {
+        if is_pressed {
+            self.just_pressed |= !self.pressed;
+        } else {
+            self.just_released |= self.pressed;
+        }
+        self.pressed = is_pressed;
+    }
+}
+
+/// Red, green, blue and alpha channels of a colour (`0xAARRGGBB` in scripts).
+pub type Rgba = (u8, u8, u8, u8);
+
+/// Opaque white: a sprite tinted with it is unchanged.
+pub const NO_TINT: Rgba = (255, 255, 255, 255);
+
+/// Channels of a `0xAARRGGBB` colour.
+pub const fn argb_channels(color: u32) -> Rgba {
+    ((color >> 16) as u8, (color >> 8) as u8, color as u8, (color >> 24) as u8)
+}
+
 /// Outline of a shape drawn by the `Draw…At` shape builtins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeKind {
     Rectangle,
     Ellipse,
+    /// The triangle of `Shape::points`.
+    Triangle,
 }
 
-/// A coloured shape: the rectangle or the ellipse inscribed in the box at `(x, y)` of
-/// size `width` x `height`, turned by `angle` radians around the box's centre.
+/// A coloured shape: the rectangle (with corners rounded by `radius`) or the ellipse
+/// inscribed in the box at `(x, y)` of size `width` x `height`, turned by `angle`
+/// radians around the box's centre, or the triangle of `points` inside that box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
@@ -55,23 +83,72 @@ pub struct Shape {
     pub angle: f32,
     /// Width of the outline in logical pixels, `None` for a filled shape.
     pub outline: Option<f32>,
-    pub color: (u8, u8, u8),
+    pub color: Rgba,
+    /// Corners of a triangle, from the box's top-left corner; zero for other shapes.
+    pub points: [[f32; 2]; 3],
+    /// Radius of the corners of a rectangle (at most half its smaller side when drawn).
+    pub radius: f32,
 }
+
+/// Space left around a triangle in its box, so that its anti-aliased edges are not cut.
+const TRIANGLE_MARGIN: f32 = 1.0;
 
 impl Shape {
     /// Axis-aligned shape filling the box at `(x, y)`.
-    pub const fn boxed(kind: ShapeKind, x: f32, y: f32, width: f32, height: f32, color: (u8, u8, u8)) -> Self {
-        Self { kind, x, y, width, height, angle: 0.0, outline: None, color }
+    pub const fn boxed(kind: ShapeKind, x: f32, y: f32, width: f32, height: f32, color: Rgba) -> Self {
+        Self { kind, x, y, width, height, angle: 0.0, outline: None, color, points: [[0.0; 2]; 3], radius: 0.0 }
+    }
+
+    /// Rectangle at `(x, y)` whose corners are rounded by `radius`.
+    pub const fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: Rgba) -> Self {
+        Self { radius, ..Self::boxed(ShapeKind::Rectangle, x, y, width, height, color) }
     }
 
     /// Ellipse of radii `rx` and `ry` centred on `(cx, cy)`.
-    pub const fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, color: (u8, u8, u8)) -> Self {
+    pub const fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, color: Rgba) -> Self {
         Self::boxed(ShapeKind::Ellipse, cx - rx, cy - ry, 2.0 * rx, 2.0 * ry, color)
+    }
+
+    /// Triangle of corners `corners`, in a box that holds it with a margin.
+    pub fn triangle(corners: [[f32; 2]; 3], color: Rgba) -> Self {
+        let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) - TRIANGLE_MARGIN;
+        let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) - TRIANGLE_MARGIN;
+        let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max) + TRIANGLE_MARGIN;
+        let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max) + TRIANGLE_MARGIN;
+        Self {
+            points: corners.map(|[px, py]| [px - min_x, py - min_y]),
+            ..Self::boxed(ShapeKind::Triangle, min_x, min_y, max_x - min_x, max_y - min_y, color)
+        }
+    }
+
+    /// Whether the shape covers no area (a flat triangle), drawn as nothing.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn is_flat(&self) -> bool {
+        let [a, b, c] = self.points;
+        self.kind == ShapeKind::Triangle
+            && ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() < f32::EPSILON
+    }
+
+    /// The shape seen through `camera`.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn through(self, camera: &Camera) -> Self {
+        let (x, y) = camera.to_screen(f64::from(self.x), f64::from(self.y));
+        let zoom = camera.zoom as f32;
+        Self {
+            x: x as f32,
+            y: y as f32,
+            width: self.width * zoom,
+            height: self.height * zoom,
+            outline: self.outline.map(|t| t * zoom),
+            points: self.points.map(|[px, py]| [px * zoom, py * zoom]),
+            radius: self.radius * zoom,
+            ..self
+        }
     }
 
     /// Segment from `(x1, y1)` to `(x2, y2)`: a rectangle `thickness` wide, turned
     /// along the segment.
-    pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: (u8, u8, u8)) -> Self {
+    pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Rgba) -> Self {
         let (dx, dy) = (x2 - x1, y2 - y1);
         let length = dx.hypot(dy);
         let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
@@ -83,6 +160,42 @@ impl Shape {
 
     pub const fn outlined(self, thickness: f32) -> Self {
         Self { outline: Some(thickness), ..self }
+    }
+}
+
+/// View of the world set by `APICA::SetCamera`: a point of the world is drawn at
+/// `world * zoom + offset` (logical pixels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub zoom: f64,
+    pub offset: (f64, f64),
+}
+
+impl Camera {
+    /// No camera: the world is the screen.
+    pub const IDENTITY: Self = Self { zoom: 1.0, offset: (0.0, 0.0) };
+
+    /// Camera showing the world point `(x, y)` at the centre of a `screen` of logical
+    /// size, magnified `zoom` times.
+    pub fn centred_on(x: f64, y: f64, zoom: f64, screen: (u32, u32)) -> Self {
+        let centre = (f64::from(screen.0) / 2.0, f64::from(screen.1) / 2.0);
+        Self { zoom, offset: (centre.0 - x * zoom, centre.1 - y * zoom) }
+    }
+
+    /// Used by the renderer only.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn to_screen(self, x: f64, y: f64) -> (f64, f64) {
+        (x * self.zoom + self.offset.0, y * self.zoom + self.offset.1)
+    }
+
+    pub fn to_world(self, x: f64, y: f64) -> (f64, f64) {
+        ((x - self.offset.0) / self.zoom, (y - self.offset.1) / self.zoom)
+    }
+
+    /// The camera moved by `shift` logical pixels on the screen (`APICA::ShakeCamera`).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn shifted(self, shift: (f64, f64)) -> Self {
+        Self { offset: (self.offset.0 + shift.0, self.offset.1 + shift.1), ..self }
     }
 }
 
@@ -109,6 +222,12 @@ pub enum RenderCommand {
         y: f32,
         /// Drawn size; `None` keeps the frame's size.
         size: Option<(f32, f32)>,
+        /// Radians, around the centre of the sprite.
+        angle: f32,
+        flip_x: bool,
+        flip_y: bool,
+        /// Multiplies the colour of the frame (`NO_TINT` keeps it).
+        tint: Rgba,
     },
     LoadFont {
         id: u64,
@@ -123,6 +242,8 @@ pub enum RenderCommand {
         x: f32,
         y: f32,
         size: f32,
+        /// Multiplies the colour of the glyphs (`NO_TINT` keeps it).
+        color: Rgba,
     },
     /// A shader stage left to `None` uses the built-in one. The sources are the WGSL
     /// files as written by the application (without the shared prelude).
@@ -140,6 +261,11 @@ pub enum RenderCommand {
     },
     /// Shapes are always drawn with the built-in shape shader.
     DrawShape(Shape),
+    /// The camera of the following draws, until the next `SetCamera`.
+    SetCamera(Camera),
+    /// Moves everything drawn from now on by `(x, y)` logical pixels on the screen
+    /// (`APICA::ShakeCamera`), until the next `SetShake`.
+    SetShake { x: f32, y: f32 },
 }
 
 impl RenderCommand {
@@ -160,6 +286,13 @@ pub struct AppHostState {
     pub active_shader: u64,
     pub resizable: bool,
     pub clear_color: (u8, u8, u8),
+    /// Seconds the application has run, its pauses excluded.
+    pub elapsed_time: f64,
+    pub camera: Camera,
+    /// Sounds loaded by the application.
+    pub sounds: HashSet<u64>,
+    /// Volume of every sound of the application (`APICA::SetMasterVolume`).
+    pub master_volume: f64,
 }
 
 impl Default for AppHostState {
@@ -171,8 +304,36 @@ impl Default for AppHostState {
             active_shader: BUILTIN_SHADER_ID,
             resizable: true,
             clear_color: DEFAULT_CLEAR_COLOR,
+            elapsed_time: 0.0,
+            camera: Camera::IDENTITY,
+            sounds: HashSet::new(),
+            master_volume: 1.0,
         }
     }
+}
+
+/// Audio of the current application, played by the windowed system. Volumes go from
+/// 0 to 1.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioCommand {
+    /// The content of a sound file (WAV, Ogg Vorbis, MP3 or FLAC).
+    LoadSound { id: u64, data: Arc<[u8]> },
+    UnloadSound { id: u64 },
+    /// Plays the sound once, over the other sounds.
+    PlaySound { id: u64, volume: f32 },
+    /// Plays the sound as the music, replacing the previous one.
+    PlayMusic { id: u64, looping: bool, volume: f32 },
+    StopMusic,
+    PauseMusic,
+    ResumeMusic,
+    SetMusicVolume(f32),
+    /// Volume multiplying every sound and the music.
+    SetMasterVolume(f32),
+    /// The current application is paused: its sounds stop and its music waits.
+    SuspendApp,
+    /// The application suspended last is resumed (the current one has closed and
+    /// stopped its sounds): its music and volume come back.
+    ResumeApp,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

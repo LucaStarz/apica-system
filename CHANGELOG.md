@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0]
+
+Requires `apica-common` 0.9.0 (bytecode version 3).
+
+### Added
+
+- Mouse: `GetMouseX`, `GetMouseY` (logical coordinates), `GetMouseWheel` (lines during
+  the last frame), `IsMouseButtonPressed`, `IsMouseButtonJustPressed`,
+  `IsMouseButtonReleased` and `IsMouseButtonJustReleased`, from the winit cursor,
+  button and wheel events.
+- Random: `RandomInt`, `RandomUint` (bounds included), `RandomFloat`,
+  `RandomFloatRange`, `RandomBool`, `Chance` and `SetRandomSeed`, on a xoshiro256**
+  generator seeded from the clock.
+- Maths: `Abs`, `Sign`, `Min`, `Max`, `Clamp` (result typed after the arguments),
+  `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `Sin`, `Cos`, `Tan`, `Atan2`,
+  `ToRadians`, `ToDegrees`, `Distance` and `Angle`.
+- Conversions: `ParseInt`, `ParseUint` and `ParseFloat` (`null` when the text is not a
+  number); a value is turned into text with `as string`.
+- Window and time: `GetWindowWidth`, `GetWindowHeight` (updated when the user resizes
+  the window), `GetRendererWidth`, `GetRendererHeight`, `GetFPS`, `GetElapsedTime`
+  (per application, pauses excluded); `MeasureTextWidth` and `MeasureTextHeight`, from
+  the layout the renderer uses.
+- Collisions: `CheckRectsCollision`, `CheckCirclesCollision`,
+  `CheckCircleRectCollision`, `IsPointInRect` and `IsPointInCircle`.
+- Methods: the `BuiltinMethodCallWithArguments` opcode; strings `contains`,
+  `starts_with`, `ends_with`, `index_of`, `to_upper`, `to_lower`, `trim`, `replace`,
+  `substring`, `split`; lists `contains`, `index_of`, `random_choice`, `reverse`,
+  `sort`, `shuffle` (with the system generator); dictionaries `keys`, `values` (sorted
+  by key) and `has_key`.
+- Sprites: `DrawSprite2DExAt(spritesheet, frame, x, y, width, height, rotation, flip_x,
+  flip_y, tint)`, turned around its centre (radians), mirrored and tinted. Custom
+  shaders get the rotation from the prelude's `sprite_vertex` and the tint from
+  `tinted`.
+- Shapes: `DrawTriangleAt(x1, y1, x2, y2, x3, y3, color)` and `DrawTriangleOutlineAt`,
+  anti-aliased like the others; every shape can be translucent.
+- Camera: `SetCamera(x, y, zoom)` centres the screen on a world point, `ResetCamera`
+  returns to screen coordinates (for an interface drawn over the world), and
+  `GetMouseWorldX` / `GetMouseWorldY` give the mouse through the camera. It applies
+  to sprites, text and shapes in call order, and is saved with the application when it
+  is paused.
+- Colours: `RGBColor(red, green, blue)` (opaque) and `RGBAColor(red, green, blue,
+  alpha)`, channels of 0 to 255; `HSVColor(hue, saturation, value)`,
+  `LerpColor(from, to, t)` and `ColorWithAlpha(color, alpha)`.
+- Audio, with `rodio` (`gui` feature): `LoadSound` (WAV, Ogg Vorbis, MP3, FLAC),
+  `UnloadSound`, `PlaySound(sound, volume)`, a music channel (`PlayMusic(sound,
+  looping, volume)`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `SetMusicVolume`) and
+  `SetMasterVolume` / `GetMasterVolume`. A paused application's sounds stop and its
+  music waits until it resumes; its sounds are unloaded when it closes. Without an
+  audio device, the builtins work silently. On Linux, building needs the ALSA
+  development files; the release workflow installs them and builds Linux ARM64 on an
+  ARM runner instead of cross compiling.
+- Animation and maths: `EaseIn`, `EaseOut`, `EaseInOut` (cubic), `Wrap` (typed like
+  `Clamp`), `MoveTowards`, `Asin`, `Acos`, `Log`, `Exp` and `Noise2D(x, y, seed)`
+  (Perlin noise between -1 and 1).
+- `ShakeCamera(intensity, duration)`: random moves of the whole screen, fading out.
+- `DisplayTextColoredAt(font, text, x, y, size, color)`: text in a colour.
+- `DrawRoundedRectangleAt` and `DrawRoundedRectangleOutlineAt`, with a corner radius.
+
+### Changed
+
+- Runs bytecode versions 1 to 3, and refuses newer programs.
+- **Breaking:** every colour is `0xAARRGGBB`, alpha first: a colour without alpha
+  (`0xFF8800`) is now fully transparent and must become `0xFFFF8800`. Values above
+  `0xFFFFFFFF` throw `ArgumentError`. `SetSystemFavoriteColor` takes an ARGB colour
+  and keeps only its RGB part; `GetSystemFavoriteColor` returns it opaque
+  (`0xFF3A7BD5` by default), so `settings.cfg` files stay valid. `PONG` and
+  `APICA_MENU` were migrated.
+
 ## [0.8.0]
 
 Requires `apica-common` 0.8.0.
@@ -201,7 +269,9 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.9.0
+[0.8.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.8.0
 [0.7.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.7.0
 [0.6.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.6.0
 [0.5.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.5.0

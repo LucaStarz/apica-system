@@ -21,15 +21,21 @@ var t_diffuse: texture_2d<f32>;
 var s_diffuse: sampler;
 
 struct InstanceInput {
-    // Logical position (xy) and size (zw) of the sprite.
+    // Logical position (xy, top-left corner before rotation) and size (zw) of the sprite.
     @location(0) pos_size: vec4<f32>,
-    // Frame rectangle in the spritesheet, in UV coordinates.
+    // Frame rectangle in the spritesheet, in UV coordinates (negative sizes mirror it).
     @location(1) uv_rect: vec4<f32>,
+    // x: angle in radians around the centre of the sprite; y, z, w: unused.
+    @location(2) params: vec4<f32>,
+    // One minus the tint the frame is multiplied by: zero draws it unchanged.
+    @location(3) fade: vec4<f32>,
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    // One minus the tint (see `tinted`): left to zero, the frame is unchanged.
+    @location(1) fade: vec4<f32>,
 };
 
 // Corner of the sprite quad (0 or 1 on each axis) drawn by `vertex_idx`.
@@ -45,4 +51,25 @@ fn logical_to_clip(logical_pos: vec2<f32>) -> vec4<f32> {
         1.0 - (pixel_pos.y / screen.resolution.y) * 2.0,
     );
     return vec4<f32>(ndc, 0.0, 1.0);
+}
+
+// Vertex of a sprite as the built-in shader draws it: turned around its centre, with
+// its tint. A vertex shader can return it, or start from it.
+fn sprite_vertex(vertex_idx: u32, instance: InstanceInput) -> VertexOutput {
+    let corner = quad_corner(vertex_idx);
+    let half_size = instance.pos_size.zw * 0.5;
+    let from_centre = corner * instance.pos_size.zw - half_size;
+    let c = cos(instance.params.x);
+    let s = sin(instance.params.x);
+    let turned = vec2<f32>(from_centre.x * c - from_centre.y * s, from_centre.x * s + from_centre.y * c);
+    var out: VertexOutput;
+    out.clip_position = logical_to_clip(instance.pos_size.xy + half_size + turned);
+    out.uv = instance.uv_rect.xy + corner * instance.uv_rect.zw;
+    out.fade = instance.fade;
+    return out;
+}
+
+// `color` multiplied by the tint of the sprite.
+fn tinted(color: vec4<f32>, vertex: VertexOutput) -> vec4<f32> {
+    return color * (vec4<f32>(1.0) - vertex.fade);
 }

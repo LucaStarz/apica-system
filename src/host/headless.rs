@@ -1,8 +1,10 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
 use crate::host::types::{
-    AppHostState, BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, RenderCommand, Shape, SpritesheetMeta,
+    AppHostState, AudioCommand, BUILTIN_SHADER_ID, Camera, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
+    Shape, SpritesheetMeta,
 };
 use crate::host::Host;
+use crate::host::random::Rng;
 use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
 use crate::host::apps::{app_paths, app_specs, launchable_apps};
@@ -13,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct HeadlessHost {
@@ -32,7 +35,20 @@ pub struct HeadlessHost {
     /// Where `settings` is saved after each change; `None` keeps it in memory only.
     pub settings_path: Option<PathBuf>,
     pub delta_time: f64,
+    /// Seconds the current application has run (see `begin_frame`).
+    pub elapsed_time: f64,
+    /// Frames per second measured over the last full second, `None` before.
+    fps: Option<f64>,
+    /// Frames and seconds counted since the last FPS measure.
+    fps_window: (u32, f64),
     pub keys: HashMap<u64, KeyState>,
+    /// Members of `APICA::MouseButton`, like `keys`.
+    pub mouse_buttons: HashMap<u64, KeyState>,
+    /// Cursor position in logical coordinates.
+    pub mouse_position: (f64, f64),
+    /// Wheel movement accumulated during the current frame.
+    pub mouse_wheel: f64,
+    pub rng: Rng,
     pub spritesheets: HashMap<u64, SpritesheetMeta>,
     /// Fonts loaded by the current application (ids from `alloc_id`).
     pub fonts: HashSet<u64>,
@@ -40,11 +56,29 @@ pub struct HeadlessHost {
     pub shaders: HashSet<u64>,
     /// Shader selected by `UseShader`, `BUILTIN_SHADER_ID` by default.
     pub active_shader: u64,
+    /// Camera set by `SetCamera`, `Camera::IDENTITY` without one.
+    pub camera: Camera,
     pub clear_color: (u8, u8, u8),
     pub render_commands: Vec<RenderCommand>,
+    /// Sounds loaded by the current application (ids from `alloc_id`).
+    pub sounds: HashSet<u64>,
+    /// Volume of every sound of the current application, from 0 to 1.
+    pub master_volume: f64,
+    pub audio_commands: Vec<AudioCommand>,
+    /// Shake started by `APICA::ShakeCamera`, `None` when the screen is still.
+    shake: Option<Shake>,
     next_resource_id: u64,
     start_instant: Instant,
     log_writer: Option<BufWriter<File>>,
+}
+
+/// A screen shake: random moves of at most `intensity` logical pixels, fading out over
+/// `duration` seconds.
+#[derive(Debug, Clone, Copy)]
+struct Shake {
+    intensity: f64,
+    duration: f64,
+    remaining: f64,
 }
 
 impl Default for HeadlessHost {
@@ -69,13 +103,25 @@ impl HeadlessHost {
             settings: SystemSettings::default(),
             settings_path: None,
             delta_time: 1.0 / 60.0,
+            elapsed_time: 0.0,
+            fps: None,
+            fps_window: (0, 0.0),
             keys: HashMap::new(),
+            mouse_buttons: HashMap::new(),
+            mouse_position: (0.0, 0.0),
+            mouse_wheel: 0.0,
+            rng: Rng::from_entropy(),
             spritesheets: HashMap::new(),
             fonts: HashSet::new(),
             shaders: HashSet::new(),
             active_shader: BUILTIN_SHADER_ID,
+            camera: Camera::IDENTITY,
             clear_color: DEFAULT_CLEAR_COLOR,
             render_commands: Vec::new(),
+            sounds: HashSet::new(),
+            master_volume: 1.0,
+            audio_commands: Vec::new(),
+            shake: None,
             next_resource_id: 1,
             start_instant: Instant::now(),
             log_writer: None,
@@ -156,18 +202,33 @@ impl HeadlessHost {
             active_shader: self.active_shader,
             resizable: self.resizable,
             clear_color: self.clear_color,
+            elapsed_time: self.elapsed_time,
+            camera: self.camera,
+            sounds: std::mem::take(&mut self.sounds),
+            master_volume: self.master_volume,
         };
-        self.restore_app_state(AppHostState::default());
+        self.audio_commands.push(AudioCommand::SuspendApp);
+        self.stop_shake();
+        self.apply_app_state(AppHostState::default());
         state
     }
 
     /// Reattaches the state of a resumed application.
     pub fn restore_app_state(&mut self, state: AppHostState) {
+        self.apply_app_state(state);
+        self.audio_commands.push(AudioCommand::ResumeApp);
+    }
+
+    fn apply_app_state(&mut self, state: AppHostState) {
         self.spritesheets = state.spritesheets;
         self.fonts = state.fonts;
         self.shaders = state.shaders;
         self.select_shader(state.active_shader);
         self.resizable = state.resizable;
+        self.elapsed_time = state.elapsed_time;
+        self.set_camera(state.camera);
+        self.sounds = state.sounds;
+        self.master_volume = state.master_volume;
         self.set_window_clear_color(state.clear_color.0, state.clear_color.1, state.clear_color.2);
     }
 
@@ -190,6 +251,43 @@ impl HeadlessHost {
             self.render_commands.push(RenderCommand::UnloadShader { id });
         }
         self.select_shader(BUILTIN_SHADER_ID);
+        self.set_camera(Camera::IDENTITY);
+        self.stop_shake();
+
+        self.audio_commands.push(AudioCommand::StopMusic);
+        let mut sounds: Vec<u64> = self.sounds.drain().collect();
+        sounds.sort_unstable();
+        for id in sounds {
+            self.audio_commands.push(AudioCommand::UnloadSound { id });
+        }
+        self.master_volume = 1.0;
+    }
+
+    fn stop_shake(&mut self) {
+        if self.shake.take().is_some() {
+            self.render_commands.push(RenderCommand::SetShake { x: 0.0, y: 0.0 });
+        }
+    }
+
+    /// Moves the screen for this frame while a shake lasts.
+    fn update_shake(&mut self, delta_time: f64) {
+        let Some(shake) = &mut self.shake else {
+            return;
+        };
+        shake.remaining -= delta_time;
+        if shake.remaining <= 0.0 {
+            self.stop_shake();
+            return;
+        }
+        let amplitude = shake.intensity * shake.remaining / shake.duration;
+        let x = (self.rng.unit_f64() * 2.0 - 1.0) * amplitude;
+        let y = (self.rng.unit_f64() * 2.0 - 1.0) * amplitude;
+        self.render_commands.push(RenderCommand::SetShake { x: x as f32, y: y as f32 });
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn take_audio_commands(&mut self) -> Vec<AudioCommand> {
+        std::mem::take(&mut self.audio_commands)
     }
 
     fn select_shader(&mut self, id: u64) {
@@ -220,25 +318,35 @@ impl HeadlessHost {
 
     #[cfg(feature = "gui")]
     pub fn push_key_event(&mut self, key_code: u64, is_pressed: bool) {
-        let entry = self.keys.entry(key_code).or_default();
-        if is_pressed {
-            if !entry.pressed {
-                entry.just_pressed = true;
-            }
-            entry.pressed = true;
-        } else {
-            if entry.pressed {
-                entry.just_released = true;
-            }
-            entry.pressed = false;
+        self.keys.entry(key_code).or_default().update(is_pressed);
+    }
+
+    /// `button` is a member of `APICA::MouseButton`.
+    #[cfg(feature = "gui")]
+    pub fn push_mouse_button_event(&mut self, button: u64, is_pressed: bool) {
+        self.mouse_buttons.entry(button).or_default().update(is_pressed);
+    }
+
+    /// Starts a frame that follows the previous one by `delta_time` seconds.
+    pub fn begin_frame(&mut self, delta_time: f64) {
+        self.delta_time = delta_time;
+        self.elapsed_time += delta_time;
+        let (frames, seconds) = &mut self.fps_window;
+        *frames += 1;
+        *seconds += delta_time;
+        if *seconds >= 1.0 {
+            self.fps = Some(f64::from(*frames) / *seconds);
+            self.fps_window = (0, 0.0);
         }
+        self.update_shake(delta_time);
     }
 
     pub fn end_frame_inputs(&mut self) {
-        for state in self.keys.values_mut() {
+        for state in self.keys.values_mut().chain(self.mouse_buttons.values_mut()) {
             state.just_pressed = false;
             state.just_released = false;
         }
+        self.mouse_wheel = 0.0;
     }
 
     #[cfg(feature = "gui")]
@@ -349,6 +457,34 @@ impl Host for HeadlessHost {
         self.keys.get(&key).is_some_and(|k| k.pressed)
     }
 
+    fn get_mouse_position(&self) -> (f64, f64) {
+        self.mouse_position
+    }
+
+    fn get_mouse_wheel(&self) -> f64 {
+        self.mouse_wheel
+    }
+
+    fn is_mouse_button_just_released(&self, button: u64) -> bool {
+        self.mouse_buttons.get(&button).is_some_and(|b| b.just_released)
+    }
+
+    fn is_mouse_button_released(&self, button: u64) -> bool {
+        self.mouse_buttons.get(&button).is_none_or(|b| !b.pressed)
+    }
+
+    fn is_mouse_button_just_pressed(&self, button: u64) -> bool {
+        self.mouse_buttons.get(&button).is_some_and(|b| b.just_pressed)
+    }
+
+    fn is_mouse_button_pressed(&self, button: u64) -> bool {
+        self.mouse_buttons.get(&button).is_some_and(|b| b.pressed)
+    }
+
+    fn rng(&mut self) -> &mut Rng {
+        &mut self.rng
+    }
+
     fn load_spritesheet_2d(&mut self, path: &str, columns: u64, rows: u64) -> Option<u64> {
         if !is_safe_asset_path(path) || columns == 0 || rows == 0 {
             return None;
@@ -382,6 +518,33 @@ impl Host for HeadlessHost {
             x: x as f32,
             y: y as f32,
             size: Some((width as f32, height as f32)),
+            angle: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tint: NO_TINT,
+        });
+    }
+
+    fn draw_sprite_2d_ex_at(
+        &mut self,
+        id: u64,
+        frame: u64,
+        position: (f64, f64),
+        size: (f64, f64),
+        angle: f64,
+        flip: (bool, bool),
+        tint: Rgba,
+    ) {
+        self.render_commands.push(RenderCommand::DrawSprite2D {
+            spritesheet: id,
+            frame,
+            x: position.0 as f32,
+            y: position.1 as f32,
+            size: Some((size.0 as f32, size.1 as f32)),
+            angle: angle as f32,
+            flip_x: flip.0,
+            flip_y: flip.1,
+            tint,
         });
     }
 
@@ -401,6 +564,10 @@ impl Host for HeadlessHost {
             x: x as f32,
             y: y as f32,
             size: None,
+            angle: 0.0,
+            flip_x: false,
+            flip_y: false,
+            tint: NO_TINT,
         });
     }
 
@@ -486,6 +653,30 @@ impl Host for HeadlessHost {
         self.delta_time
     }
 
+    fn get_elapsed_time(&self) -> f64 {
+        self.elapsed_time
+    }
+
+    fn get_fps(&self) -> u64 {
+        // Before the first full second, the rate of the last frame.
+        let fps = self.fps.unwrap_or_else(|| {
+            if self.delta_time > 0.0 { 1.0 / self.delta_time } else { 0.0 }
+        });
+        fps.round() as u64
+    }
+
+    fn get_window_size(&self) -> (u32, u32) {
+        self.window_size
+    }
+
+    fn get_renderer_size(&self) -> (u32, u32) {
+        let (w, h) = self.logical_size;
+        (
+            if w == 0 { self.window_size.0 } else { w },
+            if h == 0 { self.window_size.1 } else { h },
+        )
+    }
+
     fn get_formatted_datetime(&self, timestamp: u64, format: &str) -> Result<String, String> {
         format_datetime(timestamp, format, self.settings.hour_format)
     }
@@ -522,18 +713,102 @@ impl Host for HeadlessHost {
         self.render_commands.push(RenderCommand::UnloadFont { id });
     }
 
-    fn display_text_at(&mut self, font: u64, text: &str, x: f64, y: f64, size: f64) {
+    fn display_text_at(&mut self, font: u64, text: &str, position: (f64, f64), size: f64, color: Rgba) {
         self.render_commands.push(RenderCommand::DisplayText {
             font,
             text: text.to_string(),
-            x: x as f32,
-            y: y as f32,
+            x: position.0 as f32,
+            y: position.1 as f32,
             size: size as f32,
+            color,
         });
     }
 
     fn draw_shape(&mut self, shape: Shape) {
         self.render_commands.push(RenderCommand::DrawShape(shape));
+    }
+
+    fn set_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+        self.render_commands.push(RenderCommand::SetCamera(camera));
+    }
+
+    fn get_camera(&self) -> Camera {
+        self.camera
+    }
+
+    fn shake_camera(&mut self, intensity: f64, duration: f64) {
+        if intensity <= 0.0 || duration <= 0.0 {
+            self.stop_shake();
+            return;
+        }
+        self.shake = Some(Shake { intensity, duration, remaining: duration });
+    }
+
+    fn load_sound(&mut self, path: &str) -> Result<u64, String> {
+        if !is_safe_asset_path(path) {
+            return Err(format!("Invalid or unsafe sound path `{path}`"));
+        }
+        let data: Arc<[u8]> = fs::read(self.current_app_dir.join(path))
+            .map_err(|e| format!("Failed to read sound `{path}`: {e}"))?
+            .into();
+        // Without audio output, any file is accepted.
+        #[cfg(feature = "gui")]
+        if let Err(e) = rodio::Decoder::new(std::io::Cursor::new(data.clone())) {
+            return Err(format!("Unsupported sound `{path}`: {e}"));
+        }
+        let id = self.alloc_id();
+        self.sounds.insert(id);
+        self.audio_commands.push(AudioCommand::LoadSound { id, data });
+        Ok(id)
+    }
+
+    fn unload_sound(&mut self, id: u64) {
+        // Only the owner of a sound may unload it.
+        if self.sounds.remove(&id) {
+            self.audio_commands.push(AudioCommand::UnloadSound { id });
+        }
+    }
+
+    fn play_sound(&mut self, id: u64, volume: f64) -> bool {
+        if !self.sounds.contains(&id) {
+            return false;
+        }
+        self.audio_commands.push(AudioCommand::PlaySound { id, volume: volume as f32 });
+        true
+    }
+
+    fn play_music(&mut self, id: u64, looping: bool, volume: f64) -> bool {
+        if !self.sounds.contains(&id) {
+            return false;
+        }
+        self.audio_commands.push(AudioCommand::PlayMusic { id, looping, volume: volume as f32 });
+        true
+    }
+
+    fn stop_music(&mut self) {
+        self.audio_commands.push(AudioCommand::StopMusic);
+    }
+
+    fn pause_music(&mut self) {
+        self.audio_commands.push(AudioCommand::PauseMusic);
+    }
+
+    fn resume_music(&mut self) {
+        self.audio_commands.push(AudioCommand::ResumeMusic);
+    }
+
+    fn set_music_volume(&mut self, volume: f64) {
+        self.audio_commands.push(AudioCommand::SetMusicVolume(volume as f32));
+    }
+
+    fn set_master_volume(&mut self, volume: f64) {
+        self.master_volume = volume;
+        self.audio_commands.push(AudioCommand::SetMasterVolume(volume as f32));
+    }
+
+    fn get_master_volume(&self) -> f64 {
+        self.master_volume
     }
 
     fn load_shader(

@@ -27,6 +27,9 @@ pub fn run_test_file(path: &Path) -> ExitCode {
     }
 }
 
+/// Seconds between two `update` calls of a test run (60 frames per second).
+const TEST_DELTA_TIME: f64 = 1.0 / 60.0;
+
 fn run(path: &Path) -> Result<(), String> {
     let bytecode =
         std::fs::read(path).map_err(|e| format!("Failed to read `{}`: {e}", path.display()))?;
@@ -48,6 +51,7 @@ fn run(path: &Path) -> Result<(), String> {
                 "`update` did not call `QuitApp()` within {MAX_UPDATE_TICKS} ticks"
             ));
         }
+        host.begin_frame(TEST_DELTA_TIME);
         vm.run_entrypoint(EntrypointBytecode::Update, &mut host)
             .map_err(|e| format!("Unhandled exception in `update`:\n{e:?}"))?;
         host.end_frame_inputs();

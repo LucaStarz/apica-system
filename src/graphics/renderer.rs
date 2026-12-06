@@ -1,9 +1,10 @@
+use crate::host::text;
 use crate::graphics::font_atlas::{
     FONT_ATLAS_COLS, FONT_ATLAS_HEIGHT, FONT_ATLAS_ROWS, FONT_ATLAS_WIDTH, ascii_to_glyph_frame,
     generate_builtin_font_rgba,
 };
 use crate::host::types::{BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR};
-use crate::host::{HeadlessHost, RenderCommand, Shape, ShapeKind};
+use crate::host::{Camera, HeadlessHost, RenderCommand, Rgba, Shape, ShapeKind};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +33,17 @@ struct ScreenUniform {
 struct SpriteInstance {
     pos_size: [f32; 4],
     uv_rect: [f32; 4],
+    /// Angle, then unused: see `InstanceInput` in `shader_prelude.wgsl`.
+    params: [f32; 4],
+    /// One minus the tint.
+    fade: [f32; 4],
+}
+
+impl SpriteInstance {
+    /// An upright, untinted sprite.
+    fn plain(pos_size: [f32; 4], uv_rect: [f32; 4]) -> Self {
+        Self { pos_size, uv_rect, params: [0.0; 4], fade: [0.0; 4] }
+    }
 }
 
 #[repr(C)]
@@ -41,6 +53,10 @@ struct ShapeInstance {
     color: [f32; 4],
     /// Kind, outlined (0 or 1), outline width, angle: see `shape_shader.wgsl`.
     params: [f32; 4],
+    /// Corners of a triangle: a and b, then c, then the radius of a rectangle's corners
+    /// and an unused value.
+    corners_ab: [f32; 4],
+    corner_c: [f32; 4],
 }
 
 /// One draw call: instances drawn with the same pipeline and texture.
@@ -111,6 +127,10 @@ pub struct GpuRenderer {
     fonts: HashMap<u64, u64>,
     logical_size: (u32, u32),
     clear_color: wgpu::Color,
+    /// Camera of the next draws, set by `RenderCommand::SetCamera`.
+    camera: Camera,
+    /// Move of the screen set by `RenderCommand::SetShake`, added to the camera.
+    shake: (f64, f64),
 }
 
 impl GpuRenderer {
@@ -276,6 +296,8 @@ impl GpuRenderer {
             fonts: HashMap::new(),
             logical_size: initial_logical_size,
             clear_color: rgb_to_color(DEFAULT_CLEAR_COLOR, format.is_srgb()),
+            camera: Camera::IDENTITY,
+            shake: (0.0, 0.0),
         };
 
         let font_rgba = generate_builtin_font_rgba();
@@ -454,6 +476,11 @@ impl GpuRenderer {
         self.upload_rgba_sheet(id, &rgba, w, h, columns, rows)
     }
 
+    /// The camera with the shake of the screen.
+    fn view(&self) -> Camera {
+        self.camera.shifted(self.shake)
+    }
+
     /// Applies `commands` and draws the frame. Returns the errors to report to the
     /// current application (shaders that failed to compile).
     pub fn render(&mut self, commands: &[RenderCommand]) -> Vec<String> {
@@ -484,6 +511,10 @@ impl GpuRenderer {
                     x,
                     y,
                     size,
+                    angle,
+                    flip_x,
+                    flip_y,
+                    tint,
                 } => {
                     let Some(sheet) = self.spritesheets.get(&spritesheet) else {
                         continue;
@@ -496,13 +527,20 @@ impl GpuRenderer {
                     let uv_w = 1.0 / (sheet.columns as f32);
                     let uv_h = 1.0 / (sheet.rows as f32);
 
+                    let (width, height) = size.unwrap_or((sheet.frame_width, sheet.frame_height));
+                    let view = self.view();
+                    let (sx, sy) = view.to_screen(f64::from(x), f64::from(y));
+                    let zoom = view.zoom as f32;
+                    // A mirrored frame is read from its other side.
+                    let (u, uv_w) = if flip_x { (col * uv_w + uv_w, -uv_w) } else { (col * uv_w, uv_w) };
+                    let (v, uv_h) = if flip_y { (row * uv_h + uv_h, -uv_h) } else { (row * uv_h, uv_h) };
+
                     let idx = instances.len() as u32;
                     instances.push(SpriteInstance {
-                        pos_size: match size {
-                            Some((width, height)) => [x, y, width, height],
-                            None => [x, y, sheet.frame_width, sheet.frame_height],
-                        },
-                        uv_rect: [col * uv_w, row * uv_h, uv_w, uv_h],
+                        pos_size: [sx as f32, sy as f32, width * zoom, height * zoom],
+                        uv_rect: [u, v, uv_w, uv_h],
+                        params: [angle, 0.0, 0.0, 0.0],
+                        fade: tint_fade(tint),
                     });
 
                     push_sprite(&mut batches, self.active_shader, spritesheet, idx);
@@ -532,6 +570,7 @@ impl GpuRenderer {
                     x,
                     y,
                     size,
+                    color,
                 } => {
                     let sheet_id = self
                         .fonts
@@ -543,14 +582,20 @@ impl GpuRenderer {
                     };
                     let uv_w = 1.0 / (sheet.columns as f32);
                     let uv_h = 1.0 / (sheet.rows as f32);
-                    let glyph_size = (*size).max(1.0);
+                    let view = self.view();
+                    let zoom = view.zoom as f32;
+                    let glyph_size = text::glyph_size(f64::from(*size)) as f32 * zoom;
+                    let line_height = glyph_size * text::LINE_SPACING as f32;
+                    let (start_x, start_y) = view.to_screen(f64::from(*x), f64::from(*y));
+                    let fade = tint_fade(*color);
+                    let start_x = start_x as f32;
 
-                    let mut cursor_x = *x;
-                    let mut cursor_y = *y;
+                    let mut cursor_x = start_x;
+                    let mut cursor_y = start_y as f32;
                     for ch in text.chars() {
                         if ch == '\n' {
-                            cursor_x = *x;
-                            cursor_y += glyph_size * 1.2;
+                            cursor_x = start_x;
+                            cursor_y += line_height;
                             continue;
                         }
                         if let Some(frame) = ascii_to_glyph_frame(ch) {
@@ -558,8 +603,11 @@ impl GpuRenderer {
                             let row = (frame / sheet.columns) as f32;
                             let idx = instances.len() as u32;
                             instances.push(SpriteInstance {
-                                pos_size: [cursor_x, cursor_y, glyph_size, glyph_size],
-                                uv_rect: [col * uv_w, row * uv_h, uv_w, uv_h],
+                                fade,
+                                ..SpriteInstance::plain(
+                                    [cursor_x, cursor_y, glyph_size, glyph_size],
+                                    [col * uv_w, row * uv_h, uv_w, uv_h],
+                                )
                             });
 
                             push_sprite(&mut batches, self.active_shader, sheet_id, idx);
@@ -588,8 +636,14 @@ impl GpuRenderer {
                 &RenderCommand::UseShader { shader } => {
                     self.active_shader = shader;
                 }
+                &RenderCommand::SetCamera(camera) => {
+                    self.camera = camera;
+                }
+                &RenderCommand::SetShake { x, y } => {
+                    self.shake = (f64::from(x), f64::from(y));
+                }
                 RenderCommand::DrawShape(shape) => {
-                    if let Some(instance) = shape_instance(shape, self.format.is_srgb()) {
+                    if let Some(instance) = shape_instance(&shape.through(&self.view()), self.format.is_srgb()) {
                         let idx = shapes.len() as u32;
                         shapes.push(instance);
                         push_shape(&mut batches, idx);
@@ -713,21 +767,41 @@ fn push_shape(batches: &mut Vec<Batch>, idx: u32) {
 /// Instance of `shape`, `None` when it covers nothing (empty or not finite).
 /// `srgb_surface`: the surface expects linear colours, which `color` is converted to.
 fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
-    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b) } = *shape;
-    let values = [x, y, width, height, angle, outline.unwrap_or(0.0)];
-    if values.iter().any(|v| !v.is_finite()) || width <= 0.0 || height <= 0.0 || outline == Some(0.0) {
+    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b, a), points, radius } = *shape;
+    let values = [x, y, width, height, angle, outline.unwrap_or(0.0), radius];
+    if values.iter().any(|v| !v.is_finite())
+        || points.iter().flatten().any(|v| !v.is_finite())
+        || width <= 0.0
+        || height <= 0.0
+        || outline == Some(0.0)
+        || radius < 0.0
+        || a == 0
+        || shape.is_flat()
+    {
         return None;
     }
     let channel = |c| surface_channel(c, srgb_surface);
     let kind = match kind {
         ShapeKind::Rectangle => 0.0,
         ShapeKind::Ellipse => 1.0,
+        ShapeKind::Triangle => 2.0,
     };
+    let [p0, p1, p2] = points;
     Some(ShapeInstance {
         rect: [x, y, width, height],
-        color: [channel(r), channel(g), channel(b), 1.0],
+        color: [channel(r), channel(g), channel(b), f32::from(a) / 255.0],
         params: [kind, f32::from(u8::from(outline.is_some())), outline.unwrap_or(0.0), angle],
+        corners_ab: [p0[0], p0[1], p1[0], p1[1]],
+        // A rectangle's corners are rounded by at most half its smaller side.
+        corner_c: [p2[0], p2[1], radius.min(width.min(height) / 2.0), 0.0],
     })
+}
+
+/// `SpriteInstance::fade` of a tint: the frame is sampled as linear colours, so the
+/// tint (sRGB, as the application wrote it) is made linear too.
+fn tint_fade((r, g, b, a): Rgba) -> [f32; 4] {
+    let linear = |c| surface_channel(c, true);
+    [1.0 - linear(r), 1.0 - linear(g), 1.0 - linear(b), 1.0 - f32::from(a) / 255.0]
 }
 
 fn create_shape_pipeline(
@@ -750,7 +824,7 @@ fn create_shape_pipeline(
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<ShapeInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &[attribute(0), attribute(1), attribute(2)],
+                attributes: &[attribute(0), attribute(1), attribute(2), attribute(3), attribute(4)],
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
@@ -801,6 +875,16 @@ fn create_pipeline(
                     wgpu::VertexAttribute {
                         offset: 16,
                         shader_location: 1,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 48,
+                        shader_location: 3,
                         format: wgpu::VertexFormat::Float32x4,
                     },
                 ],
@@ -872,7 +956,7 @@ mod tests {
 
     #[test]
     fn shape_instances() {
-        let red = (255, 0, 0);
+        let red = (255, 0, 0, 255);
         let rect = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 1.0, 2.0, 3.0, 4.0, red), false).unwrap();
         assert_eq!(rect.rect, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(rect.color, [1.0, 0.0, 0.0, 1.0]);
@@ -888,7 +972,7 @@ mod tests {
         assert!((line.params[3] - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
 
         // sRGB surfaces take linear values.
-        let grey = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 1.0, 1.0, (128, 255, 0)), true).unwrap();
+        let grey = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 1.0, 1.0, (128, 255, 0, 255)), true).unwrap();
         assert!((grey.color[0] - 0.2158).abs() < 1e-3 && grey.color[1] == 1.0 && grey.color[2] == 0.0);
 
         // Shapes that cover nothing are dropped.
@@ -896,5 +980,78 @@ mod tests {
         assert!(shape_instance(&Shape::boxed(ShapeKind::Rectangle, f32::NAN, 0.0, 1.0, 1.0, red), false).is_none());
         assert!(shape_instance(&Shape::line(1.0, 1.0, 1.0, 1.0, 2.0, red), false).is_none());
         assert!(shape_instance(&Shape::ellipse(0.0, 0.0, 3.0, 3.0, red).outlined(0.0), false).is_none());
+        assert!(shape_instance(&Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 1.0, 1.0, (255, 0, 0, 0)), false).is_none());
+    }
+
+    #[test]
+    fn translucent_shapes_keep_their_alpha() {
+        let half = shape_instance(&Shape::boxed(ShapeKind::Rectangle, 0.0, 0.0, 1.0, 1.0, (0, 0, 255, 51)), true).unwrap();
+        assert_eq!(half.color, [0.0, 0.0, 1.0, 0.2]);
+    }
+
+    #[test]
+    fn triangle_instances() {
+        let white = (255, 255, 255, 255);
+        let tri = shape_instance(&Shape::triangle([[10.0, 10.0], [20.0, 10.0], [10.0, 30.0]], white), false).unwrap();
+        // The box holds the corners with a margin of one pixel.
+        assert_eq!(tri.rect, [9.0, 9.0, 12.0, 22.0]);
+        assert_eq!(tri.params[0], 2.0);
+        assert_eq!(tri.corners_ab, [1.0, 1.0, 11.0, 1.0]);
+        assert_eq!(tri.corner_c, [1.0, 21.0, 0.0, 0.0]);
+        let outlined = Shape::triangle([[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]], white).outlined(1.0);
+        assert_eq!(shape_instance(&outlined, false).unwrap().params[1..3], [1.0, 1.0]);
+
+        // Flat triangles cover nothing.
+        let flat = Shape::triangle([[0.0, 0.0], [5.0, 5.0], [10.0, 10.0]], white);
+        assert!(flat.is_flat());
+        assert!(shape_instance(&flat, false).is_none());
+        assert!(shape_instance(&Shape::triangle([[1.0, 1.0]; 3], white), false).is_none());
+    }
+
+    #[test]
+    fn shapes_through_the_camera() {
+        let camera = Camera::centred_on(100.0, 50.0, 2.0, (400, 300));
+        assert_eq!(camera.to_screen(100.0, 50.0), (200.0, 150.0));
+        assert_eq!(camera.to_world(200.0, 150.0), (100.0, 50.0));
+        assert_eq!(camera.to_world(0.0, 0.0), (0.0, -25.0));
+
+        let rect = Shape::boxed(ShapeKind::Rectangle, 100.0, 50.0, 10.0, 5.0, (0, 0, 0, 255)).outlined(1.0);
+        let seen = rect.through(&camera);
+        assert_eq!((seen.x, seen.y, seen.width, seen.height, seen.outline), (200.0, 150.0, 20.0, 10.0, Some(2.0)));
+        let tri = Shape::triangle([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]], (0, 0, 0, 255)).through(&camera);
+        assert_eq!(tri.points, [[2.0, 2.0], [6.0, 2.0], [2.0, 6.0]]);
+        assert_eq!(rect.through(&Camera::IDENTITY), rect);
+    }
+
+    #[test]
+    fn rounded_rectangles() {
+        let white = (255, 255, 255, 255);
+        let card = shape_instance(&Shape::rounded(0.0, 0.0, 40.0, 20.0, 6.0, white), false).unwrap();
+        assert_eq!(card.params[0], 0.0);
+        assert_eq!(card.corner_c[2], 6.0);
+        // At most half the smaller side: a pill.
+        let pill = shape_instance(&Shape::rounded(0.0, 0.0, 40.0, 20.0, 99.0, white), false).unwrap();
+        assert_eq!(pill.corner_c[2], 10.0);
+        assert!(shape_instance(&Shape::rounded(0.0, 0.0, 4.0, 4.0, -1.0, white), false).is_none());
+        // The camera scales the corners too.
+        let camera = Camera { zoom: 2.0, offset: (0.0, 0.0) };
+        assert_eq!(Shape::rounded(0.0, 0.0, 40.0, 20.0, 6.0, white).through(&camera).radius, 12.0);
+    }
+
+    #[test]
+    fn shaken_camera() {
+        let camera = Camera { zoom: 2.0, offset: (10.0, 20.0) }.shifted((3.0, -4.0));
+        assert_eq!(camera, Camera { zoom: 2.0, offset: (13.0, 16.0) });
+        assert_eq!(camera.to_screen(1.0, 1.0), (15.0, 18.0));
+    }
+
+    #[test]
+    fn tints() {
+        // No tint leaves the frame as it is.
+        assert_eq!(tint_fade(crate::host::types::NO_TINT), [0.0; 4]);
+        let fade = tint_fade((255, 0, 128, 0));
+        assert_eq!(fade[..2], [0.0, 1.0]);
+        assert!((fade[2] - (1.0 - 0.2158)).abs() < 1e-3);
+        assert_eq!(fade[3], 1.0);
     }
 }

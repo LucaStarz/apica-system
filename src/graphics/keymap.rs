@@ -74,3 +74,49 @@ pub fn map_winit_keycode(code: KeyCode) -> Option<u64> {
     };
     Some(k as u64)
 }
+/// Member of `APICA::MouseButton` of a winit button.
+pub fn map_winit_mouse_button(button: winit::event::MouseButton) -> Option<u64> {
+    use apica_common::constants::mouse_buttons::ApicaMouseButton as M;
+    use winit::event::MouseButton;
+    let b = match button {
+        MouseButton::Left => M::Left,
+        MouseButton::Right => M::Right,
+        MouseButton::Middle => M::Middle,
+        MouseButton::Back => M::Back,
+        MouseButton::Forward => M::Forward,
+        MouseButton::Other(_) => return None,
+    };
+    Some(b as u64)
+}
+
+/// Pixels of a touchpad scroll counted as one wheel line.
+pub const PIXELS_PER_WHEEL_LINE: f64 = 20.0;
+
+/// Logical (renderer) coordinates of a point of the window, in physical pixels:
+/// undoes the scale and the centring of the logical viewport.
+pub fn window_to_logical(
+    position: (f64, f64),
+    window_size: (u32, u32),
+    logical_size: (u32, u32),
+) -> (f64, f64) {
+    let (sx, sy, ox, oy) =
+        crate::host::HeadlessHost::compute_logical_viewport(window_size, logical_size);
+    (
+        (position.0 - f64::from(ox)) / f64::from(sx),
+        (position.1 - f64::from(oy)) / f64::from(sy),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_to_logical_undoes_the_viewport() {
+        // 320x180 shown in 1280x800: scale 4, 40 px bands above and below.
+        assert_eq!(window_to_logical((0.0, 40.0), (1280, 800), (320, 180)), (0.0, 0.0));
+        assert_eq!(window_to_logical((640.0, 400.0), (1280, 800), (320, 180)), (160.0, 90.0));
+        // Outside the viewport: negative coordinates.
+        assert_eq!(window_to_logical((0.0, 0.0), (1280, 800), (320, 180)), (0.0, -10.0));
+    }
+}

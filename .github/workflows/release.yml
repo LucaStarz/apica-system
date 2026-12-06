@@ -18,6 +18,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Audio output (cpal) links against ALSA.
+      - name: Install ALSA
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
       - name: Run tests
         run: cargo test --all-targets --locked
 
@@ -71,7 +77,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64, ext: "" }
-          - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, name: linux-arm64, ext: "" }
+          # Built natively: ALSA is not set up for cross compilation.
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64, ext: "" }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, name: windows-x64, ext: ".exe" }
           - { os: windows-2022, target: aarch64-pc-windows-msvc, name: windows-arm64, ext: ".exe" }
           - { os: macos-15, target: x86_64-apple-darwin, name: macos-x64, ext: "" }
@@ -88,16 +95,15 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install Linux ARM64 cross compiler
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      # Audio output (cpal) links against ALSA.
+      - name: Install ALSA
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y libasound2-dev
 
       - name: Build
         shell: bash
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
       - name: Prepare binary

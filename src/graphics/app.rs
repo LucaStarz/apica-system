@@ -1,4 +1,7 @@
-use crate::graphics::keymap::map_winit_keycode;
+use crate::graphics::keymap::{
+    PIXELS_PER_WHEEL_LINE, map_winit_keycode, map_winit_mouse_button, window_to_logical,
+};
+use crate::graphics::audio::AudioPlayer;
 use crate::graphics::renderer::GpuRenderer;
 use crate::host::{Host, LogLevel};
 use crate::runtime::SystemRuntime;
@@ -6,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -15,7 +18,12 @@ pub struct ApicaWindowApp {
     runtime: SystemRuntime,
     window: Option<Arc<Window>>,
     renderer: Option<GpuRenderer>,
+    /// Created with the window.
+    audio: Option<AudioPlayer>,
     modifiers: ModifiersState,
+    /// Last cursor position in physical window pixels, converted again when the
+    /// window or the logical size changes.
+    cursor_position: (f64, f64),
     last_frame_instant: Instant,
     applied_title: String,
     applied_size: (u32, u32),
@@ -31,12 +39,25 @@ impl ApicaWindowApp {
             runtime,
             window: None,
             renderer: None,
+            audio: None,
             modifiers: ModifiersState::empty(),
+            cursor_position: (0.0, 0.0),
             last_frame_instant: Instant::now(),
             applied_title,
             applied_size,
             startup_error: None,
         }
+    }
+
+    /// Stores the cursor position in logical coordinates in the host.
+    fn update_mouse_position(&mut self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        self.runtime.host.mouse_position = window_to_logical(
+            self.cursor_position,
+            (size.width, size.height),
+            self.runtime.host.logical_size,
+        );
     }
 
     fn sync_window_props(&mut self) {
@@ -89,6 +110,12 @@ impl ApplicationHandler for ApicaWindowApp {
                 return;
             }
         }
+        let (audio, status) = AudioPlayer::new();
+        if let Err(err) = status {
+            // The applications run without sound.
+            eprintln!("\x1b[33m{err}\x1b[0m");
+        }
+        self.audio = Some(audio);
         self.last_frame_instant = Instant::now();
         win.request_redraw();
         self.window = Some(win);
@@ -108,6 +135,31 @@ impl ApplicationHandler for ApicaWindowApp {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(new_size.width, new_size.height);
                 }
+                // The user resized the window: `GetWindowWidth` follows, and the size
+                // is not requested again.
+                if let Some(window) = &self.window {
+                    let logical = new_size.to_logical::<u32>(window.scale_factor());
+                    let size = (logical.width.max(1), logical.height.max(1));
+                    self.runtime.host.window_size = size;
+                    self.applied_size = size;
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_position = (position.x, position.y);
+                self.update_mouse_position();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(apica_button) = map_winit_mouse_button(button) {
+                    self.runtime
+                        .host
+                        .push_mouse_button_event(apica_button, state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.runtime.host.mouse_wheel += match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(p) => p.y / PIXELS_PER_WHEEL_LINE,
+                };
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -134,22 +186,30 @@ impl ApplicationHandler for ApicaWindowApp {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                self.runtime.host.delta_time =
-                    now.duration_since(self.last_frame_instant).as_secs_f64();
+                self.runtime
+                    .host
+                    .begin_frame(now.duration_since(self.last_frame_instant).as_secs_f64());
                 self.last_frame_instant = now;
 
+                self.update_mouse_position();
                 match self.runtime.step_frame() {
                     Ok(true) => {
                         self.sync_window_props();
                         let commands = self.runtime.host.take_render_commands();
+                        let mut errors = Vec::new();
                         if let Some(renderer) = &mut self.renderer {
-                            for err in renderer.render(&commands) {
-                                // Without a log file, the error would be lost.
-                                if !self.runtime.host.has_log_writer() {
-                                    eprintln!("\x1b[31m{err}\x1b[0m");
-                                }
-                                self.runtime.host.log(LogLevel::Error, &err, true);
+                            errors.extend(renderer.render(&commands));
+                        }
+                        let audio_commands = self.runtime.host.take_audio_commands();
+                        if let Some(audio) = &mut self.audio {
+                            errors.extend(audio.apply(audio_commands));
+                        }
+                        for err in errors {
+                            // Without a log file, the error would be lost.
+                            if !self.runtime.host.has_log_writer() {
+                                eprintln!("\x1b[31m{err}\x1b[0m");
                             }
+                            self.runtime.host.log(LogLevel::Error, &err, true);
                         }
                         self.runtime.host.end_frame_inputs();
                         if let Some(win) = &self.window {
