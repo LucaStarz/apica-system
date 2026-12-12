@@ -1,20 +1,25 @@
 // Built-in shape shader (compiled after `shader_prelude.wgsl`): rectangles (with rounded
-// corners or not) and ellipses, filled or outlined, turned around their centre, and
-// triangles. Edges are anti-aliased
-// over one pixel.
+// corners or not) and ellipses, filled or outlined, turned around their centre,
+// triangles (alone or parts of a polygon) and arcs. Edges are anti-aliased over one
+// pixel, except the edges inside a polygon.
 
 const SHAPE_RECTANGLE: f32 = 0.0;
 const SHAPE_TRIANGLE: f32 = 2.0;
+const SHAPE_ARC: f32 = 3.0;
+const PI: f32 = 3.14159265;
+const TAU: f32 = 6.28318531;
 
 struct ShapeInput {
     // Logical position (xy, top-left corner before rotation) and size (zw) of the box.
     @location(0) rect: vec4<f32>,
     @location(1) color: vec4<f32>,
-    // x: kind (0 rectangle, 1 ellipse, 2 triangle), y: 1 for an outline, z: outline
-    // width, w: angle.
+    // x: kind (0 rectangle, 1 ellipse, 2 triangle, 3 arc), y: 1 for an outline, z:
+    // outline width (the width of an arc), w: angle.
     @location(2) params: vec4<f32>,
     // Corners of a triangle from the box's top-left corner: a (xy) and b (zw), then c
-    // (xy); z: radius of a rectangle's corners (at most half its smaller side).
+    // (xy); z: radius of a rectangle's corners (at most half its smaller side); w: the
+    // edges of a triangle inside a polygon (bits 1: a to b, 2: b to c, 4: c to a).
+    // An arc: start and end angles (xy) and radius (z).
     @location(3) corners_ab: vec4<f32>,
     @location(4) corner_c: vec4<f32>,
 };
@@ -28,6 +33,8 @@ struct ShapeOutput {
     @location(3) @interpolate(flat) params: vec4<f32>,
     @location(4) @interpolate(flat) corners_ab: vec4<f32>,
     @location(5) @interpolate(flat) corner_c: vec4<f32>,
+    // Top-left corner of the box, in logical pixels.
+    @location(6) @interpolate(flat) origin: vec2<f32>,
 };
 
 @vertex
@@ -48,6 +55,7 @@ fn vs_shape(@builtin(vertex_index) vertex_idx: u32, shape: ShapeInput) -> ShapeO
     out.params = shape.params;
     out.corners_ab = shape.corners_ab;
     out.corner_c = shape.corner_c;
+    out.origin = shape.rect.xy;
     return out;
 }
 
@@ -80,6 +88,36 @@ fn coverage(distance: f32) -> f32 {
     return clamp(distance + 0.5, 0.0, 1.0);
 }
 
+// Distance from `p` to the line through `a` and `b`, positive on the side where the
+// triangle is (`orientation`: the sign of its area).
+fn edge_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, orientation: f32) -> f32 {
+    let e = b - a;
+    return orientation * (e.x * (p.y - a.y) - e.y * (p.x - a.x)) / max(length(e), 1e-6);
+}
+
+// Normal of the edge from `a` to `b`, towards the triangle (`orientation`: the sign
+// of its area).
+fn edge_normal(a: vec2<f32>, b: vec2<f32>, orientation: f32) -> vec2<f32> {
+    let e = b - a;
+    return orientation * vec2<f32>(-e.y, e.x) / max(length(e), 1e-6);
+}
+
+// Coverage by one edge of a polygon's triangle, `distance` in physical pixels: an
+// edge inside the polygon is not anti-aliased, so that the triangles sharing it leave
+// no seam. A pixel centre on the edge goes to one triangle only: the one whose normal
+// points right (or down when the edge is horizontal); the two triangles have opposite
+// normals.
+fn edge_coverage(distance: f32, normal: vec2<f32>, inner: bool) -> f32 {
+    if !inner {
+        return coverage(distance);
+    }
+    if abs(distance) < 1e-3 {
+        let owns = normal.x > 1e-4 || (abs(normal.x) <= 1e-4 && normal.y > 0.0);
+        return select(0.0, 1.0, owns);
+    }
+    return select(0.0, 1.0, distance > 0.0);
+}
+
 @fragment
 fn fs_shape(in: ShapeOutput) -> @location(0) vec4<f32> {
     let half_size = in.size * 0.5;
@@ -107,8 +145,40 @@ fn fs_shape(in: ShapeOutput) -> @location(0) vec4<f32> {
 
     // Triangle: distance to its nearest edge, positive inside.
     let to_edge = -triangle_distance(in.local, in.corners_ab.xy, in.corners_ab.zw, in.corner_c.xy);
-    let triangle_outer = coverage(to_edge / pixel);
+    var triangle_outer = coverage(to_edge / pixel);
     let triangle_inner = coverage((to_edge - thickness) / pixel);
+    let inner_edges = u32(in.corner_c.w + 0.5);
+    if inner_edges != 0u {
+        // Measured from the exact pixel centre, in physical pixels: the position
+        // interpolated in the box is not precise enough to share the inner edges.
+        let p = in.clip_position.xy;
+        let a = screen.offset + (in.origin + in.corners_ab.xy) * screen.scale;
+        let b = screen.offset + (in.origin + in.corners_ab.zw) * screen.scale;
+        let c = screen.offset + (in.origin + in.corner_c.xy) * screen.scale;
+        let orientation = sign((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+        triangle_outer = edge_coverage(edge_distance(p, a, b, orientation), edge_normal(a, b, orientation), (inner_edges & 1u) != 0u)
+            * edge_coverage(edge_distance(p, b, c, orientation), edge_normal(b, c, orientation), (inner_edges & 2u) != 0u)
+            * edge_coverage(edge_distance(p, c, a, orientation), edge_normal(c, a, orientation), (inner_edges & 4u) != 0u);
+    }
+
+    // Arc: inside the ring, then between the start and end angles.
+    let from_centre = in.local - half_size;
+    let distance = length(from_centre);
+    let ring = in.corners_ab.z;
+    let half_width = thickness * 0.5;
+    var arc_alpha = coverage((ring + half_width - distance) / pixel);
+    if ring - half_width > 0.0 {
+        arc_alpha = arc_alpha * coverage((distance - (ring - half_width)) / pixel);
+    }
+    let sweep = abs(in.corners_ab.y - in.corners_ab.x);
+    if sweep < TAU {
+        let start = min(in.corners_ab.x, in.corners_ab.y);
+        let ds = vec2<f32>(cos(start), sin(start));
+        let de = vec2<f32>(cos(start + sweep), sin(start + sweep));
+        let after_start = coverage((ds.x * from_centre.y - ds.y * from_centre.x) / pixel);
+        let before_end = coverage((from_centre.x * de.y - from_centre.y * de.x) / pixel);
+        arc_alpha = arc_alpha * select(max(after_start, before_end), min(after_start, before_end), sweep <= PI);
+    }
 
     var alpha = ellipse_outer;
     var hole = ellipse_inner;
@@ -118,6 +188,9 @@ fn fs_shape(in: ShapeOutput) -> @location(0) vec4<f32> {
     } else if in.params.x == SHAPE_TRIANGLE {
         alpha = triangle_outer;
         hole = triangle_inner;
+    } else if in.params.x == SHAPE_ARC {
+        alpha = arc_alpha;
+        hole = 0.0;
     }
     if outlined {
         alpha = alpha * (1.0 - hole);

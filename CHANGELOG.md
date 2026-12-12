@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0]
+
+Requires `apica-common` 0.10.0 (bytecode version 4).
+
+### Added
+
+- Files of the application, in its directory (the one holding its `.apb`): `OpenFile`
+  in the modes of `APICA::FileMode` (writing modes create the missing directories),
+  `ReadFile`, `ReadLine`, `WriteFile`, `WriteLine`, `CloseFile`, `FileExists`,
+  `DeleteFile` (a file or an empty directory), `ListFiles` and `CreateDirectory`.
+  Paths cannot leave the directory, even through a symbolic link; the `.apb` and `.apd`
+  files and the icon of the application cannot be written or deleted. At most 64 files
+  are open at once; they stay open while the application is paused and are closed when
+  it ends. Failures throw `FileError`.
+- Methods `serialize` and `deserialize`; broken text throws `SerializationError`.
+- String methods `repeat`, `pad_left`, `pad_right`, `char_at`, `chars`, `count`,
+  `last_index_of`, `trim_start`, `trim_end`, `is_digit`, `is_alpha` and
+  `is_whitespace` (also on characters); list methods `join`, `slice`, `first`, `last`,
+  `min`, `max`, `sum`, `count`, `last_index_of`, `extend` and `fill`; dictionary
+  methods `get` and `merge`. Texts they build are limited to 16 MiB (`ArgumentError`).
+- `HexColor(argb)`: a colour from its `0xAARRGGBB` value (`ArgumentError` above
+  `0xFFFFFFFF`).
+- Typed text: `GetCharPressed()` gives the characters typed, in order (up to 64 per
+  frame, control characters left out), with the keyboard layout and dead keys.
+- Gamepads (with `gilrs`): `IsGamepadConnected(pad)`, `IsGamepadButtonPressed`,
+  `IsGamepadButtonJustPressed`, `IsGamepadButtonJustReleased`, `IsGamepadButtonReleased`
+  (`APICA::GamepadButton`) and `GetGamepadAxis` (`APICA::GamepadAxis`, -1 to 1 for the
+  sticks with up negative, 0 to 1 for the triggers). Gamepads are numbered 0 to 3 in the
+  order they connect.
+- Window: `SetFullscreen(on)` (borderless), `IsFullscreen()`, which follows the user
+  leaving it, and `SetCursorVisible(visible)`; clipboard (with `arboard`):
+  `GetClipboardText()` and `SetClipboardText(text)`. These four need the `APP` right;
+  each application keeps its own fullscreen and cursor state.
+- Audio: `StopSound(sound)`, `SetSoundPitch(sound, pitch)` (speed of its next plays,
+  above 0 and at most 16), `IsSoundPlaying(sound)`, `IsMusicPlaying()`,
+  `GetMusicPosition()` and `SeekMusic(seconds)`.
+- Colours: `GetColorRed` / `Green` / `Blue` / `Alpha`, `LightenColor(color, amount)` and
+  `DarkenColor(color, amount)` (towards white or black, `amount` from 0 to 1, alpha
+  kept) and `InvertColor`.
+- Shapes: `DrawPixelAt(x, y, color)`; `DrawPolygonAt(points, color)`, any simple
+  polygon (concave included, at most 256 corners, `ArgumentError` when it crosses
+  itself), and `DrawPolygonOutlineAt(points, thickness, color)`; `DrawArcAt(x, y,
+  radius, start_angle, end_angle, thickness, color)` and `DrawSectorAt(x, y, radius,
+  start_angle, end_angle, color)`, angles in radians clockwise from the right.
+- Canvases: `CreateCanvas(width, height)` (at most 16 per application, 4096 pixels a
+  side), `BeginCanvas(canvas)` / `EndCanvas()` to draw into one, `ClearCanvas(canvas,
+  color)`, `DrawCanvasAt(canvas, x, y)` and `DrawCanvasExAt(canvas, x, y, width, height,
+  rotation, flip_x, flip_y, tint)`, `UnloadCanvas(canvas)`. A canvas starts transparent
+  and keeps its content from one frame to the next; it is not shaken by `ShakeCamera`.
+- Maths and text: `SmoothStep(edge0, edge1, x)`, `Fract(x)`, `Hypot(x, y)`,
+  `Remap(value, from_min, from_max, to_min, to_max)` (`ArgumentError` for an empty
+  range), `FormatFloat(x, decimals)` (at most 20 decimals) and `GetActualTimestamp()`
+  (seconds since 1970); string methods `to_int`, `to_uint` and `to_float`.
+
+### Changed
+
+- `SetWindowClearColor(color)` takes one `0xAARRGGBB` colour (its alpha ignored) instead
+  of three channels.
+- An application must be `apps/<NAME>/<NAME>.apb`, in its own directory named like its
+  bytecode: an `.apb` put directly in `apps/` is no longer an application.
+- `Apica --test` runs a script in the directory of its `.apb`, like an installed
+  application.
+- Building with the `gui` feature on Linux needs udev (`libudev-dev`) for the gamepads.
+
 ## [0.9.0]
 
 Requires `apica-common` 0.9.0 (bytecode version 3).

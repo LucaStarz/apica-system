@@ -1,10 +1,11 @@
-//! Installed applications: `apps/<NAME>/<NAME>.apb`, or `apps/<NAME>.apb` directly.
+//! Installed applications: `apps/<NAME>/<NAME>.apb`, each in its own directory. An
+//! `.apb` put directly in `apps/` is not an application.
 
 use crate::host::paths::is_valid_app_name;
 use crate::vm::discovery::read_specs;
 use crate::vm::rights::DEFAULT_MENU_APP;
 use crate::vm::specs::AppSpecs;
-use apica_common::constants::files::{BYTECODE_EXTENSION, bytecode_file_name};
+use apica_common::constants::files::bytecode_file_name;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,13 +15,9 @@ pub fn app_paths(apps_dir: &Path, app_name: &str) -> Option<(PathBuf, PathBuf)> 
     if !is_valid_app_name(app_name) {
         return None;
     }
-    let sub_dir = apps_dir.join(app_name);
-    let nested = sub_dir.join(bytecode_file_name(app_name));
-    if nested.is_file() {
-        return Some((sub_dir, nested));
-    }
-    let flat = apps_dir.join(bytecode_file_name(app_name));
-    flat.is_file().then(|| (apps_dir.to_path_buf(), flat))
+    let dir = apps_dir.join(app_name);
+    let apb = dir.join(bytecode_file_name(app_name));
+    apb.is_file().then_some((dir, apb))
 }
 
 /// Names of the installed applications, sorted, the menu (`APICA_MENU`) included.
@@ -31,14 +28,10 @@ pub fn installed_apps(apps_dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|entry| {
-            let path = entry.path();
-            let name = if path.is_dir() {
-                path.file_name()?.to_str()?.to_string()
-            } else if path.extension().and_then(|e| e.to_str()) == Some(BYTECODE_EXTENSION) {
-                path.file_stem()?.to_str()?.to_string()
-            } else {
+            if !entry.file_type().ok()?.is_dir() {
                 return None;
-            };
+            }
+            let name = entry.file_name().into_string().ok()?;
             app_paths(apps_dir, &name).is_some().then_some(name)
         })
         .collect();
@@ -65,4 +58,29 @@ pub fn app_with_id(apps_dir: &Path, id: &str, except: &str) -> Option<String> {
         .into_iter()
         .filter(|name| name != except)
         .find(|name| app_specs(apps_dir, name).is_some_and(|specs| specs.id == id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applications_live_in_their_own_directory() {
+        let apps = std::env::temp_dir().join(format!("apica-apps-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&apps);
+        for (dir, file) in [("GAME", "GAME.apb"), ("OTHER", "NOT_OTHER.apb"), ("EMPTY", "readme.txt")] {
+            fs::create_dir_all(apps.join(dir)).unwrap();
+            fs::write(apps.join(dir).join(file), "").unwrap();
+        }
+        fs::write(apps.join("FLAT.apb"), "").unwrap();
+
+        assert_eq!(app_paths(&apps, "GAME"), Some((apps.join("GAME"), apps.join("GAME/GAME.apb"))));
+        // Directly in `apps/`, or in a directory of another name: not an application.
+        assert_eq!(app_paths(&apps, "FLAT"), None);
+        assert_eq!(app_paths(&apps, "OTHER"), None);
+        assert_eq!(app_paths(&apps, "NOT_OTHER"), None);
+        assert_eq!(app_paths(&apps, "../GAME"), None);
+        assert_eq!(installed_apps(&apps), vec!["GAME".to_string()]);
+        fs::remove_dir_all(apps).unwrap();
+    }
 }

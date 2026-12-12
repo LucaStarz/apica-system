@@ -1,9 +1,12 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
+use crate::host::clipboard::{Clipboard, MemoryClipboard};
 use crate::host::types::{
-    AppHostState, AudioCommand, BUILTIN_SHADER_ID, Camera, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
+    AppHostState, AudioCommand, AudioStatus, GamepadState, BUILTIN_SHADER_ID, Camera, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
     Shape, SpritesheetMeta,
 };
 use crate::host::Host;
+use crate::host::files::{self, AppFiles};
+use apica_common::constants::file_mode::ApicaFileMode;
 use crate::host::random::Rng;
 use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
@@ -11,12 +14,21 @@ use crate::host::apps::{app_paths, app_specs, launchable_apps};
 use crate::vm::specs::AppSpecs;
 use crate::host::settings::{SystemSettings, format_birthday, is_valid_language, parse_birthday};
 use apica_common::constants::hour_format::ApicaHourFormat;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Most canvases an application keeps at once.
+pub const MAX_CANVASES: usize = 16;
+/// Largest side of a canvas, in pixels.
+pub const MAX_CANVAS_SIZE: u32 = 4096;
+
+fn unknown_canvas(id: u64) -> String {
+    format!("Unknown canvas `{id}`: create it with `APICA::CreateCanvas`")
+}
 
 pub struct HeadlessHost {
     pub logs: Vec<(LogLevel, String)>,
@@ -67,6 +79,23 @@ pub struct HeadlessHost {
     pub audio_commands: Vec<AudioCommand>,
     /// Shake started by `APICA::ShakeCamera`, `None` when the screen is still.
     shake: Option<Shake>,
+    /// Files opened by the current application.
+    pub files: AppFiles,
+    /// Icon of the current application (its `icon` spec), protected from its writes.
+    pub app_icon: Option<String>,
+    /// Characters typed during the current frame, not read yet.
+    pub typed_chars: VecDeque<char>,
+    /// Gamepads, by number (`APICA::MAX_GAMEPADS` at most).
+    pub gamepads: Vec<GamepadState>,
+    pub fullscreen: bool,
+    pub cursor_visible: bool,
+    /// The memory of the runtime until the windowed system gives the desktop's.
+    pub clipboard: Box<dyn Clipboard>,
+    pub audio_status: AudioStatus,
+    /// Canvases of the current application, with their size.
+    pub canvases: HashMap<u64, (u32, u32)>,
+    /// Canvas the draws go to, `None` for the screen.
+    canvas_target: Option<u64>,
     next_resource_id: u64,
     start_instant: Instant,
     log_writer: Option<BufWriter<File>>,
@@ -122,6 +151,16 @@ impl HeadlessHost {
             master_volume: 1.0,
             audio_commands: Vec::new(),
             shake: None,
+            files: AppFiles::default(),
+            app_icon: None,
+            typed_chars: VecDeque::new(),
+            gamepads: Vec::new(),
+            fullscreen: false,
+            cursor_visible: true,
+            clipboard: Box::new(MemoryClipboard::default()),
+            audio_status: AudioStatus::default(),
+            canvases: HashMap::new(),
+            canvas_target: None,
             next_resource_id: 1,
             start_instant: Instant::now(),
             log_writer: None,
@@ -206,6 +245,11 @@ impl HeadlessHost {
             camera: self.camera,
             sounds: std::mem::take(&mut self.sounds),
             master_volume: self.master_volume,
+            files: std::mem::take(&mut self.files),
+            icon: self.app_icon.take(),
+            canvases: std::mem::take(&mut self.canvases),
+            fullscreen: self.fullscreen,
+            cursor_visible: self.cursor_visible,
         };
         self.audio_commands.push(AudioCommand::SuspendApp);
         self.stop_shake();
@@ -229,6 +273,14 @@ impl HeadlessHost {
         self.set_camera(state.camera);
         self.sounds = state.sounds;
         self.master_volume = state.master_volume;
+        self.files = state.files;
+        self.app_icon = state.icon;
+        self.canvases = state.canvases;
+        self.canvas_target = None;
+        self.fullscreen = state.fullscreen;
+        self.cursor_visible = state.cursor_visible;
+        self.typed_chars.clear();
+        self.audio_status = AudioStatus::default();
         self.set_window_clear_color(state.clear_color.0, state.clear_color.1, state.clear_color.2);
     }
 
@@ -261,6 +313,40 @@ impl HeadlessHost {
             self.audio_commands.push(AudioCommand::UnloadSound { id });
         }
         self.master_volume = 1.0;
+        // Dropping the files closes them.
+        self.files.open.clear();
+        self.app_icon = None;
+        let mut canvases: Vec<u64> = self.canvases.drain().map(|(id, _)| id).collect();
+        canvases.sort_unstable();
+        for id in canvases {
+            self.render_commands.push(RenderCommand::UnloadCanvas { id });
+        }
+        self.canvas_target = None;
+        self.fullscreen = false;
+        self.cursor_visible = true;
+        self.audio_status = AudioStatus::default();
+    }
+
+    /// Where `path` leads in the directory of the current application.
+    fn app_file(&self, path: &str, allow_root: bool) -> Result<PathBuf, String> {
+        files::resolve(&self.current_app_dir, path, allow_root)
+    }
+
+    /// Like `app_file`, for a file the application changes: never its bytecode, a
+    /// distribuable or its icon.
+    fn writable_app_file(&self, path: &str) -> Result<PathBuf, String> {
+        let full = self.app_file(path, false)?;
+        if files::is_protected(&self.current_app_dir, &full, self.app_icon.as_deref()) {
+            return Err(format!("`{path}` is a protected file of the application: it cannot be changed"));
+        }
+        Ok(full)
+    }
+
+    fn open_file_mut(&mut self, id: u64) -> Result<&mut files::OpenFile, String> {
+        self.files
+            .open
+            .get_mut(&id)
+            .ok_or_else(|| format!("Unknown file `{id}`: open it with `APICA::OpenFile`"))
     }
 
     fn stop_shake(&mut self) {
@@ -327,6 +413,26 @@ impl HeadlessHost {
         self.mouse_buttons.entry(button).or_default().update(is_pressed);
     }
 
+    /// A character typed by the user, given to `APICA::GetCharPressed`; control
+    /// characters are left out.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn push_typed_char(&mut self, c: char) {
+        /// More characters in one frame are typed too fast to matter.
+        const MAX_TYPED_CHARS: usize = 64;
+        if !c.is_control() && self.typed_chars.len() < MAX_TYPED_CHARS {
+            self.typed_chars.push_back(c);
+        }
+    }
+
+    /// The state of gamepad `pad`, created when needed.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn gamepad_mut(&mut self, pad: usize) -> &mut GamepadState {
+        if self.gamepads.len() <= pad {
+            self.gamepads.resize_with(pad + 1, GamepadState::default);
+        }
+        &mut self.gamepads[pad]
+    }
+
     /// Starts a frame that follows the previous one by `delta_time` seconds.
     pub fn begin_frame(&mut self, delta_time: f64) {
         self.delta_time = delta_time;
@@ -339,14 +445,18 @@ impl HeadlessHost {
             self.fps_window = (0, 0.0);
         }
         self.update_shake(delta_time);
+        // Every frame starts on the screen.
+        self.canvas_target = None;
     }
 
     pub fn end_frame_inputs(&mut self) {
-        for state in self.keys.values_mut().chain(self.mouse_buttons.values_mut()) {
+        let pads = self.gamepads.iter_mut().flat_map(|pad| pad.buttons.values_mut());
+        for state in self.keys.values_mut().chain(self.mouse_buttons.values_mut()).chain(pads) {
             state.just_pressed = false;
             state.just_released = false;
         }
         self.mouse_wheel = 0.0;
+        self.typed_chars.clear();
     }
 
     #[cfg(feature = "gui")]
@@ -766,6 +876,7 @@ impl Host for HeadlessHost {
     fn unload_sound(&mut self, id: u64) {
         // Only the owner of a sound may unload it.
         if self.sounds.remove(&id) {
+            self.audio_status.playing_sounds.remove(&id);
             self.audio_commands.push(AudioCommand::UnloadSound { id });
         }
     }
@@ -775,6 +886,7 @@ impl Host for HeadlessHost {
             return false;
         }
         self.audio_commands.push(AudioCommand::PlaySound { id, volume: volume as f32 });
+        self.audio_status.playing_sounds.insert(id);
         true
     }
 
@@ -783,18 +895,26 @@ impl Host for HeadlessHost {
             return false;
         }
         self.audio_commands.push(AudioCommand::PlayMusic { id, looping, volume: volume as f32 });
+        self.audio_status.has_music = true;
+        self.audio_status.music_playing = true;
+        self.audio_status.music_position = 0.0;
         true
     }
 
     fn stop_music(&mut self) {
+        self.audio_status.has_music = false;
+        self.audio_status.music_playing = false;
+        self.audio_status.music_position = 0.0;
         self.audio_commands.push(AudioCommand::StopMusic);
     }
 
     fn pause_music(&mut self) {
+        self.audio_status.music_playing = false;
         self.audio_commands.push(AudioCommand::PauseMusic);
     }
 
     fn resume_music(&mut self) {
+        self.audio_status.music_playing = self.audio_status.has_music;
         self.audio_commands.push(AudioCommand::ResumeMusic);
     }
 
@@ -849,5 +969,191 @@ impl Host for HeadlessHost {
         }
         self.select_shader(id);
         true
+    }
+
+    fn open_file(&mut self, path: &str, mode: u64) -> Result<u64, String> {
+        let mode = ApicaFileMode::from_u64(mode)
+            .ok_or_else(|| format!("Invalid file mode `{mode}`: expected a member of `APICA::FileMode`"))?;
+        let full = if mode.can_write() { self.writable_app_file(path)? } else { self.app_file(path, false)? };
+        if self.files.open.len() >= files::MAX_OPEN_FILES {
+            return Err(format!("Too many open files (at most {}): close some with `APICA::CloseFile`", files::MAX_OPEN_FILES));
+        }
+        let file = files::open(&full, path, mode)?;
+        let id = self.alloc_id();
+        self.files.open.insert(id, file);
+        Ok(id)
+    }
+
+    fn close_file(&mut self, id: u64) -> bool {
+        self.files.open.remove(&id).is_some()
+    }
+
+    fn read_file(&mut self, id: u64) -> Result<String, String> {
+        self.open_file_mut(id)?.read_to_end()
+    }
+
+    fn read_line(&mut self, id: u64) -> Result<Option<String>, String> {
+        self.open_file_mut(id)?.read_line()
+    }
+
+    fn write_file(&mut self, id: u64, text: &str) -> Result<(), String> {
+        self.open_file_mut(id)?.write(text)
+    }
+
+    fn file_exists(&self, path: &str) -> Result<bool, String> {
+        Ok(self.app_file(path, false)?.exists())
+    }
+
+    fn delete_file(&mut self, path: &str) -> Result<(), String> {
+        let full = self.writable_app_file(path)?;
+        files::delete(&full, path)
+    }
+
+    fn list_files(&self, directory: &str) -> Result<Vec<String>, String> {
+        let full = self.app_file(directory, true)?;
+        files::list(&full, directory)
+    }
+
+    fn create_directory(&mut self, path: &str) -> Result<(), String> {
+        let full = self.app_file(path, false)?;
+        fs::create_dir_all(&full).map_err(|e| format!("Failed to create the directory `{path}`: {e}"))
+    }
+
+    fn next_typed_char(&mut self) -> Option<char> {
+        self.typed_chars.pop_front()
+    }
+
+    fn gamepad(&self, pad: u64) -> Option<&GamepadState> {
+        let pad = usize::try_from(pad).ok()?;
+        self.gamepads.get(pad).filter(|state| state.connected)
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
+    fn get_clipboard_text(&mut self) -> Option<String> {
+        self.clipboard.text()
+    }
+
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+        self.clipboard.set_text(text)
+    }
+
+    fn stop_sound(&mut self, id: u64) -> bool {
+        if !self.sounds.contains(&id) {
+            return false;
+        }
+        self.audio_status.playing_sounds.remove(&id);
+        self.audio_commands.push(AudioCommand::StopSound { id });
+        true
+    }
+
+    fn set_sound_pitch(&mut self, id: u64, pitch: f64) -> bool {
+        if !self.sounds.contains(&id) {
+            return false;
+        }
+        self.audio_commands.push(AudioCommand::SetSoundPitch { id, pitch: pitch as f32 });
+        true
+    }
+
+    fn seek_music(&mut self, seconds: f64) {
+        if self.audio_status.has_music {
+            self.audio_status.music_position = seconds;
+        }
+        self.audio_commands.push(AudioCommand::SeekMusic(seconds as f32));
+    }
+
+    fn audio_status(&self) -> &AudioStatus {
+        &self.audio_status
+    }
+
+    fn create_canvas(&mut self, width: u32, height: u32) -> Result<u64, String> {
+        if width == 0 || height == 0 || width > MAX_CANVAS_SIZE || height > MAX_CANVAS_SIZE {
+            return Err(format!(
+                "Invalid canvas size {width}x{height}: expected 1 to {MAX_CANVAS_SIZE} pixels on each side"
+            ));
+        }
+        if self.canvases.len() >= MAX_CANVASES {
+            return Err(format!(
+                "Too many canvases (at most {MAX_CANVASES}): unload some with `APICA::UnloadCanvas`"
+            ));
+        }
+        let id = self.alloc_id();
+        self.canvases.insert(id, (width, height));
+        self.render_commands.push(RenderCommand::CreateCanvas { id, width, height });
+        Ok(id)
+    }
+
+    fn unload_canvas(&mut self, id: u64) {
+        // Only the owner of a canvas may unload it.
+        if self.canvases.remove(&id).is_none() {
+            return;
+        }
+        if self.canvas_target == Some(id) {
+            self.end_canvas();
+        }
+        self.render_commands.push(RenderCommand::UnloadCanvas { id });
+    }
+
+    fn begin_canvas(&mut self, id: u64) -> Result<(), String> {
+        if !self.canvases.contains_key(&id) {
+            return Err(unknown_canvas(id));
+        }
+        self.canvas_target = Some(id);
+        self.render_commands.push(RenderCommand::SetTarget(Some(id)));
+        Ok(())
+    }
+
+    fn end_canvas(&mut self) {
+        if self.canvas_target.take().is_some() {
+            self.render_commands.push(RenderCommand::SetTarget(None));
+        }
+    }
+
+    fn clear_canvas(&mut self, id: u64, color: Rgba) -> Result<(), String> {
+        if !self.canvases.contains_key(&id) {
+            return Err(unknown_canvas(id));
+        }
+        self.render_commands.push(RenderCommand::ClearCanvas { id, color });
+        Ok(())
+    }
+
+    fn draw_canvas(
+        &mut self,
+        id: u64,
+        position: (f64, f64),
+        size: Option<(f64, f64)>,
+        angle: f64,
+        flip: (bool, bool),
+        tint: Rgba,
+    ) -> Result<(), String> {
+        let Some(&(width, height)) = self.canvases.get(&id) else {
+            return Err(unknown_canvas(id));
+        };
+        if self.canvas_target == Some(id) {
+            return Err(format!("Canvas `{id}` cannot be drawn on itself: call `APICA::EndCanvas` first"));
+        }
+        let size = size.unwrap_or((f64::from(width), f64::from(height)));
+        self.render_commands.push(RenderCommand::DrawSprite2D {
+            spritesheet: id,
+            frame: 0,
+            x: position.0 as f32,
+            y: position.1 as f32,
+            size: Some((size.0 as f32, size.1 as f32)),
+            angle: angle as f32,
+            flip_x: flip.0,
+            flip_y: flip.1,
+            tint,
+        });
+        Ok(())
     }
 }

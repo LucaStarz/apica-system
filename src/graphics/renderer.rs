@@ -94,6 +94,25 @@ impl InstanceBuffer {
     }
 }
 
+/// Draws going to the screen (`target` `None`) or to a canvas, in one render pass.
+struct Pass {
+    target: Option<u64>,
+    /// Colour the target is filled with first; `None` keeps what it shows (the screen
+    /// is always cleared by its first pass).
+    clear: Option<wgpu::Color>,
+    batches: Vec<Batch>,
+}
+
+/// A canvas: a texture drawn on (`RenderCommand::SetTarget`), then drawn like the
+/// one-frame spritesheet of the same id.
+struct GpuCanvas {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+    /// Screen uniform of the draws on the canvas: one logical pixel per texel.
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 struct GpuSpritesheet {
     bind_group: wgpu::BindGroup,
     frame_width: f32,
@@ -118,6 +137,8 @@ pub struct GpuRenderer {
     start_instant: Instant,
     screen_buffer: wgpu::Buffer,
     screen_bind_group: wgpu::BindGroup,
+    screen_bind_group_layout: wgpu::BindGroupLayout,
+    canvases: HashMap<u64, GpuCanvas>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     instance_buffer: InstanceBuffer,
@@ -287,6 +308,8 @@ impl GpuRenderer {
             start_instant: Instant::now(),
             screen_buffer,
             screen_bind_group,
+            screen_bind_group_layout,
+            canvases: HashMap::new(),
             texture_bind_group_layout,
             sampler,
             instance_buffer,
@@ -433,20 +456,7 @@ impl GpuRenderer {
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("spritesheet_bind_group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let bind_group = self.texture_bind_group(&view);
 
         self.spritesheets.insert(
             id,
@@ -459,6 +469,71 @@ impl GpuRenderer {
             },
         );
         true
+    }
+
+    /// Bind group sampling the texture `view`.
+    fn texture_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spritesheet_bind_group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Creates the transparent canvas `id`, drawable as the spritesheet `id`. A size
+    /// the GPU does not take creates nothing: the canvas is then never drawn.
+    fn create_canvas(&mut self, id: u64, width: u32, height: u32) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return;
+        }
+        // The format of the screen: what is drawn on a canvas looks the same once the
+        // canvas is drawn on the screen, and the pipelines draw on both.
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas_texture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("canvas_uniform_buffer"),
+            size: std::mem::size_of::<ScreenUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("canvas_bind_group"),
+            layout: &self.screen_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let sheet = GpuSpritesheet {
+            bind_group: self.texture_bind_group(&view),
+            frame_width: width as f32,
+            frame_height: height as f32,
+            columns: 1,
+            rows: 1,
+        };
+        self.spritesheets.insert(id, sheet);
+        self.canvases.insert(id, GpuCanvas { view, size: (width, height), uniform, bind_group });
+    }
+
+    /// The camera of the draws on `target`: the screen shakes, a canvas does not.
+    fn view_for(&self, target: Option<u64>) -> Camera {
+        if target.is_some() { self.camera } else { self.view() }
     }
 
     pub fn upload_spritesheet(
@@ -487,12 +562,18 @@ impl GpuRenderer {
         let mut errors = Vec::new();
         let mut instances = Vec::new();
         let mut shapes = Vec::new();
+        // The draws of the current pass; earlier passes are in `passes`.
         let mut batches: Vec<Batch> = Vec::new();
+        let mut passes: Vec<Pass> = Vec::new();
+        // Every frame starts on the screen.
+        let mut target: Option<u64> = None;
+        let mut clear: Option<wgpu::Color> = None;
+        let srgb = self.format.is_srgb();
 
         for cmd in commands {
             match cmd {
                 &RenderCommand::ClearColor { r, g, b } => {
-                    self.clear_color = rgb_to_color((r, g, b), self.format.is_srgb());
+                    self.clear_color = rgb_to_color((r, g, b), srgb);
                 }
                 RenderCommand::LoadSpritesheet2D {
                     id,
@@ -516,6 +597,10 @@ impl GpuRenderer {
                     flip_y,
                     tint,
                 } => {
+                    // A canvas is not drawn on itself.
+                    if target == Some(spritesheet) {
+                        continue;
+                    }
                     let Some(sheet) = self.spritesheets.get(&spritesheet) else {
                         continue;
                     };
@@ -528,7 +613,7 @@ impl GpuRenderer {
                     let uv_h = 1.0 / (sheet.rows as f32);
 
                     let (width, height) = size.unwrap_or((sheet.frame_width, sheet.frame_height));
-                    let view = self.view();
+                    let view = self.view_for(target);
                     let (sx, sy) = view.to_screen(f64::from(x), f64::from(y));
                     let zoom = view.zoom as f32;
                     // A mirrored frame is read from its other side.
@@ -582,7 +667,7 @@ impl GpuRenderer {
                     };
                     let uv_w = 1.0 / (sheet.columns as f32);
                     let uv_h = 1.0 / (sheet.rows as f32);
-                    let view = self.view();
+                    let view = self.view_for(target);
                     let zoom = view.zoom as f32;
                     let glyph_size = text::glyph_size(f64::from(*size)) as f32 * zoom;
                     let line_height = glyph_size * text::LINE_SPACING as f32;
@@ -643,14 +728,37 @@ impl GpuRenderer {
                     self.shake = (f64::from(x), f64::from(y));
                 }
                 RenderCommand::DrawShape(shape) => {
-                    if let Some(instance) = shape_instance(&shape.through(&self.view()), self.format.is_srgb()) {
+                    if let Some(instance) = shape_instance(&shape.through(&self.view_for(target)), srgb) {
                         let idx = shapes.len() as u32;
                         shapes.push(instance);
                         push_shape(&mut batches, idx);
                     }
                 }
+                &RenderCommand::CreateCanvas { id, width, height } => {
+                    self.create_canvas(id, width, height);
+                }
+                RenderCommand::UnloadCanvas { id } => {
+                    self.canvases.remove(id);
+                    self.spritesheets.remove(id);
+                }
+                &RenderCommand::SetTarget(next) => {
+                    if next != target {
+                        passes.push(Pass { target, clear: clear.take(), batches: std::mem::take(&mut batches) });
+                        target = next;
+                    }
+                }
+                &RenderCommand::ClearCanvas { id, color } => {
+                    // What was drawn before is drawn first, then the canvas is cleared.
+                    passes.push(Pass { target, clear: clear.take(), batches: std::mem::take(&mut batches) });
+                    if target == Some(id) {
+                        clear = Some(rgba_to_color(color, srgb));
+                    } else {
+                        passes.push(Pass { target: Some(id), clear: Some(rgba_to_color(color, srgb)), batches: Vec::new() });
+                    }
+                }
             }
         }
+        passes.push(Pass { target, clear, batches });
 
         self.instance_buffer.upload(&self.device, &self.queue, &instances);
         self.shape_buffer.upload(&self.device, &self.queue, &shapes);
@@ -669,8 +777,14 @@ impl GpuRenderer {
         };
         // Keeps `screen.time` up to date for application shaders.
         self.update_screen_uniform();
+        let time = self.start_instant.elapsed().as_secs_f32();
+        for canvas in self.canvases.values() {
+            let (w, h) = (canvas.size.0 as f32, canvas.size.1 as f32);
+            let uniform = ScreenUniform { resolution: [w, h], scale: [1.0, 1.0], offset: [0.0, 0.0], time, _pad: 0.0 };
+            self.queue.write_buffer(&canvas.uniform, 0, bytemuck::bytes_of(&uniform));
+        }
 
-        let view = output
+        let screen_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
@@ -679,61 +793,80 @@ impl GpuRenderer {
                 label: Some("apica_render_encoder"),
             });
 
-        {
+        let mut screen_cleared = false;
+        for pass in &passes {
+            let (view, screen_group, load) = match pass.target {
+                None => {
+                    // The first pass on the screen clears it.
+                    let load = if screen_cleared { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(self.clear_color) };
+                    screen_cleared = true;
+                    (&screen_view, &self.screen_bind_group, load)
+                }
+                Some(id) => {
+                    let Some(canvas) = self.canvases.get(&id) else {
+                        continue;
+                    };
+                    if pass.batches.is_empty() && pass.clear.is_none() {
+                        continue;
+                    }
+                    (&canvas.view, &canvas.bind_group, pass.clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear))
+                }
+            };
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("apica_main_pass"),
+                label: Some("apica_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-
-            if !batches.is_empty() {
-                rpass.set_bind_group(0, &self.screen_bind_group, &[]);
-
-                // `None`: the shape pipeline is bound.
-                let mut bound_shader = Some(u64::MAX);
-                for batch in batches {
-                    match batch {
-                        Batch::Sprites { shader, sheet, range } => {
-                            let Some(sheet) = self.spritesheets.get(&sheet) else {
-                                continue;
-                            };
-                            if bound_shader != Some(shader) {
-                                // An unknown (unloaded or failed) shader draws with the built-in one.
-                                rpass.set_pipeline(self.pipeline_for(shader));
-                                rpass.set_vertex_buffer(0, self.instance_buffer.buffer.slice(..));
-                                bound_shader = Some(shader);
-                            }
-                            rpass.set_bind_group(1, &sheet.bind_group, &[]);
-                            rpass.draw(0..4, range);
-                        }
-                        Batch::Shapes(range) => {
-                            if bound_shader.is_some() {
-                                rpass.set_pipeline(&self.shape_pipeline);
-                                rpass.set_vertex_buffer(0, self.shape_buffer.buffer.slice(..));
-                                bound_shader = None;
-                            }
-                            rpass.draw(0..4, range);
-                        }
-                    }
-                }
-            }
+            self.draw_batches(&mut rpass, screen_group, &pass.batches);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        drop(view);
+        drop(screen_view);
         self.queue.present(output);
         errors
+    }
+
+    /// Draws `batches` in `rpass`, `screen_group` giving the size of its target.
+    fn draw_batches(&self, rpass: &mut wgpu::RenderPass<'_>, screen_group: &wgpu::BindGroup, batches: &[Batch]) {
+        if batches.is_empty() {
+            return;
+        }
+        rpass.set_bind_group(0, screen_group, &[]);
+        // `None`: the shape pipeline is bound.
+        let mut bound_shader = Some(u64::MAX);
+        for batch in batches {
+            match batch {
+                Batch::Sprites { shader, sheet, range } => {
+                    let Some(sheet) = self.spritesheets.get(sheet) else {
+                        continue;
+                    };
+                    if bound_shader != Some(*shader) {
+                        // An unknown (unloaded or failed) shader draws with the built-in one.
+                        rpass.set_pipeline(self.pipeline_for(*shader));
+                        rpass.set_vertex_buffer(0, self.instance_buffer.buffer.slice(..));
+                        bound_shader = Some(*shader);
+                    }
+                    rpass.set_bind_group(1, &sheet.bind_group, &[]);
+                    rpass.draw(0..4, range.clone());
+                }
+                Batch::Shapes(range) => {
+                    if bound_shader.is_some() {
+                        rpass.set_pipeline(&self.shape_pipeline);
+                        rpass.set_vertex_buffer(0, self.shape_buffer.buffer.slice(..));
+                        bound_shader = None;
+                    }
+                    rpass.draw(0..4, range.clone());
+                }
+            }
+        }
     }
 }
 
@@ -767,7 +900,7 @@ fn push_shape(batches: &mut Vec<Batch>, idx: u32) {
 /// Instance of `shape`, `None` when it covers nothing (empty or not finite).
 /// `srgb_surface`: the surface expects linear colours, which `color` is converted to.
 fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
-    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b, a), points, radius } = *shape;
+    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b, a), points, radius, inner_edges } = *shape;
     let values = [x, y, width, height, angle, outline.unwrap_or(0.0), radius];
     if values.iter().any(|v| !v.is_finite())
         || points.iter().flatten().any(|v| !v.is_finite())
@@ -785,6 +918,7 @@ fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
         ShapeKind::Rectangle => 0.0,
         ShapeKind::Ellipse => 1.0,
         ShapeKind::Triangle => 2.0,
+        ShapeKind::Arc => 3.0,
     };
     let [p0, p1, p2] = points;
     Some(ShapeInstance {
@@ -793,7 +927,7 @@ fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
         params: [kind, f32::from(u8::from(outline.is_some())), outline.unwrap_or(0.0), angle],
         corners_ab: [p0[0], p0[1], p1[0], p1[1]],
         // A rectangle's corners are rounded by at most half its smaller side.
-        corner_c: [p2[0], p2[1], radius.min(width.min(height) / 2.0), 0.0],
+        corner_c: [p2[0], p2[1], radius.min(width.min(height) / 2.0), f32::from(inner_edges)],
     })
 }
 
@@ -923,6 +1057,11 @@ fn surface_channel(c: u8, srgb_surface: bool) -> f32 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// A `ClearCanvas` colour, with its alpha.
+fn rgba_to_color((r, g, b, a): Rgba, srgb_surface: bool) -> wgpu::Color {
+    wgpu::Color { a: f64::from(a) / 255.0, ..rgb_to_color((r, g, b), srgb_surface) }
 }
 
 fn rgb_to_color((r, g, b): (u8, u8, u8), srgb_surface: bool) -> wgpu::Color {

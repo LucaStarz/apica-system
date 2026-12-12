@@ -65,7 +65,11 @@ pub const fn required_rights(bytecode: BuiltinFunctionBytecode) -> VmRights {
         | B::SetWindowTitle
         | B::SetWindowResizable
         | B::SetWindowClearColor
-        | B::SetWindowSize => VmRights::App,
+        | B::SetWindowSize
+        | B::SetFullscreen
+        | B::SetCursorVisible
+        | B::GetClipboardText
+        | B::SetClipboardText => VmRights::App,
 
         _ => VmRights::Mod,
     }

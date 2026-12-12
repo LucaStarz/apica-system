@@ -1,8 +1,11 @@
 pub mod apps;
 pub mod datetime;
 pub mod distribuable;
+pub mod files;
 pub mod headless;
 pub mod paths;
+pub mod polygon;
+pub mod clipboard;
 pub mod random;
 pub mod text;
 pub mod settings;
@@ -13,7 +16,7 @@ use crate::vm::specs::AppSpecs;
 pub use paths::is_valid_app_name;
 #[cfg(feature = "gui")]
 pub use types::RenderCommand;
-pub use types::{Camera, LogLevel, Rgba, Shape, ShapeKind};
+pub use types::{AudioStatus, Camera, GamepadState, LogLevel, Rgba, Shape, ShapeKind};
 
 pub trait Host {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool);
@@ -44,6 +47,18 @@ pub trait Host {
     fn is_mouse_button_released(&self, button: u64) -> bool;
     fn is_mouse_button_just_pressed(&self, button: u64) -> bool;
     fn is_mouse_button_pressed(&self, button: u64) -> bool;
+
+    /// The next character typed during this frame (`APICA::GetCharPressed`), `None`
+    /// when there is none left.
+    fn next_typed_char(&mut self) -> Option<char>;
+    /// Gamepad `pad` (0 for the first one), `None` when it is not connected.
+    fn gamepad(&self, pad: u64) -> Option<&GamepadState>;
+    fn set_fullscreen(&mut self, fullscreen: bool);
+    fn is_fullscreen(&self) -> bool;
+    fn set_cursor_visible(&mut self, visible: bool);
+    /// Text of the clipboard, `None` when it holds none.
+    fn get_clipboard_text(&mut self) -> Option<String>;
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), String>;
 
     /// Generator of the `APICA::Random…` builtins.
     fn rng(&mut self) -> &mut random::Rng;
@@ -137,6 +152,35 @@ pub trait Host {
     fn set_music_volume(&mut self, volume: f64);
     fn set_master_volume(&mut self, volume: f64);
     fn get_master_volume(&self) -> f64;
+    /// Stops every play of a sound; `false` if the application does not own `id`.
+    fn stop_sound(&mut self, id: u64) -> bool;
+    /// Speed of the next plays of a sound (1 unchanged); `false` if the application
+    /// does not own `id`.
+    fn set_sound_pitch(&mut self, id: u64, pitch: f64) -> bool;
+    /// Moves the music to `seconds` from its start.
+    fn seek_music(&mut self, seconds: f64);
+    fn audio_status(&self) -> &AudioStatus;
+
+    // Canvases: images the application draws on, then draws. `Err` holds the reason
+    // of a failure.
+
+    fn create_canvas(&mut self, width: u32, height: u32) -> Result<u64, String>;
+    fn unload_canvas(&mut self, id: u64);
+    /// Sends the next draws to the canvas `id`, until `end_canvas` or the next frame.
+    fn begin_canvas(&mut self, id: u64) -> Result<(), String>;
+    fn end_canvas(&mut self);
+    fn clear_canvas(&mut self, id: u64, color: Rgba) -> Result<(), String>;
+    /// Draws the canvas `id` at `position`, stretched to `size` (its own size when
+    /// `None`), turned by `angle` radians, mirrored, its colour multiplied by `tint`.
+    fn draw_canvas(
+        &mut self,
+        id: u64,
+        position: (f64, f64),
+        size: Option<(f64, f64)>,
+        angle: f64,
+        flip: (bool, bool),
+        tint: Rgba,
+    ) -> Result<(), String>;
 
     /// Reads the given WGSL stages from the application directory; `Err` holds the
     /// reason the shader cannot be loaded.
@@ -149,4 +193,24 @@ pub trait Host {
     /// Selects the shader used by the next draws (`0` = built-in); `false` if the
     /// current application does not own `id`.
     fn use_shader(&mut self, id: u64) -> bool;
+
+    // Files of the application, in its directory. `Err` holds the reason of a failure.
+
+    /// Opens `path` in `mode` (a member of `APICA::FileMode`).
+    fn open_file(&mut self, path: &str, mode: u64) -> Result<u64, String>;
+    /// `false` if the application has no open file `id`.
+    fn close_file(&mut self, id: u64) -> bool;
+    /// The rest of the file `id`.
+    fn read_file(&mut self, id: u64) -> Result<String, String>;
+    /// The next line of the file `id`, `None` at its end.
+    fn read_line(&mut self, id: u64) -> Result<Option<String>, String>;
+    fn write_file(&mut self, id: u64, text: &str) -> Result<(), String>;
+    fn file_exists(&self, path: &str) -> Result<bool, String>;
+    /// Deletes a file or an empty directory.
+    fn delete_file(&mut self, path: &str) -> Result<(), String>;
+    /// Entries of a directory (`""` for the application directory), sorted;
+    /// directories end with `/`.
+    fn list_files(&self, directory: &str) -> Result<Vec<String>, String>;
+    /// Creates a directory and its missing parents.
+    fn create_directory(&mut self, path: &str) -> Result<(), String>;
 }

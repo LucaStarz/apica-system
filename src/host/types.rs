@@ -39,7 +39,7 @@ pub struct KeyState {
 
 impl KeyState {
     /// Records a press (`true`) or release event of the key or button.
-    #[cfg(feature = "gui")]
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn update(&mut self, is_pressed: bool) {
         if is_pressed {
             self.just_pressed |= !self.pressed;
@@ -68,6 +68,9 @@ pub enum ShapeKind {
     Ellipse,
     /// The triangle of `Shape::points`.
     Triangle,
+    /// A ring of radius `points[1][0]` and width `outline`, centred in the box, from
+    /// the angle `points[0][0]` to `points[0][1]` (radians, clockwise on the screen).
+    Arc,
 }
 
 /// A coloured shape: the rectangle (with corners rounded by `radius`) or the ellipse
@@ -88,6 +91,10 @@ pub struct Shape {
     pub points: [[f32; 2]; 3],
     /// Radius of the corners of a rectangle (at most half its smaller side when drawn).
     pub radius: f32,
+    /// Edges of a triangle drawn without anti-aliasing, as bits (1: from the first
+    /// corner to the second, 2: second to third, 4: third to first): the edges inside a
+    /// polygon, shared by two of its triangles.
+    pub inner_edges: u8,
 }
 
 /// Space left around a triangle in its box, so that its anti-aliased edges are not cut.
@@ -96,7 +103,19 @@ const TRIANGLE_MARGIN: f32 = 1.0;
 impl Shape {
     /// Axis-aligned shape filling the box at `(x, y)`.
     pub const fn boxed(kind: ShapeKind, x: f32, y: f32, width: f32, height: f32, color: Rgba) -> Self {
-        Self { kind, x, y, width, height, angle: 0.0, outline: None, color, points: [[0.0; 2]; 3], radius: 0.0 }
+        Self {
+            kind,
+            x,
+            y,
+            width,
+            height,
+            angle: 0.0,
+            outline: None,
+            color,
+            points: [[0.0; 2]; 3],
+            radius: 0.0,
+            inner_edges: 0,
+        }
     }
 
     /// Rectangle at `(x, y)` whose corners are rounded by `radius`.
@@ -121,6 +140,22 @@ impl Shape {
         }
     }
 
+    /// A triangle of a polygon, whose `inner_edges` are shared with other triangles.
+    pub fn polygon_part(corners: [[f32; 2]; 3], inner_edges: u8, color: Rgba) -> Self {
+        Self { inner_edges, ..Self::triangle(corners, color) }
+    }
+
+    /// Ring of radius `radius` and width `thickness` around `(cx, cy)`, from
+    /// `start` to `end` radians (clockwise on the screen). A sector is the arc of
+    /// half its radius, as wide as its radius.
+    pub fn arc(cx: f32, cy: f32, radius: f32, start: f32, end: f32, thickness: f32, color: Rgba) -> Self {
+        let outer = radius + thickness / 2.0 + TRIANGLE_MARGIN;
+        let mut shape = Self::boxed(ShapeKind::Arc, cx - outer, cy - outer, 2.0 * outer, 2.0 * outer, color);
+        shape.outline = Some(thickness);
+        shape.points = [[start, end], [radius, 0.0], [0.0, 0.0]];
+        shape
+    }
+
     /// Whether the shape covers no area (a flat triangle), drawn as nothing.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn is_flat(&self) -> bool {
@@ -140,7 +175,12 @@ impl Shape {
             width: self.width * zoom,
             height: self.height * zoom,
             outline: self.outline.map(|t| t * zoom),
-            points: self.points.map(|[px, py]| [px * zoom, py * zoom]),
+            // The angles of an arc do not change, its radius does.
+            points: if self.kind == ShapeKind::Arc {
+                [self.points[0], [self.points[1][0] * zoom, 0.0], [0.0, 0.0]]
+            } else {
+                self.points.map(|[px, py]| [px * zoom, py * zoom])
+            },
             radius: self.radius * zoom,
             ..self
         }
@@ -266,18 +306,34 @@ pub enum RenderCommand {
     /// Moves everything drawn from now on by `(x, y)` logical pixels on the screen
     /// (`APICA::ShakeCamera`), until the next `SetShake`.
     SetShake { x: f32, y: f32 },
+    /// A transparent image of `width` x `height` pixels that the application draws on
+    /// (`APICA::CreateCanvas`), drawn like a one-frame spritesheet of the same id.
+    CreateCanvas { id: u64, width: u32, height: u32 },
+    UnloadCanvas { id: u64 },
+    /// Where the following draws go: a canvas, or the screen (`None`). Every frame
+    /// starts on the screen.
+    SetTarget(Option<u64>),
+    /// Fills the canvas with `color` (`APICA::ClearCanvas`).
+    ClearCanvas { id: u64, color: Rgba },
 }
 
 impl RenderCommand {
     /// Commands that change the renderer's state (GPU resources, clear colour,
     /// active shader), as opposed to drawing: they must survive an application switch.
     pub const fn is_state_command(&self) -> bool {
-        !matches!(self, Self::DrawSprite2D { .. } | Self::DisplayText { .. } | Self::DrawShape(_))
+        !matches!(
+            self,
+            Self::DrawSprite2D { .. }
+                | Self::DisplayText { .. }
+                | Self::DrawShape(_)
+                | Self::SetTarget(_)
+                | Self::ClearCanvas { .. }
+        )
     }
 }
 
 /// Host-side state owned by one application, kept aside while it is paused.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AppHostState {
     pub spritesheets: HashMap<u64, SpritesheetMeta>,
     pub fonts: HashSet<u64>,
@@ -293,6 +349,14 @@ pub struct AppHostState {
     pub sounds: HashSet<u64>,
     /// Volume of every sound of the application (`APICA::SetMasterVolume`).
     pub master_volume: f64,
+    /// Files the application opened.
+    pub files: crate::host::files::AppFiles,
+    /// Icon of the application (its `icon` spec), which it cannot change.
+    pub icon: Option<String>,
+    /// Canvases created by the application, with their size.
+    pub canvases: HashMap<u64, (u32, u32)>,
+    pub fullscreen: bool,
+    pub cursor_visible: bool,
 }
 
 impl Default for AppHostState {
@@ -308,6 +372,11 @@ impl Default for AppHostState {
             camera: Camera::IDENTITY,
             sounds: HashSet::new(),
             master_volume: 1.0,
+            files: crate::host::files::AppFiles::default(),
+            icon: None,
+            canvases: HashMap::new(),
+            fullscreen: false,
+            cursor_visible: true,
         }
     }
 }
@@ -321,6 +390,12 @@ pub enum AudioCommand {
     UnloadSound { id: u64 },
     /// Plays the sound once, over the other sounds.
     PlaySound { id: u64, volume: f32 },
+    /// Stops every play of the sound.
+    StopSound { id: u64 },
+    /// Speed of the next plays of the sound (1 unchanged, 2 an octave higher).
+    SetSoundPitch { id: u64, pitch: f32 },
+    /// Moves the music to `seconds` from its start.
+    SeekMusic(f32),
     /// Plays the sound as the music, replacing the previous one.
     PlayMusic { id: u64, looping: bool, volume: f32 },
     StopMusic,
@@ -341,4 +416,27 @@ pub struct SpritesheetMeta {
     pub columns: u64,
     pub rows: u64,
     pub frames: u64,
+}
+/// What the audio of the current application is doing, as `IsMusicPlaying`,
+/// `GetMusicPosition` and `IsSoundPlaying` see it. The windowed system refreshes it
+/// after each frame; without audio output it follows the commands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioStatus {
+    /// Whether a music is loaded (playing or paused).
+    pub has_music: bool,
+    pub music_playing: bool,
+    /// Seconds from the start of the music.
+    pub music_position: f64,
+    /// Sounds being played.
+    pub playing_sounds: HashSet<u64>,
+}
+
+/// Buttons and axes of a gamepad (`APICA::IsGamepadButtonPressed`…).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GamepadState {
+    pub connected: bool,
+    /// Members of `APICA::GamepadButton`.
+    pub buttons: HashMap<u64, KeyState>,
+    /// Members of `APICA::GamepadAxis`, from -1 to 1 (0 to 1 for triggers).
+    pub axes: HashMap<u64, f64>,
 }

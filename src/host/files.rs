@@ -1,0 +1,270 @@
+//! Files of an application (`APICA::OpenFile`…), confined to its directory: the one
+//! holding its `.apb`.
+
+use apica_common::constants::file_mode::ApicaFileMode;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+/// Most files an application can keep open at once.
+pub const MAX_OPEN_FILES: usize = 64;
+
+/// A file opened by `APICA::OpenFile`.
+#[derive(Debug)]
+pub struct OpenFile {
+    /// Reads go through the buffer; writes go straight to the file, after the
+    /// buffer is dropped (see [`OpenFile::write`]).
+    reader: BufReader<File>,
+    mode: ApicaFileMode,
+    /// The path the application gave, for messages.
+    path: String,
+}
+
+impl OpenFile {
+    /// The rest of the file, from the current position.
+    pub fn read_to_end(&mut self) -> Result<String, String> {
+        self.check_readable()?;
+        let mut text = String::new();
+        self.reader
+            .read_to_string(&mut text)
+            .map_err(|e| format!("Failed to read `{}`: {}", self.path, io_reason(&e)))?;
+        Ok(text)
+    }
+
+    /// The next line without its line break; `None` at the end of the file.
+    pub fn read_line(&mut self) -> Result<Option<String>, String> {
+        self.check_readable()?;
+        let mut line = String::new();
+        let read = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed to read `{}`: {}", self.path, io_reason(&e)))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        Ok(Some(line))
+    }
+
+    pub fn write(&mut self, text: &str) -> Result<(), String> {
+        if !self.mode.can_write() {
+            return Err(format!("`{}` was opened with `APICA::FileMode.Read`: it cannot be written", self.path));
+        }
+        let error = |e: std::io::Error| format!("Failed to write `{}`: {}", self.path, io_reason(&e));
+        // Seeking to the current position drops what the buffer read ahead, so the
+        // text goes where the application stands.
+        let position = self.reader.stream_position().map_err(error)?;
+        self.reader.seek(SeekFrom::Start(position)).map_err(error)?;
+        self.reader.get_mut().write_all(text.as_bytes()).map_err(error)
+    }
+
+    fn check_readable(&self) -> Result<(), String> {
+        if self.mode.can_read() {
+            Ok(())
+        } else {
+            Err(format!("`{}` was opened with `APICA::FileMode.{:?}`: it cannot be read", self.path, self.mode))
+        }
+    }
+}
+
+/// The message of `error`, without the OS error code.
+fn io_reason(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
+        std::io::ErrorKind::AlreadyExists => "it already exists".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::InvalidData => "it is not UTF-8 text".to_string(),
+        std::io::ErrorKind::DirectoryNotEmpty => "the directory is not empty".to_string(),
+        _ => error.to_string(),
+    }
+}
+
+/// The files of the current application.
+#[derive(Debug, Default)]
+pub struct AppFiles {
+    pub open: HashMap<u64, OpenFile>,
+}
+
+/// Where `path`, relative to the application directory `root`, leads; `Err` when it
+/// could leave `root`. An empty path is `root` itself when `allow_root` is set.
+pub fn resolve(root: &Path, path: &str, allow_root: bool) -> Result<PathBuf, String> {
+    let root = if root.as_os_str().is_empty() { Path::new(".") } else { root };
+    if path.is_empty() && allow_root {
+        return Ok(root.to_path_buf());
+    }
+    let well_formed = !path.is_empty()
+        && !path.contains(['\\', ':', '\0'])
+        && Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !well_formed {
+        return Err(format!(
+            "Invalid path `{path}`: expected a path relative to the application directory, \
+             with `/` between its parts and no `..`"
+        ));
+    }
+    let full = root.join(path);
+    // Links may lead out of the directory: the deepest part that exists must stay in it.
+    let root_real = root
+        .canonicalize()
+        .map_err(|e| format!("The application directory cannot be used: {}", io_reason(&e)))?;
+    let mut existing = full.as_path();
+    while fs::symlink_metadata(existing).is_err() {
+        existing = existing.parent().unwrap_or(root);
+    }
+    let inside = existing.canonicalize().is_ok_and(|real| real.starts_with(&root_real));
+    if !inside {
+        return Err(format!("Invalid path `{path}`: it leads out of the application directory"));
+    }
+    Ok(full)
+}
+
+/// Whether `full` is a file of the application the application may not change: a
+/// bytecode (`.apb`), a distribuable (`.apd`) or its icon.
+pub fn is_protected(root: &Path, full: &Path, icon: Option<&str>) -> bool {
+    let extension = full.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    if matches!(extension.as_deref(), Some("apb" | "apd")) {
+        return true;
+    }
+    // Compared part by part and without case, like the file systems that ignore it.
+    let parts = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    icon.is_some_and(|icon| parts(&root.join(icon)) == parts(full))
+}
+
+/// Opens `full` (the path `path` of the application) in `mode`.
+pub fn open(full: &Path, path: &str, mode: ApicaFileMode) -> Result<OpenFile, String> {
+    if full.is_dir() {
+        return Err(format!("`{path}` is a directory"));
+    }
+    if mode.can_write()
+        && let Some(parent) = full.parent()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create the directory of `{path}`: {}", io_reason(&e)))?;
+    }
+    let mut options = OpenOptions::new();
+    match mode {
+        ApicaFileMode::Read => options.read(true),
+        ApicaFileMode::Overwrite => options.write(true).create(true).truncate(true),
+        ApicaFileMode::Append => options.append(true).create(true),
+        ApicaFileMode::CreateNew => options.write(true).create_new(true),
+        ApicaFileMode::ReadWrite => options.read(true).write(true).create(true).truncate(false),
+    };
+    let file = options.open(full).map_err(|e| format!("Failed to open `{path}`: {}", io_reason(&e)))?;
+    Ok(OpenFile { reader: BufReader::new(file), mode, path: path.to_string() })
+}
+
+/// Deletes the file or the empty directory `full`.
+pub fn delete(full: &Path, path: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(full).map_err(|e| format!("Failed to delete `{path}`: {}", io_reason(&e)))?;
+    let result = if metadata.is_dir() { fs::remove_dir(full) } else { fs::remove_file(full) };
+    result.map_err(|e| format!("Failed to delete `{path}`: {}", io_reason(&e)))
+}
+
+/// Names of the entries of the directory `full`, sorted; directories end with `/`.
+pub fn list(full: &Path, path: &str) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(full).map_err(|e| format!("Failed to list `{path}`: {}", io_reason(&e)))?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let mut name = entry.file_name().into_string().ok()?;
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                name.push('/');
+            }
+            Some(name)
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("apica-files-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn paths_stay_in_the_application_directory() {
+        let root = temp_root("paths");
+        assert_eq!(resolve(&root, "save/a.txt", false).unwrap(), root.join("save/a.txt"));
+        assert!(resolve(&root, "./a.txt", false).is_ok());
+        assert_eq!(resolve(&root, "", true).unwrap(), root);
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "C:/x", "a\\b", "a/..", "a\0b"] {
+            assert!(resolve(&root, bad, false).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            let outside = temp_root("paths-outside");
+            std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+            assert!(resolve(&root, "escape/a.txt", false).is_err());
+            std::os::unix::fs::symlink(outside.join("missing"), root.join("dangling")).unwrap();
+            assert!(resolve(&root, "dangling", false).is_err());
+            fs::remove_dir_all(outside).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_files() {
+        let root = Path::new("/apps/GAME");
+        assert!(is_protected(root, &root.join("GAME.apb"), None));
+        assert!(is_protected(root, &root.join("old/OTHER.APD"), None));
+        assert!(is_protected(root, &root.join("assets/Icon.png"), Some("assets/icon.png")));
+        assert!(is_protected(root, &root.join("./assets/icon.png"), Some("assets//icon.png")));
+        assert!(!is_protected(root, &root.join("assets/hero.png"), Some("assets/icon.png")));
+        assert!(!is_protected(root, &root.join("save.txt"), None));
+    }
+
+    #[test]
+    fn reading_and_writing() {
+        let root = temp_root("rw");
+        let path = root.join("dir/notes.txt");
+        let mut file = open(&path, "dir/notes.txt", ApicaFileMode::Overwrite).unwrap();
+        file.write("one\r\ntwo\n").unwrap();
+        assert!(file.read_line().is_err(), "an overwritten file is not read");
+        drop(file);
+
+        let mut file = open(&path, "dir/notes.txt", ApicaFileMode::Append).unwrap();
+        file.write("three").unwrap();
+        drop(file);
+
+        let mut file = open(&path, "dir/notes.txt", ApicaFileMode::Read).unwrap();
+        assert_eq!(file.read_line().unwrap().as_deref(), Some("one"));
+        assert_eq!(file.read_to_end().unwrap(), "two\nthree");
+        assert_eq!(file.read_line().unwrap(), None);
+        assert!(file.write("x").is_err());
+
+        // Reading and writing the same file: writes go where the reading stopped.
+        let mut file = open(&path, "dir/notes.txt", ApicaFileMode::ReadWrite).unwrap();
+        assert_eq!(file.read_line().unwrap().as_deref(), Some("one"));
+        file.write("TWO\n").unwrap();
+        assert_eq!(file.read_to_end().unwrap(), "three");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\r\nTWO\nthree");
+
+        assert!(open(&path, "dir/notes.txt", ApicaFileMode::CreateNew).unwrap_err().contains("already exists"));
+        assert!(open(&root.join("missing.txt"), "missing.txt", ApicaFileMode::Read).unwrap_err().contains("no such file"));
+        assert!(open(&root.join("dir"), "dir", ApicaFileMode::Read).unwrap_err().contains("is a directory"));
+
+        assert_eq!(list(&root, "").unwrap(), vec!["dir/"]);
+        assert_eq!(list(&root.join("dir"), "dir").unwrap(), vec!["notes.txt"]);
+        assert!(delete(&root.join("dir"), "dir").unwrap_err().contains("not empty"));
+        delete(&path, "dir/notes.txt").unwrap();
+        delete(&root.join("dir"), "dir").unwrap();
+        assert!(list(&root, "").unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -2,6 +2,8 @@ use crate::graphics::keymap::{
     PIXELS_PER_WHEEL_LINE, map_winit_keycode, map_winit_mouse_button, window_to_logical,
 };
 use crate::graphics::audio::AudioPlayer;
+use crate::graphics::gamepad::GamepadInput;
+use crate::host::clipboard::SystemClipboard;
 use crate::graphics::renderer::GpuRenderer;
 use crate::host::{Host, LogLevel};
 use crate::runtime::SystemRuntime;
@@ -12,7 +14,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 pub struct ApicaWindowApp {
     runtime: SystemRuntime,
@@ -20,6 +22,8 @@ pub struct ApicaWindowApp {
     renderer: Option<GpuRenderer>,
     /// Created with the window.
     audio: Option<AudioPlayer>,
+    /// Created with the window; `None` when gamepads cannot be read.
+    gamepads: Option<GamepadInput>,
     modifiers: ModifiersState,
     /// Last cursor position in physical window pixels, converted again when the
     /// window or the logical size changes.
@@ -27,6 +31,8 @@ pub struct ApicaWindowApp {
     last_frame_instant: Instant,
     applied_title: String,
     applied_size: (u32, u32),
+    applied_fullscreen: bool,
+    applied_cursor_visible: bool,
     /// Set when the window or the GPU renderer could not be created.
     startup_error: Option<String>,
 }
@@ -40,11 +46,14 @@ impl ApicaWindowApp {
             window: None,
             renderer: None,
             audio: None,
+            gamepads: None,
             modifiers: ModifiersState::empty(),
             cursor_position: (0.0, 0.0),
             last_frame_instant: Instant::now(),
             applied_title,
             applied_size,
+            applied_fullscreen: false,
+            applied_cursor_visible: true,
             startup_error: None,
         }
     }
@@ -80,6 +89,25 @@ impl ApicaWindowApp {
             self.applied_size = (w, h);
         }
         window.set_resizable(self.runtime.host.resizable);
+        let host = &self.runtime.host;
+        if host.fullscreen != self.applied_fullscreen {
+            window.set_fullscreen(host.fullscreen.then_some(Fullscreen::Borderless(None)));
+            self.applied_fullscreen = host.fullscreen;
+        }
+        if host.cursor_visible != self.applied_cursor_visible {
+            window.set_cursor_visible(host.cursor_visible);
+            self.applied_cursor_visible = host.cursor_visible;
+        }
+    }
+
+    /// Gives the host what the user changed in the window: leaving the full screen.
+    fn sync_from_window(&mut self) {
+        let Some(window) = &self.window else { return };
+        let fullscreen = window.fullscreen().is_some();
+        if fullscreen != self.applied_fullscreen {
+            self.runtime.host.fullscreen = fullscreen;
+            self.applied_fullscreen = fullscreen;
+        }
     }
 }
 
@@ -116,6 +144,14 @@ impl ApplicationHandler for ApicaWindowApp {
             eprintln!("\x1b[33m{err}\x1b[0m");
         }
         self.audio = Some(audio);
+        match GamepadInput::new(&mut self.runtime.host) {
+            Ok(gamepads) => self.gamepads = Some(gamepads),
+            // The applications run without gamepads.
+            Err(err) => eprintln!("\x1b[33m{err}\x1b[0m"),
+        }
+        if let Some(clipboard) = SystemClipboard::open() {
+            self.runtime.host.clipboard = Box::new(clipboard);
+        }
         self.last_frame_instant = Instant::now();
         win.request_redraw();
         self.window = Some(win);
@@ -165,23 +201,24 @@ impl ApplicationHandler for ApicaWindowApp {
                 self.modifiers = new_mods.state();
             }
             WindowEvent::KeyboardInput {
-                event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(code),
-                    state,
-                    ..
-                },
+                event: KeyEvent { physical_key, state, text, .. },
                 ..
             } => {
                 let is_pressed = state == ElementState::Pressed;
-
-                if is_pressed && code == KeyCode::Escape && self.modifiers.control_key() {
-                    self.runtime.host.quit_requested = true;
-                    return;
+                if let PhysicalKey::Code(code) = physical_key {
+                    if is_pressed && code == KeyCode::Escape && self.modifiers.control_key() {
+                        self.runtime.host.quit_requested = true;
+                        return;
+                    }
+                    if let Some(apica_key) = map_winit_keycode(code) {
+                        self.runtime.host.push_key_event(apica_key, is_pressed);
+                    }
                 }
-
-                if let Some(apica_key) = map_winit_keycode(code) {
-                    self.runtime.host.push_key_event(apica_key, is_pressed);
+                // What the key types, after the layout and dead keys (`APICA::GetCharPressed`).
+                if is_pressed && let Some(text) = text {
+                    for c in text.chars() {
+                        self.runtime.host.push_typed_char(c);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -192,6 +229,10 @@ impl ApplicationHandler for ApicaWindowApp {
                 self.last_frame_instant = now;
 
                 self.update_mouse_position();
+                self.sync_from_window();
+                if let Some(gamepads) = &mut self.gamepads {
+                    gamepads.poll(&mut self.runtime.host);
+                }
                 match self.runtime.step_frame() {
                     Ok(true) => {
                         self.sync_window_props();
@@ -203,6 +244,10 @@ impl ApplicationHandler for ApicaWindowApp {
                         let audio_commands = self.runtime.host.take_audio_commands();
                         if let Some(audio) = &mut self.audio {
                             errors.extend(audio.apply(audio_commands));
+                            // Without output, the status follows the commands.
+                            if audio.has_output() {
+                                self.runtime.host.audio_status = audio.status();
+                            }
                         }
                         for err in errors {
                             // Without a log file, the error would be lost.

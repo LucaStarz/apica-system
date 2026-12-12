@@ -10,7 +10,7 @@ use crate::host::types::LogLevel;
 use crate::vm::machine::VirtualMachine;
 use crate::vm::rights::VmRights;
 use apica_common::bytecodes::EntrypointBytecode;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -37,8 +37,15 @@ fn run(path: &Path) -> Result<(), String> {
     let mut host = HeadlessHost::new();
     let abort_flag = Arc::new(AtomicBool::new(false));
 
+    // Like an installed application, the script works in the directory of its `.apb`.
+    host.current_app_dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+
     let mut vm = VirtualMachine::load(bytecode, VmRights::Menu, &mut host, abort_flag)
         .map_err(|e| format!("Failed to load VM:\n{e:?}"))?;
+    host.app_icon = vm.specs.icon.clone();
 
     vm.run_entrypoint(EntrypointBytecode::Init, &mut host)
         .map_err(|e| format!("Unhandled exception in `init`:\n{e:?}"))?;

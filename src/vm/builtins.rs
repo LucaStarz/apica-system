@@ -604,11 +604,8 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
         B::SetWindowClearColor => {
-            let channel = |i: usize| -> Result<u8, Signal> {
-                let v = extract_u64(arg(args, i, "SetWindowClearColor")?, "SetWindowClearColor")?;
-                Ok(v.min(u64::from(u8::MAX)) as u8)
-            };
-            let (r, g, b) = (channel(0)?, channel(1)?, channel(2)?);
+            // The window is opaque: the alpha of the colour is ignored.
+            let (r, g, b, _) = extract_color(arg(args, 0, "SetWindowClearColor")?, "SetWindowClearColor")?;
             host.set_window_clear_color(r, g, b);
             Ok(Element::init(Value::Null))
         }
@@ -1332,7 +1329,400 @@ pub fn eval_builtin_function(
                 collision_args(args, &[(0, 4)], ["px", "py", "cx", "cy", "radius"], "IsPointInCircle")?;
             bool_value((px - cx).hypot(py - cy) <= r)
         }
+
+        B::HexColor => {
+            let (r, g, b, a) = extract_color(arg(args, 0, "HexColor")?, "HexColor")?;
+            argb_value((r, g, b, a))
+        }
+
+        B::OpenFile => {
+            let path = extract_str(arg(args, 0, "OpenFile")?, "OpenFile")?;
+            let mode = extract_u64(arg(args, 1, "OpenFile")?, "OpenFile")?;
+            uint_value(host.open_file(path, mode).map_err(|reason| file_error(reason, "OpenFile"))?)
+        }
+        B::CloseFile => {
+            let id = extract_u64(arg(args, 0, "CloseFile")?, "CloseFile")?;
+            if !host.close_file(id) {
+                return Err(file_error(format!("Unknown file `{id}`: open it with `APICA::OpenFile`"), "CloseFile"));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::ReadFile => {
+            let id = extract_u64(arg(args, 0, "ReadFile")?, "ReadFile")?;
+            let text = host.read_file(id).map_err(|reason| file_error(reason, "ReadFile"))?;
+            Ok(Element::init(Value::string(text)))
+        }
+        B::ReadLine => {
+            let id = extract_u64(arg(args, 0, "ReadLine")?, "ReadLine")?;
+            let line = host.read_line(id).map_err(|reason| file_error(reason, "ReadLine"))?;
+            Ok(Element::init(Value::String(line.map(Into::into))))
+        }
+        B::WriteFile | B::WriteLine => {
+            let name = if bytecode == B::WriteFile { "WriteFile" } else { "WriteLine" };
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let result = if bytecode == B::WriteLine {
+                host.write_file(id, &format!("{text}\n"))
+            } else {
+                host.write_file(id, text)
+            };
+            result.map_err(|reason| file_error(reason, name))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::FileExists => {
+            let path = extract_str(arg(args, 0, "FileExists")?, "FileExists")?;
+            bool_value(host.file_exists(path).map_err(|reason| file_error(reason, "FileExists"))?)
+        }
+        B::DeleteFile => {
+            let path = extract_str(arg(args, 0, "DeleteFile")?, "DeleteFile")?;
+            host.delete_file(path).map_err(|reason| file_error(reason, "DeleteFile"))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::ListFiles => {
+            let directory = extract_str(arg(args, 0, "ListFiles")?, "ListFiles")?;
+            let names = host.list_files(directory).map_err(|reason| file_error(reason, "ListFiles"))?;
+            Ok(Element::init(string_list(names.into_iter().map(Value::string).collect())))
+        }
+        B::CreateDirectory => {
+            let path = extract_str(arg(args, 0, "CreateDirectory")?, "CreateDirectory")?;
+            host.create_directory(path).map_err(|reason| file_error(reason, "CreateDirectory"))?;
+            Ok(Element::init(Value::Null))
+        }
+
+        B::GetCharPressed => Ok(Element::init(Value::Character(host.next_typed_char().map(u32::from)))),
+        B::IsGamepadConnected => {
+            let pad = extract_u64(arg(args, 0, "IsGamepadConnected")?, "IsGamepadConnected")?;
+            bool_value(host.gamepad(pad).is_some())
+        }
+        B::IsGamepadButtonPressed
+        | B::IsGamepadButtonJustPressed
+        | B::IsGamepadButtonJustReleased
+        | B::IsGamepadButtonReleased => {
+            let name = match bytecode {
+                B::IsGamepadButtonPressed => "IsGamepadButtonPressed",
+                B::IsGamepadButtonJustPressed => "IsGamepadButtonJustPressed",
+                B::IsGamepadButtonJustReleased => "IsGamepadButtonJustReleased",
+                _ => "IsGamepadButtonReleased",
+            };
+            let (pad, button) = gamepad_args(args, name, false)?;
+            let state = host.gamepad(pad).and_then(|p| p.buttons.get(&button)).copied().unwrap_or_default();
+            bool_value(match bytecode {
+                B::IsGamepadButtonPressed => state.pressed,
+                B::IsGamepadButtonJustPressed => state.just_pressed,
+                B::IsGamepadButtonJustReleased => state.just_released,
+                _ => !state.pressed,
+            })
+        }
+        B::GetGamepadAxis => {
+            let (pad, axis) = gamepad_args(args, "GetGamepadAxis", true)?;
+            float_value(host.gamepad(pad).and_then(|p| p.axes.get(&axis)).copied().unwrap_or(0.0))
+        }
+        B::SetFullscreen => {
+            host.set_fullscreen(extract_bool(arg(args, 0, "SetFullscreen")?, "SetFullscreen")?);
+            Ok(Element::init(Value::Null))
+        }
+        B::IsFullscreen => bool_value(host.is_fullscreen()),
+        B::SetCursorVisible => {
+            host.set_cursor_visible(extract_bool(arg(args, 0, "SetCursorVisible")?, "SetCursorVisible")?);
+            Ok(Element::init(Value::Null))
+        }
+        B::GetClipboardText => Ok(Element::init(Value::String(host.get_clipboard_text().map(Into::into)))),
+        B::SetClipboardText => {
+            let text = extract_str(arg(args, 0, "SetClipboardText")?, "SetClipboardText")?;
+            // The desktop may refuse: the application goes on without the clipboard.
+            if let Err(reason) = host.set_clipboard_text(text) {
+                host.log(LogLevel::Warning, &format!("{reason} in `APICA::SetClipboardText`"), true);
+            }
+            Ok(Element::init(Value::Null))
+        }
+
+        B::StopSound | B::SetSoundPitch => {
+            let name = if bytecode == B::StopSound { "StopSound" } else { "SetSoundPitch" };
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let known = if bytecode == B::StopSound {
+                host.stop_sound(id)
+            } else {
+                let pitch = extract_f64(arg(args, 1, name)?, name)?;
+                if !(pitch > 0.0 && pitch <= MAX_PITCH) {
+                    return Err(Signal::error(
+                        errors::ARGUMENT_ERROR,
+                        format!("Invalid pitch `{pitch}` in `APICA::SetSoundPitch`: expected above 0, at most {MAX_PITCH}"),
+                    ));
+                }
+                host.set_sound_pitch(id, pitch)
+            };
+            if !known {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Unknown sound `{id}` in `APICA::{name}`: load it with `APICA::LoadSound`"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::IsSoundPlaying => {
+            let id = extract_u64(arg(args, 0, "IsSoundPlaying")?, "IsSoundPlaying")?;
+            bool_value(host.audio_status().playing_sounds.contains(&id))
+        }
+        B::IsMusicPlaying => bool_value(host.audio_status().music_playing),
+        B::GetMusicPosition => float_value(host.audio_status().music_position),
+        B::SeekMusic => {
+            let [seconds] = shape_lengths(args, 0, 0, ["seconds"], "SeekMusic")?;
+            if !seconds.is_finite() {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid seconds `{seconds}` in `APICA::SeekMusic`: expected a finite number"),
+                ));
+            }
+            host.seek_music(seconds);
+            Ok(Element::init(Value::Null))
+        }
+
+        B::GetColorRed | B::GetColorGreen | B::GetColorBlue | B::GetColorAlpha => {
+            let name = match bytecode {
+                B::GetColorRed => "GetColorRed",
+                B::GetColorGreen => "GetColorGreen",
+                B::GetColorBlue => "GetColorBlue",
+                _ => "GetColorAlpha",
+            };
+            let (r, g, b, a) = extract_color(arg(args, 0, name)?, name)?;
+            uint_value(u64::from(match bytecode {
+                B::GetColorRed => r,
+                B::GetColorGreen => g,
+                B::GetColorBlue => b,
+                _ => a,
+            }))
+        }
+        B::LightenColor => mix_towards(args, 255.0, "LightenColor"),
+        B::DarkenColor => mix_towards(args, 0.0, "DarkenColor"),
+        B::InvertColor => {
+            let (r, g, b, a) = extract_color(arg(args, 0, "InvertColor")?, "InvertColor")?;
+            argb_value((255 - r, 255 - g, 255 - b, a))
+        }
+
+        B::DrawPixelAt => {
+            let ([x, y], color) = shape_args(args, 2, ["x", "y"], "DrawPixelAt")?;
+            host.draw_shape(Shape::boxed(ShapeKind::Rectangle, x, y, 1.0, 1.0, color));
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawPolygonAt => {
+            let points = polygon_points(arg(args, 0, "DrawPolygonAt")?, "DrawPolygonAt")?;
+            let color = extract_color(arg(args, 1, "DrawPolygonAt")?, "DrawPolygonAt")?;
+            let parts = crate::host::polygon::triangulate(&points).map_err(|reason| {
+                Signal::error(errors::ARGUMENT_ERROR, format!("Invalid polygon in `APICA::DrawPolygonAt`: {reason}"))
+            })?;
+            for (corners, inner_edges) in parts {
+                host.draw_shape(Shape::polygon_part(corners, inner_edges, color));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawPolygonOutlineAt => {
+            let name = "DrawPolygonOutlineAt";
+            let points = polygon_points(arg(args, 0, name)?, name)?;
+            let [thickness] = shape_lengths(args, 1, 0, ["thickness"], name)?;
+            let color = extract_color(arg(args, 2, name)?, name)?;
+            if points.len() > crate::host::polygon::MAX_POLYGON_POINTS {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid polygon in `APICA::{name}`: too many corners ({}, at most {})", points.len(), crate::host::polygon::MAX_POLYGON_POINTS),
+                ));
+            }
+            let t = thickness as f32;
+            for (i, &[x1, y1]) in points.iter().enumerate() {
+                let [x2, y2] = points[(i + 1) % points.len()];
+                host.draw_shape(Shape::line(x1, y1, x2, y2, t, color));
+                // Round corners join the sides.
+                host.draw_shape(Shape::ellipse(x1, y1, t / 2.0, t / 2.0, color));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawArcAt | B::DrawSectorAt => {
+            let name = if bytecode == B::DrawArcAt { "DrawArcAt" } else { "DrawSectorAt" };
+            let [x, y, radius] = shape_lengths(args, 0, 2, ["x", "y", "radius"], name)?;
+            let start = angle_arg(args, 3, "start_angle", name)?;
+            let end = angle_arg(args, 4, "end_angle", name)?;
+            let (thickness, color_index) = if bytecode == B::DrawArcAt {
+                (shape_lengths(args, 5, 0, ["thickness"], name)?[0], 6)
+            } else {
+                (0.0, 5)
+            };
+            let color = extract_color(arg(args, color_index, name)?, name)?;
+            let (start, end) = (start as f32, end as f32);
+            let shape = if bytecode == B::DrawArcAt {
+                Shape::arc(x as f32, y as f32, radius as f32, start, end, thickness as f32, color)
+            } else {
+                Shape::arc(x as f32, y as f32, radius as f32 / 2.0, start, end, radius as f32, color)
+            };
+            host.draw_shape(shape);
+            Ok(Element::init(Value::Null))
+        }
+        B::CreateCanvas => {
+            let width = extract_u64(arg(args, 0, "CreateCanvas")?, "CreateCanvas")?;
+            let height = extract_u64(arg(args, 1, "CreateCanvas")?, "CreateCanvas")?;
+            let id = host
+                .create_canvas(clamp_dimension(width), clamp_dimension(height))
+                .map_err(|reason| canvas_error(reason, "CreateCanvas"))?;
+            uint_value(id)
+        }
+        B::UnloadCanvas => {
+            host.unload_canvas(extract_u64(arg(args, 0, "UnloadCanvas")?, "UnloadCanvas")?);
+            Ok(Element::init(Value::Null))
+        }
+        B::BeginCanvas => {
+            let id = extract_u64(arg(args, 0, "BeginCanvas")?, "BeginCanvas")?;
+            host.begin_canvas(id).map_err(|reason| canvas_error(reason, "BeginCanvas"))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::EndCanvas => {
+            host.end_canvas();
+            Ok(Element::init(Value::Null))
+        }
+        B::ClearCanvas => {
+            let id = extract_u64(arg(args, 0, "ClearCanvas")?, "ClearCanvas")?;
+            let color = extract_color(arg(args, 1, "ClearCanvas")?, "ClearCanvas")?;
+            host.clear_canvas(id, color).map_err(|reason| canvas_error(reason, "ClearCanvas"))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawCanvasAt => {
+            let id = extract_u64(arg(args, 0, "DrawCanvasAt")?, "DrawCanvasAt")?;
+            let x = extract_f64(arg(args, 1, "DrawCanvasAt")?, "DrawCanvasAt")?;
+            let y = extract_f64(arg(args, 2, "DrawCanvasAt")?, "DrawCanvasAt")?;
+            host.draw_canvas(id, (x, y), None, 0.0, (false, false), NO_TINT)
+                .map_err(|reason| canvas_error(reason, "DrawCanvasAt"))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawCanvasExAt => {
+            let name = "DrawCanvasExAt";
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let [x, y, width, height] = shape_lengths(args, 1, 2, ["x", "y", "width", "height"], name)?;
+            let rotation = extract_f64(arg(args, 5, name)?, name)?;
+            let flip_x = extract_bool(arg(args, 6, name)?, name)?;
+            let flip_y = extract_bool(arg(args, 7, name)?, name)?;
+            let tint = extract_color(arg(args, 8, name)?, name)?;
+            host.draw_canvas(id, (x, y), Some((width, height)), rotation, (flip_x, flip_y), tint)
+                .map_err(|reason| canvas_error(reason, name))?;
+            Ok(Element::init(Value::Null))
+        }
+
+        B::SmoothStep => {
+            let [edge0, edge1, x] = float_args(args, "SmoothStep")?;
+            if edge0 == edge1 {
+                return float_value(if x < edge0 { 0.0 } else { 1.0 });
+            }
+            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            float_value(t * t * (3.0 - 2.0 * t))
+        }
+        B::Fract => {
+            let [x] = float_args(args, "Fract")?;
+            float_value(x - x.floor())
+        }
+        B::Hypot => {
+            let [x, y] = float_args(args, "Hypot")?;
+            float_value(x.hypot(y))
+        }
+        B::Remap => {
+            let [value, from_min, from_max, to_min, to_max] = float_args(args, "Remap")?;
+            if from_min == from_max {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid range in `APICA::Remap`: from_min and from_max are both `{from_min}`"),
+                ));
+            }
+            float_value(to_min + (value - from_min) * (to_max - to_min) / (from_max - from_min))
+        }
+        B::FormatFloat => {
+            let [x] = float_args(args, "FormatFloat")?;
+            let decimals = extract_u64(arg(args, 1, "FormatFloat")?, "FormatFloat")?;
+            if decimals > MAX_DECIMALS {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid decimals `{decimals}` in `APICA::FormatFloat`: expected at most {MAX_DECIMALS}"),
+                ));
+            }
+            Ok(Element::init(Value::string(format!("{x:.*}", decimals as usize))))
+        }
+        B::GetActualTimestamp => uint_value(host.get_actual_milli_timestamp() / 1000),
     }
+}
+
+/// Fastest speed of `APICA::SetSoundPitch`.
+const MAX_PITCH: f64 = 16.0;
+/// Most decimals of `APICA::FormatFloat`.
+const MAX_DECIMALS: u64 = 20;
+
+/// Members of `APICA::GamepadButton` or `APICA::GamepadAxis`: the gamepad number and
+/// the member, checked.
+fn gamepad_args(args: &[Element], func_name: &str, is_axis: bool) -> Result<(u64, u64), Signal> {
+    use apica_common::constants::gamepad::{ApicaGamepadAxis, ApicaGamepadButton};
+    let pad = extract_u64(arg(args, 0, func_name)?, func_name)?;
+    let member = extract_u64(arg(args, 1, func_name)?, func_name)?;
+    let known = if is_axis {
+        ApicaGamepadAxis::from_u64(member).is_some()
+    } else {
+        ApicaGamepadButton::from_u64(member).is_some()
+    };
+    if !known {
+        let kind = if is_axis { "GamepadAxis" } else { "GamepadButton" };
+        return Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid {} `{member}` in `APICA::{func_name}`: expected a member of `APICA::{kind}`", if is_axis { "axis" } else { "button" }),
+        ));
+    }
+    Ok((pad, member))
+}
+
+/// Corners of a polygon: the list `[x1, y1, x2, y2…]` of finite numbers.
+fn polygon_points(el: &Element, func_name: &str) -> Result<Vec<[f32; 2]>, Signal> {
+    let invalid = |reason: &str| {
+        Signal::error(errors::ARGUMENT_ERROR, format!("Invalid points in `APICA::{func_name}`: {reason}"))
+    };
+    let items = match &el.value {
+        Value::List(list) => list.items.as_ref().ok_or_else(|| invalid("the list is null"))?,
+        _ => return Err(invalid("expected a list of numbers")),
+    };
+    if items.len() % 2 != 0 {
+        return Err(invalid("expected an x and a y for each corner"));
+    }
+    let mut points = Vec::with_capacity(items.len() / 2);
+    for pair in items.chunks(2) {
+        let x = extract_f64(&Element::init(pair[0].clone()), func_name)?;
+        let y = extract_f64(&Element::init(pair[1].clone()), func_name)?;
+        if !(x.is_finite() && y.is_finite()) {
+            return Err(invalid("expected finite numbers"));
+        }
+        points.push([x as f32, y as f32]);
+    }
+    Ok(points)
+}
+
+/// An angle argument in radians: any finite number.
+fn angle_arg(args: &[Element], index: usize, name: &str, func_name: &str) -> Result<f64, Signal> {
+    let v = extract_f64(arg(args, index, func_name)?, func_name)?;
+    if !v.is_finite() {
+        return Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid {name} `{v}` in `APICA::{func_name}`: expected a finite number of radians"),
+        ));
+    }
+    Ok(v)
+}
+
+/// A `0xAARRGGBB` colour mixed towards `target` (0 or 255 on each channel) by `amount`,
+/// its alpha kept.
+fn mix_towards(args: &[Element], target: f64, func_name: &str) -> OperationResult {
+    let (r, g, b, a) = extract_color(arg(args, 0, func_name)?, func_name)?;
+    let amount = unit_arg(args, 1, "amount", func_name)?;
+    let mix = |c: u8| (f64::from(c) + (target - f64::from(c)) * amount).round() as u8;
+    argb_value((mix(r), mix(g), mix(b), a))
+}
+
+/// An error of a canvas builtin.
+fn canvas_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
+    Signal::error(errors::ARGUMENT_ERROR, format!("{reason} in `APICA::{func_name}`"))
+}
+
+/// A `FileError` raised by `APICA::{func_name}`.
+fn file_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
+    Signal::error(errors::FILE_ERROR, format!("{reason} in `APICA::{func_name}`"))
 }
 
 /// Calls `method`, which does not modify `receiver`, with `args`.
@@ -1562,9 +1952,261 @@ fn eval_pure_method(receiver: &Element, method: BuiltinMethodBytecode, args: &[E
                 .is_some_and(|k| dict.entries.as_ref().is_some_and(|e| e.contains_key(&k)));
             Value::Boolean(Some(found))
         }
+        // A null receiver is written `null`, like a null attribute.
+        M::Serialize => Value::string(apica_common::operations::serialize(&receiver.value)?),
+        M::Deserialize => match &receiver.value {
+            Value::String(Some(text)) => apica_common::operations::deserialize(text)?,
+            Value::Null | Value::String(None) => return Err(Signal::null_method_error(method.source_name())),
+            _ => return Err(wrong_receiver(receiver, method)),
+        },
+        M::Join => {
+            let items = receiver_list(receiver, method)?.0;
+            let separator = text_arg(method_arg(args, 0, method)?, method)?;
+            let text_type = TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false);
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                // Like `as string`; a null element is written `null`.
+                let part = match apica_common::operations::convert(&Element::init(item.clone()), &text_type, false) {
+                    Ok(Element { value: Value::String(Some(s)), .. }) => s.to_string(),
+                    _ if item.is_null() => "null".to_string(),
+                    _ => apica_common::operations::repr(&Element::init(item.clone())),
+                };
+                parts.push(part);
+            }
+            checked_text(parts.join(&separator), method)?
+        }
+        M::Repeat => {
+            let text = receiver_str(receiver, method)?;
+            let count = count_arg(method_arg(args, 0, method)?, method)?;
+            if text.len().saturating_mul(count) > MAX_TEXT_BYTES {
+                return Err(too_long(method));
+            }
+            Value::string(text.repeat(count))
+        }
+        M::PadLeft | M::PadRight => {
+            let text = receiver_str(receiver, method)?;
+            let width = count_arg(method_arg(args, 0, method)?, method)?;
+            let fill = text_arg(method_arg(args, 1, method)?, method)?;
+            let mut fill_chars = fill.chars();
+            let (Some(fill), None) = (fill_chars.next(), fill_chars.next()) else {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Method `{}` fills with a single character", method.source_name()),
+                ));
+            };
+            let missing = width.saturating_sub(text.chars().count());
+            if text.len().saturating_add(missing.saturating_mul(fill.len_utf8())) > MAX_TEXT_BYTES {
+                return Err(too_long(method));
+            }
+            let padding: String = std::iter::repeat_n(fill, missing).collect();
+            Value::string(if method == M::PadLeft { padding + text } else { format!("{text}{padding}") })
+        }
+        M::CharAt => {
+            let text = receiver_str(receiver, method)?;
+            let len = text.chars().count();
+            let index = char_position(method_arg(args, 0, method)?, len, method)?;
+            match text.chars().nth(index) {
+                Some(c) => Value::Character(Some(c as u32)),
+                None => {
+                    return Err(Signal::error(
+                        errors::INDEX_OUT_OF_BOUNDS_ERROR,
+                        format!("Index {index} out of bounds in `char_at`"),
+                    ));
+                }
+            }
+        }
+        M::Chars => {
+            let text = receiver_str(receiver, method)?;
+            Value::List(Box::new(ListValue {
+                items: Some(text.chars().map(|c| Value::Character(Some(c as u32))).collect()),
+                r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Char, false),
+            }))
+        }
+        M::Count => match &receiver.value {
+            Value::List(_) => {
+                let needle = method_arg(args, 0, method)?;
+                let items = receiver_list(receiver, method)?.0;
+                Value::UnsignedInteger(Some(items.iter().filter(|v| values_equal(v, needle)).count() as u64))
+            }
+            _ => {
+                let text = receiver_str(receiver, method)?;
+                let needle = text_arg(method_arg(args, 0, method)?, method)?;
+                if needle.is_empty() {
+                    return Err(Signal::error(errors::ARGUMENT_ERROR, "Method `count` cannot count an empty text"));
+                }
+                Value::UnsignedInteger(Some(text.matches(needle.as_str()).count() as u64))
+            }
+        },
+        M::LastIndexOf => match &receiver.value {
+            Value::List(_) => {
+                let needle = method_arg(args, 0, method)?;
+                let items = receiver_list(receiver, method)?.0;
+                Value::UnsignedInteger(items.iter().rposition(|v| values_equal(v, needle)).map(|i| i as u64))
+            }
+            _ => {
+                let text = receiver_str(receiver, method)?;
+                let needle = text_arg(method_arg(args, 0, method)?, method)?;
+                Value::UnsignedInteger(text.rfind(&needle).map(|byte| text[..byte].chars().count() as u64))
+            }
+        },
+        M::IsDigit | M::IsAlpha | M::IsWhitespace => {
+            let test = |c: char| match method {
+                M::IsDigit => c.is_ascii_digit(),
+                M::IsAlpha => c.is_alphabetic(),
+                _ => c.is_whitespace(),
+            };
+            let matches = match &receiver.value {
+                Value::Character(Some(c)) => char::from_u32(*c).is_some_and(test),
+                // Every character, and at least one.
+                Value::String(Some(s)) => !s.is_empty() && s.chars().all(test),
+                Value::Null | Value::Character(None) | Value::String(None) => {
+                    return Err(Signal::null_method_error(method.source_name()));
+                }
+                _ => return Err(wrong_receiver(receiver, method)),
+            };
+            Value::Boolean(Some(matches))
+        }
+        M::TrimStart => Value::string(receiver_str(receiver, method)?.trim_start()),
+        M::TrimEnd => Value::string(receiver_str(receiver, method)?.trim_end()),
+        M::Slice => {
+            let (items, r#type) = receiver_list(receiver, method)?;
+            let start = char_position(method_arg(args, 0, method)?, items.len(), method)?;
+            let end = char_position(method_arg(args, 1, method)?, items.len(), method)?;
+            if start > end {
+                return Err(Signal::error(
+                    errors::INDEX_OUT_OF_BOUNDS_ERROR,
+                    format!("Invalid range in `slice`: start {start} is after end {end}"),
+                ));
+            }
+            Value::List(Box::new(ListValue { items: Some(items[start..end].to_vec()), r#type: r#type.clone() }))
+        }
+        M::First | M::Last | M::Min | M::Max => {
+            let (items, r#type) = receiver_list(receiver, method)?;
+            let found = match method {
+                M::First => items.first(),
+                M::Last => items.last(),
+                _ => {
+                    for item in items {
+                        // Checked first, like `sort`.
+                        apica_common::operations::methods::compare_values(item, item)?;
+                    }
+                    let mut best: Option<&Value> = None;
+                    for item in items {
+                        let better = match best {
+                            None => true,
+                            Some(current) => {
+                                let order = apica_common::operations::methods::compare_values(item, current)?;
+                                if method == M::Min { order.is_lt() } else { order.is_gt() }
+                            }
+                        };
+                        if better {
+                            best = Some(item);
+                        }
+                    }
+                    best
+                }
+            };
+            match found {
+                Some(value) => value.clone(),
+                // An empty list: `null` of the element type.
+                None => {
+                    let mut nullable = r#type.clone();
+                    nullable.is_nullable = true;
+                    apica_common::operations::convert(&Element::init(Value::Null), &nullable, true)?.value
+                }
+            }
+        }
+        M::Sum => {
+            use apica_common::bytecodes::TypeBytecode as T;
+            let (items, r#type) = receiver_list(receiver, method)?;
+            let mut total = match r#type.kind {
+                T::Int => Value::Integer(Some(0)),
+                T::UnsignedInt => Value::UnsignedInteger(Some(0)),
+                T::Float => Value::Float(Some(0.0)),
+                // `list<any>`: its first element gives the kind.
+                T::Any => match items.first() {
+                    Some(Value::Integer(_)) => Value::Integer(Some(0)),
+                    Some(Value::UnsignedInteger(_)) => Value::UnsignedInteger(Some(0)),
+                    _ => Value::Float(Some(0.0)),
+                },
+                _ => return Err(wrong_receiver(receiver, method)),
+            };
+            for item in items {
+                if !matches!(item, Value::Integer(Some(_)) | Value::UnsignedInteger(Some(_)) | Value::Float(Some(_))) {
+                    if item.is_null() {
+                        return Err(Signal::null_operation_error("sum"));
+                    }
+                    return Err(Signal::error(
+                        errors::TYPE_ERROR,
+                        format!("Method `sum` cannot add {}", apica_common::operations::repr(&Element::init(item.clone()))),
+                    ));
+                }
+                total = apica_common::operations::add(&Element::init(total), &Element::init(item.clone()))?.value;
+            }
+            total
+        }
+        M::ToInt => Value::Integer(parse_int(receiver_str(receiver, method)?)),
+        M::ToUint => Value::UnsignedInteger(parse_uint(receiver_str(receiver, method)?)),
+        M::ToFloat => Value::Float(parse_float(receiver_str(receiver, method)?)),
+        M::Get => {
+            let dict = receiver_dict(receiver, method)?;
+            let key = method_arg(args, 0, method)?;
+            let default = method_arg(args, 1, method)?;
+            let found = apica_common::operations::convert(key, &dict.key_type, true)
+                .ok()
+                .and_then(|k| DictKey::from_value(&k.value).ok())
+                .and_then(|k| dict.entries.as_ref().and_then(|e| e.get(&k)).cloned());
+            match found {
+                Some(value) => value,
+                None => apica_common::operations::convert(default, &dict.value_type, true)
+                    .map_err(|_| {
+                        Signal::error(
+                            errors::TYPE_ERROR,
+                            format!(
+                                "Default of `get` must be {}",
+                                apica_common::operations::repr_type(&dict.value_type)
+                            ),
+                        )
+                    })?
+                    .value,
+            }
+        }
         _ => return eval_receiver_method(receiver, method),
     };
     Ok(Element::init(result))
+}
+
+/// Longest text `repeat`, `pad_left`, `pad_right` and `join` make: 16 MiB.
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+fn too_long(method: BuiltinMethodBytecode) -> Signal {
+    Signal::error(
+        errors::ARGUMENT_ERROR,
+        format!("Method `{}` would make a text longer than 16 MiB", method.source_name()),
+    )
+}
+
+fn checked_text(text: String, method: BuiltinMethodBytecode) -> Result<Value, Signal> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(too_long(method));
+    }
+    Ok(Value::string(text))
+}
+
+/// A count or a width: an `int` or a `uint`, not negative.
+fn count_arg(arg: &Element, method: BuiltinMethodBytecode) -> Result<usize, Signal> {
+    match arg.value {
+        Value::UnsignedInteger(Some(u)) => Ok(usize::try_from(u).unwrap_or(usize::MAX)),
+        Value::Integer(Some(i)) if i >= 0 => Ok(usize::try_from(i).unwrap_or(usize::MAX)),
+        Value::Integer(Some(i)) => Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Method `{}` cannot take a negative count ({i})", method.source_name()),
+        )),
+        Value::Null | Value::Integer(None) | Value::UnsignedInteger(None) => {
+            Err(Signal::null_operation_error(method.source_name()))
+        }
+        _ => Err(Signal::error(errors::TYPE_ERROR, format!("Method `{}` expects an <int> or a <uint>", method.source_name()))),
+    }
 }
 
 /// The methods without arguments of the first bytecode versions.
@@ -1712,14 +2354,19 @@ fn eval_receiver_method(receiver: &Element, method: BuiltinMethodBytecode) -> Op
         },
         // Methods modifying their receiver run on a place (`BuiltinMethodCallOnPlace`).
         M::Push | M::Pop | M::Insert | M::RemoveAt | M::Remove | M::Clear | M::Reverse | M::Sort
-        | M::Shuffle => Err(Signal::error(
+        | M::Shuffle | M::Extend | M::Fill | M::Merge => Err(Signal::error(
             errors::METHOD_ERROR,
             format!("Method `{}` modifies its receiver: call it on a variable", method.source_name()),
         )),
         // Handled by `eval_pure_method` and `eval_builtin_method`.
         M::Contains | M::StartsWith | M::EndsWith | M::ToUpper | M::ToLower | M::Trim | M::Split
         | M::Replace | M::Substring | M::IndexOf | M::RandomChoice | M::Keys | M::Values
-        | M::HasKey => eval_pure_method(receiver, method, &[]),
+        | M::HasKey | M::Serialize | M::Deserialize | M::Join | M::Repeat | M::PadLeft
+        | M::PadRight | M::CharAt | M::Chars | M::Count | M::LastIndexOf | M::IsDigit | M::IsAlpha
+        | M::IsWhitespace | M::TrimStart | M::TrimEnd | M::Slice | M::First | M::Last | M::Sum
+        | M::Min | M::Max | M::Get | M::ToInt | M::ToUint | M::ToFloat => {
+            eval_pure_method(receiver, method, &[])
+        }
     }
 }
 
@@ -2661,6 +3308,439 @@ pub(crate) mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.resize(wav.len() + data_len as usize, 0);
         wav
+    }
+
+    #[test]
+    fn application_files() {
+        use apica_common::constants::file_mode::ApicaFileMode as Mode;
+        use BuiltinFunctionBytecode as B;
+        let dir = app_dir_with(&[("GAME.apb", "bytecode"), ("icon.png", "icon")]);
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = dir.clone();
+        host.app_icon = Some("icon.png".to_string());
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element]| {
+            eval_builtin_function(bytecode, args, VmRights::App, host)
+        };
+        let open = |host: &mut HeadlessHost, path: &str, mode: Mode| {
+            call(host, B::OpenFile, &[s(path), u(mode as u64)])
+        };
+        let id = |result: OperationResult| match result.unwrap().value {
+            Value::UnsignedInteger(Some(id)) => u(id),
+            other => panic!("a file id, got {other:?}"),
+        };
+        let text = |result: OperationResult| match result.unwrap().value {
+            Value::String(text) => text.map(|t| t.to_string()),
+            other => panic!("a string, got {other:?}"),
+        };
+
+        // Writing creates the missing directories.
+        let f = id(open(&mut host, "saves/slot1.txt", Mode::Overwrite));
+        call(&mut host, B::WriteLine, &[f.clone(), s("score=12")]).unwrap();
+        call(&mut host, B::WriteFile, &[f.clone(), s("name=Ada")]).unwrap();
+        assert_eq!(error_name(call(&mut host, B::ReadLine, std::slice::from_ref(&f))), errors::FILE_ERROR);
+        call(&mut host, B::CloseFile, std::slice::from_ref(&f)).unwrap();
+        assert_eq!(error_name(call(&mut host, B::CloseFile, std::slice::from_ref(&f))), errors::FILE_ERROR, "already closed");
+        assert_eq!(error_name(call(&mut host, B::WriteFile, &[f, s("x")])), errors::FILE_ERROR);
+        assert_eq!(std::fs::read_to_string(dir.join("saves/slot1.txt")).unwrap(), "score=12\nname=Ada");
+
+        let f = id(open(&mut host, "saves/slot1.txt", Mode::Read));
+        assert_eq!(text(call(&mut host, B::ReadLine, std::slice::from_ref(&f))).as_deref(), Some("score=12"));
+        assert_eq!(text(call(&mut host, B::ReadFile, std::slice::from_ref(&f))).as_deref(), Some("name=Ada"));
+        assert_eq!(text(call(&mut host, B::ReadLine, std::slice::from_ref(&f))), None, "end of the file");
+        assert_eq!(error_name(call(&mut host, B::WriteFile, &[f, s("x")])), errors::FILE_ERROR);
+
+        let f = id(open(&mut host, "saves/slot1.txt", Mode::Append));
+        call(&mut host, B::WriteLine, &[f, s("")]).unwrap();
+        assert!(std::fs::read_to_string(dir.join("saves/slot1.txt")).unwrap().ends_with("Ada\n"));
+        assert_eq!(error_name(open(&mut host, "saves/slot1.txt", Mode::CreateNew)), errors::FILE_ERROR);
+        assert_eq!(error_name(open(&mut host, "missing.txt", Mode::Read)), errors::FILE_ERROR);
+        assert_eq!(error_name(call(&mut host, B::OpenFile, &[s("a.txt"), u(9)])), errors::FILE_ERROR);
+
+        assert!(matches!(call(&mut host, B::FileExists, &[s("saves/slot1.txt")]).unwrap().value, Value::Boolean(Some(true))));
+        assert!(matches!(call(&mut host, B::FileExists, &[s("saves/slot2.txt")]).unwrap().value, Value::Boolean(Some(false))));
+        call(&mut host, B::CreateDirectory, &[s("saves/old/deep")]).unwrap();
+        assert_eq!(text_of(call(&mut host, B::ListFiles, &[s("saves")])), "[old/, slot1.txt]");
+        assert_eq!(text_of(call(&mut host, B::ListFiles, &[s("")])), "[GAME.apb, icon.png, saves/]");
+        call(&mut host, B::DeleteFile, &[s("saves/old/deep")]).unwrap();
+        assert_eq!(error_name(call(&mut host, B::DeleteFile, &[s("saves")])), errors::FILE_ERROR, "not empty");
+        call(&mut host, B::DeleteFile, &[s("saves/slot1.txt")]).unwrap();
+
+        // Nothing leaves the application directory, and its own files are protected.
+        for path in ["../x.txt", "/tmp/x.txt", "a/../../x.txt", "C:/x.txt"] {
+            assert_eq!(error_name(open(&mut host, path, Mode::Overwrite)), errors::FILE_ERROR, "{path}");
+            assert_eq!(error_name(call(&mut host, B::FileExists, &[s(path)])), errors::FILE_ERROR, "{path}");
+        }
+        for path in ["GAME.apb", "copy.APD", "./icon.png"] {
+            assert_eq!(error_name(open(&mut host, path, Mode::ReadWrite)), errors::FILE_ERROR, "{path}");
+            assert_eq!(error_name(call(&mut host, B::DeleteFile, &[s(path)])), errors::FILE_ERROR, "{path}");
+        }
+        let f = id(open(&mut host, "GAME.apb", Mode::Read));
+        assert_eq!(text(call(&mut host, B::ReadFile, &[f])).as_deref(), Some("bytecode"), "protected files can be read");
+
+        // A paused application keeps its files; a closed one loses them.
+        let f = id(open(&mut host, "notes.txt", Mode::Overwrite));
+        let state = host.take_app_state();
+        assert!(host.app_icon.is_none());
+        assert_eq!(error_name(call(&mut host, B::WriteFile, &[f.clone(), s("x")])), errors::FILE_ERROR, "not the child's");
+        host.restore_app_state(state);
+        call(&mut host, B::WriteFile, &[f.clone(), s("back")]).unwrap();
+        assert_eq!(host.app_icon.as_deref(), Some("icon.png"));
+        host.release_app_resources();
+        assert!(host.files.open.is_empty() && host.app_icon.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "back");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colours_as_values() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let call = |host: &mut HeadlessHost, bytecode, args: &[Element]| {
+            eval_builtin_function(bytecode, args, VmRights::App, host)
+        };
+        assert!(matches!(call(&mut host, B::HexColor, &[u(0x80FF_8800)]).unwrap().value, Value::UnsignedInteger(Some(0x80FF_8800))));
+        assert_eq!(error_name(call(&mut host, B::HexColor, &[u(0x1_0000_0000)])), errors::ARGUMENT_ERROR);
+        // The window is opaque: the alpha is ignored.
+        call(&mut host, B::SetWindowClearColor, &[u(0x0010_121C)]).unwrap();
+        assert_eq!(host.clear_color, (0x10, 0x12, 0x1C));
+        assert_eq!(error_name(call(&mut host, B::SetWindowClearColor, &[u(0x1_0000_0000)])), errors::ARGUMENT_ERROR);
+    }
+
+    fn f(v: f64) -> Element {
+        Element::init(Value::Float(Some(v)))
+    }
+
+    fn floats(values: &[f64]) -> Element {
+        Element::init(Value::List(Box::new(ListValue {
+            items: Some(values.iter().map(|&v| Value::Float(Some(v))).collect()),
+            r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Float, false),
+        })))
+    }
+
+    fn call(host: &mut HeadlessHost, bytecode: BuiltinFunctionBytecode, args: &[Element]) -> OperationResult {
+        eval_builtin_function(bytecode, args, VmRights::App, host)
+    }
+
+    fn drawn_shapes(host: &HeadlessHost) -> Vec<Shape> {
+        host.render_commands
+            .iter()
+            .filter_map(|c| match c {
+                RenderCommand::DrawShape(shape) => Some(*shape),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_text_gamepads_and_window() {
+        use BuiltinFunctionBytecode as B;
+        use apica_common::constants::gamepad::{ApicaGamepadAxis as Axis, ApicaGamepadButton as Button};
+        let mut host = HeadlessHost::new();
+        for c in ['é', '\u{8}', 'a'] {
+            host.push_typed_char(c);
+        }
+        assert_eq!(call(&mut host, B::GetCharPressed, &[]).unwrap().value, Value::Character(Some('é' as u32)));
+        assert_eq!(call(&mut host, B::GetCharPressed, &[]).unwrap().value, Value::Character(Some('a' as u32)), "control characters are left out");
+        assert_eq!(call(&mut host, B::GetCharPressed, &[]).unwrap().value, Value::Character(None));
+        host.push_typed_char('z');
+        host.end_frame_inputs();
+        assert_eq!(call(&mut host, B::GetCharPressed, &[]).unwrap().value, Value::Character(None), "one frame only");
+
+        let south = u(Button::South as u64);
+        assert_eq!(call(&mut host, B::IsGamepadConnected, &[u(0)]).unwrap().value, Value::Boolean(Some(false)));
+        assert_eq!(call(&mut host, B::IsGamepadButtonReleased, &[u(0), south.clone()]).unwrap().value, Value::Boolean(Some(true)));
+        let pad = host.gamepad_mut(1);
+        pad.connected = true;
+        pad.buttons.entry(Button::South as u64).or_default().update(true);
+        pad.axes.insert(Axis::LeftX as u64, -0.5);
+        assert_eq!(call(&mut host, B::IsGamepadConnected, &[u(1)]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(call(&mut host, B::IsGamepadButtonJustPressed, &[u(1), south.clone()]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(call(&mut host, B::GetGamepadAxis, &[u(1), u(Axis::LeftX as u64)]).unwrap().value, Value::Float(Some(-0.5)));
+        assert_eq!(call(&mut host, B::GetGamepadAxis, &[u(1), u(Axis::RightY as u64)]).unwrap().value, Value::Float(Some(0.0)));
+        host.end_frame_inputs();
+        assert_eq!(call(&mut host, B::IsGamepadButtonJustPressed, &[u(1), south.clone()]).unwrap().value, Value::Boolean(Some(false)));
+        assert_eq!(call(&mut host, B::IsGamepadButtonPressed, &[u(1), south]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(error_name(call(&mut host, B::IsGamepadButtonPressed, &[u(1), u(99)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::GetGamepadAxis, &[u(1), u(0)])), errors::ARGUMENT_ERROR);
+
+        call(&mut host, B::SetFullscreen, &[Element::init(Value::Boolean(Some(true)))]).unwrap();
+        assert_eq!(call(&mut host, B::IsFullscreen, &[]).unwrap().value, Value::Boolean(Some(true)));
+        call(&mut host, B::SetCursorVisible, &[Element::init(Value::Boolean(Some(false)))]).unwrap();
+        assert!(!host.cursor_visible);
+        assert_eq!(call(&mut host, B::GetClipboardText, &[]).unwrap().value, Value::String(None));
+        call(&mut host, B::SetClipboardText, &[s("copié")]).unwrap();
+        assert_eq!(call(&mut host, B::GetClipboardText, &[]).unwrap().value, Value::string("copié"));
+        // The window and the clipboard belong to applications, not to mods.
+        let denied = eval_builtin_function(B::SetClipboardText, &[s("x")], VmRights::Mod, &mut host);
+        assert_eq!(error_name(denied), errors::PERMISSION_DENIED_ERROR);
+
+        // The next application gets a window of its own.
+        let state = host.take_app_state();
+        assert!(!host.fullscreen && host.cursor_visible);
+        host.restore_app_state(state);
+        assert!(host.fullscreen && !host.cursor_visible);
+    }
+
+    #[test]
+    fn sound_status_and_colour_channels() {
+        use BuiltinFunctionBytecode as B;
+        let dir = app_dir_with(&[]);
+        std::fs::write(dir.join("jump.wav"), wav_bytes(800)).unwrap();
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = dir.clone();
+        let sound = call(&mut host, B::LoadSound, &[s("jump.wav")]).unwrap();
+        call(&mut host, B::PlaySound, &[sound.clone(), f(1.0)]).unwrap();
+        assert_eq!(call(&mut host, B::IsSoundPlaying, std::slice::from_ref(&sound)).unwrap().value, Value::Boolean(Some(true)));
+        call(&mut host, B::SetSoundPitch, &[sound.clone(), f(1.5)]).unwrap();
+        call(&mut host, B::StopSound, std::slice::from_ref(&sound)).unwrap();
+        assert_eq!(call(&mut host, B::IsSoundPlaying, std::slice::from_ref(&sound)).unwrap().value, Value::Boolean(Some(false)));
+        assert_eq!(error_name(call(&mut host, B::SetSoundPitch, &[sound.clone(), f(0.0)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::StopSound, &[u(999)])), errors::ARGUMENT_ERROR);
+
+        assert_eq!(call(&mut host, B::IsMusicPlaying, &[]).unwrap().value, Value::Boolean(Some(false)));
+        call(&mut host, B::PlayMusic, &[sound.clone(), Element::init(Value::Boolean(Some(true))), f(1.0)]).unwrap();
+        call(&mut host, B::SeekMusic, &[f(2.5)]).unwrap();
+        assert_eq!(call(&mut host, B::IsMusicPlaying, &[]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(call(&mut host, B::GetMusicPosition, &[]).unwrap().value, Value::Float(Some(2.5)));
+        call(&mut host, B::PauseMusic, &[]).unwrap();
+        assert_eq!(call(&mut host, B::IsMusicPlaying, &[]).unwrap().value, Value::Boolean(Some(false)));
+        call(&mut host, B::ResumeMusic, &[]).unwrap();
+        assert_eq!(call(&mut host, B::IsMusicPlaying, &[]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(error_name(call(&mut host, B::SeekMusic, &[f(-1.0)])), errors::ARGUMENT_ERROR);
+        assert!(host.audio_commands.contains(&crate::host::types::AudioCommand::SeekMusic(2.5)));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let color = u(0x80FF_8000);
+        let channel = |host: &mut HeadlessHost, b| call(host, b, std::slice::from_ref(&color)).unwrap().value;
+        assert_eq!(channel(&mut host, B::GetColorRed), Value::UnsignedInteger(Some(0xFF)));
+        assert_eq!(channel(&mut host, B::GetColorGreen), Value::UnsignedInteger(Some(0x80)));
+        assert_eq!(channel(&mut host, B::GetColorBlue), Value::UnsignedInteger(Some(0)));
+        assert_eq!(channel(&mut host, B::GetColorAlpha), Value::UnsignedInteger(Some(0x80)));
+        assert_eq!(call(&mut host, B::InvertColor, std::slice::from_ref(&color)).unwrap().value, Value::UnsignedInteger(Some(0x8000_7FFF)));
+        assert_eq!(call(&mut host, B::LightenColor, &[u(0xFF00_0000), f(0.5)]).unwrap().value, Value::UnsignedInteger(Some(0xFF80_8080)));
+        assert_eq!(call(&mut host, B::DarkenColor, &[u(0xFFFF_FFFF), f(1.0)]).unwrap().value, Value::UnsignedInteger(Some(0xFF00_0000)));
+        assert_eq!(error_name(call(&mut host, B::DarkenColor, &[color, f(2.0)])), errors::ARGUMENT_ERROR);
+    }
+
+    #[test]
+    fn polygons_arcs_and_pixels() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let red = u(0xFFFF_0000);
+        call(&mut host, B::DrawPixelAt, &[f(3.0), f(4.0), red.clone()]).unwrap();
+        let square = floats(&[0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0]);
+        call(&mut host, B::DrawPolygonAt, &[square.clone(), red.clone()]).unwrap();
+        let drawn = drawn_shapes(&host);
+        assert_eq!((drawn[0].x, drawn[0].width), (3.0, 1.0));
+        assert_eq!(drawn.len(), 3, "a pixel and two triangles");
+        assert!(drawn[1..].iter().all(|s| s.kind == ShapeKind::Triangle && s.inner_edges.count_ones() == 1));
+
+        host.render_commands.clear();
+        call(&mut host, B::DrawPolygonOutlineAt, &[square, f(2.0), red.clone()]).unwrap();
+        assert_eq!(drawn_shapes(&host).len(), 8, "four sides and four round corners");
+        for bad in [floats(&[0.0, 0.0, 1.0]), floats(&[0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 10.0]), floats(&[0.0, f64::NAN, 1.0, 1.0, 2.0, 0.0])] {
+            assert_eq!(error_name(call(&mut host, B::DrawPolygonAt, &[bad, red.clone()])), errors::ARGUMENT_ERROR);
+        }
+
+        host.render_commands.clear();
+        call(&mut host, B::DrawArcAt, &[f(50.0), f(50.0), f(20.0), f(0.0), f(3.0), f(4.0), red.clone()]).unwrap();
+        call(&mut host, B::DrawSectorAt, &[f(50.0), f(50.0), f(20.0), f(0.0), f(1.0), red.clone()]).unwrap();
+        let [arc, sector] = drawn_shapes(&host)[..] else { panic!("two shapes") };
+        assert_eq!((arc.kind, arc.points[0], arc.points[1][0], arc.outline), (ShapeKind::Arc, [0.0, 3.0], 20.0, Some(4.0)));
+        assert_eq!((sector.points[1][0], sector.outline), (10.0, Some(20.0)), "a ring from the centre to the radius");
+        assert_eq!(error_name(call(&mut host, B::DrawArcAt, &[f(0.0), f(0.0), f(-1.0), f(0.0), f(1.0), f(1.0), red.clone()])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::DrawSectorAt, &[f(0.0), f(0.0), f(1.0), f(f64::INFINITY), f(1.0), red])), errors::ARGUMENT_ERROR);
+    }
+
+    #[test]
+    fn canvases() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let canvas = call(&mut host, B::CreateCanvas, &[u(64), u(32)]).unwrap();
+        let Value::UnsignedInteger(Some(id)) = canvas.value else { panic!("a canvas id") };
+        call(&mut host, B::BeginCanvas, std::slice::from_ref(&canvas)).unwrap();
+        call(&mut host, B::ClearCanvas, &[canvas.clone(), u(0)]).unwrap();
+        // A canvas is not drawn on itself.
+        assert_eq!(error_name(call(&mut host, B::DrawCanvasAt, &[canvas.clone(), f(0.0), f(0.0)])), errors::ARGUMENT_ERROR);
+        call(&mut host, B::EndCanvas, &[]).unwrap();
+        call(&mut host, B::DrawCanvasAt, &[canvas.clone(), f(5.0), f(6.0)]).unwrap();
+        let tint = u(0xFFFF_FFFF);
+        let flip = Element::init(Value::Boolean(Some(true)));
+        call(&mut host, B::DrawCanvasExAt, &[canvas.clone(), f(0.0), f(0.0), f(128.0), f(64.0), f(0.5), flip.clone(), flip, tint]).unwrap();
+        assert_eq!(
+            host.render_commands,
+            vec![
+                RenderCommand::CreateCanvas { id, width: 64, height: 32 },
+                RenderCommand::SetTarget(Some(id)),
+                RenderCommand::ClearCanvas { id, color: (0, 0, 0, 0) },
+                RenderCommand::SetTarget(None),
+                RenderCommand::DrawSprite2D { spritesheet: id, frame: 0, x: 5.0, y: 6.0, size: Some((64.0, 32.0)), angle: 0.0, flip_x: false, flip_y: false, tint: NO_TINT },
+                RenderCommand::DrawSprite2D { spritesheet: id, frame: 0, x: 0.0, y: 0.0, size: Some((128.0, 64.0)), angle: 0.5, flip_x: true, flip_y: true, tint: NO_TINT },
+            ]
+        );
+        // A frame starts on the screen; an unloaded canvas is unknown.
+        call(&mut host, B::BeginCanvas, std::slice::from_ref(&canvas)).unwrap();
+        host.begin_frame(0.016);
+        host.render_commands.clear();
+        call(&mut host, B::EndCanvas, &[]).unwrap();
+        assert!(host.render_commands.is_empty());
+        call(&mut host, B::UnloadCanvas, std::slice::from_ref(&canvas)).unwrap();
+        assert_eq!(error_name(call(&mut host, B::BeginCanvas, &[canvas])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::CreateCanvas, &[u(0), u(10)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(&mut host, B::CreateCanvas, &[u(5000), u(10)])), errors::ARGUMENT_ERROR);
+        for _ in 0..crate::host::headless::MAX_CANVASES {
+            call(&mut host, B::CreateCanvas, &[u(1), u(1)]).unwrap();
+        }
+        assert_eq!(error_name(call(&mut host, B::CreateCanvas, &[u(1), u(1)])), errors::ARGUMENT_ERROR);
+        // Closing the application unloads its canvases.
+        host.render_commands.clear();
+        host.release_app_resources();
+        let unloads = host.render_commands.iter().filter(|c| matches!(c, RenderCommand::UnloadCanvas { .. })).count();
+        assert_eq!(unloads, crate::host::headless::MAX_CANVASES);
+    }
+
+    #[test]
+    fn maths_text_and_time() {
+        use BuiltinFunctionBytecode as B;
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let value = |host: &mut HeadlessHost, b, args: &[Element]| call(host, b, args).unwrap().value;
+        assert_eq!(value(&mut host, B::SmoothStep, &[f(0.0), f(1.0), f(0.5)]), Value::Float(Some(0.5)));
+        assert_eq!(value(&mut host, B::SmoothStep, &[f(0.0), f(1.0), f(2.0)]), Value::Float(Some(1.0)));
+        assert_eq!(value(&mut host, B::SmoothStep, &[f(1.0), f(1.0), f(0.0)]), Value::Float(Some(0.0)));
+        assert_eq!(value(&mut host, B::Fract, &[f(-1.25)]), Value::Float(Some(0.75)));
+        assert_eq!(value(&mut host, B::Hypot, &[f(3.0), f(4.0)]), Value::Float(Some(5.0)));
+        assert_eq!(value(&mut host, B::Remap, &[f(5.0), f(0.0), f(10.0), f(100.0), f(200.0)]), Value::Float(Some(150.0)));
+        assert_eq!(error_name(call(&mut host, B::Remap, &[f(5.0), f(1.0), f(1.0), f(0.0), f(1.0)])), errors::ARGUMENT_ERROR);
+        assert_eq!(value(&mut host, B::FormatFloat, &[f(1.23456), u(2)]), Value::string("1.23"));
+        assert_eq!(value(&mut host, B::FormatFloat, &[f(2.5), u(0)]), Value::string("2"));
+        assert_eq!(error_name(call(&mut host, B::FormatFloat, &[f(1.0), u(21)])), errors::ARGUMENT_ERROR);
+        let Value::UnsignedInteger(Some(now)) = value(&mut host, B::GetActualTimestamp, &[]) else { panic!("a timestamp") };
+        assert!(now > 1_700_000_000);
+
+        assert_eq!(method(&mut host, Value::string(" -12 "), M::ToInt, &[]).unwrap().value, Value::Integer(Some(-12)));
+        assert_eq!(method(&mut host, Value::string("-12"), M::ToUint, &[]).unwrap().value, Value::UnsignedInteger(None));
+        assert_eq!(method(&mut host, Value::string("1.5"), M::ToFloat, &[]).unwrap().value, Value::Float(Some(1.5)));
+        assert_eq!(method(&mut host, Value::string("abc"), M::ToInt, &[]).unwrap().value, Value::Integer(None));
+    }
+
+    #[test]
+    fn serialized_values() {
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let h = &mut host;
+        let list = Value::List(Box::new(ListValue {
+            items: Some(vec![Value::Integer(Some(1)), Value::Integer(Some(-2))]),
+            r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, false),
+        }));
+        let text = method(h, list.clone(), M::Serialize, &[]).unwrap().value;
+        assert_eq!(text, Value::string("list<int!>[1, -2]"));
+        assert_eq!(method(h, text, M::Deserialize, &[]).unwrap().value, list);
+        assert_eq!(text_of(method(h, Value::UnsignedInteger(None), M::Serialize, &[])), "null<uint>");
+        assert_eq!(error_name(method(h, Value::string("list<int!>[1"), M::Deserialize, &[])), errors::SERIALIZATION_ERROR);
+        assert_eq!(error_name(method(h, Value::String(None), M::Deserialize, &[])), errors::NULL_METHOD_ERROR);
+        assert_eq!(error_name(method(h, Value::Integer(Some(1)), M::Deserialize, &[])), errors::METHOD_ERROR);
+        let ty = Value::Type(Box::new(TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, false)));
+        assert_eq!(error_name(method(h, ty, M::Serialize, &[])), errors::SERIALIZATION_ERROR);
+    }
+
+    #[test]
+    fn text_methods() {
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let h = &mut host;
+        let el = Element::init;
+        let s = Value::string;
+        let int = |i: i64| el(Value::Integer(Some(i)));
+        let call = |h: &mut HeadlessHost, text: &str, m, args: &[Element]| method(h, Value::string(text), m, args);
+        assert_eq!(text_of(call(h, "ab", M::Repeat, &[int(3)])), "ababab");
+        assert_eq!(text_of(call(h, "ab", M::Repeat, &[int(0)])), "");
+        assert_eq!(error_name(call(h, "ab", M::Repeat, &[int(-1)])), errors::ARGUMENT_ERROR);
+        assert_eq!(error_name(call(h, "ab", M::Repeat, &[int(i64::MAX)])), errors::ARGUMENT_ERROR);
+        assert_eq!(text_of(call(h, "7", M::PadLeft, &[int(3), el(Value::Character(Some('0' as u32)))])), "007");
+        assert_eq!(text_of(call(h, "été", M::PadRight, &[int(5), el(s("."))])), "été..");
+        assert_eq!(text_of(call(h, "long", M::PadLeft, &[int(2), el(s(" "))])), "long");
+        assert_eq!(error_name(call(h, "x", M::PadLeft, &[int(3), el(s("ab"))])), errors::ARGUMENT_ERROR);
+        assert_eq!(method(h, s("héllo"), M::CharAt, &[int(1)]).unwrap().value, Value::Character(Some('é' as u32)));
+        assert_eq!(method(h, s("héllo"), M::CharAt, &[int(-1)]).unwrap().value, Value::Character(Some('o' as u32)));
+        assert_eq!(error_name(call(h, "abc", M::CharAt, &[int(3)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        assert_eq!(error_name(call(h, "", M::CharAt, &[int(0)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        let chars = method(h, s("aé"), M::Chars, &[]).unwrap();
+        assert_eq!(apica_common::operations::repr(&chars), "[a, é]");
+        assert_eq!(method(h, s("banana"), M::Count, &[el(s("an"))]).unwrap().value, Value::UnsignedInteger(Some(2)));
+        assert_eq!(error_name(call(h, "a", M::Count, &[el(s(""))])), errors::ARGUMENT_ERROR);
+        assert_eq!(method(h, s("éabab"), M::LastIndexOf, &[el(s("ab"))]).unwrap().value, Value::UnsignedInteger(Some(3)));
+        assert_eq!(method(h, s("abc"), M::LastIndexOf, &[el(s("z"))]).unwrap().value, Value::UnsignedInteger(None));
+        assert_eq!(method(h, s("0123"), M::IsDigit, &[]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(method(h, s(""), M::IsDigit, &[]).unwrap().value, Value::Boolean(Some(false)));
+        assert_eq!(method(h, s("Été"), M::IsAlpha, &[]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(method(h, Value::Character(Some(' ' as u32)), M::IsWhitespace, &[]).unwrap().value, Value::Boolean(Some(true)));
+        assert_eq!(method(h, Value::Character(Some('x' as u32)), M::IsDigit, &[]).unwrap().value, Value::Boolean(Some(false)));
+        assert_eq!(error_name(method(h, Value::Character(None), M::IsAlpha, &[])), errors::NULL_METHOD_ERROR);
+        assert_eq!(text_of(call(h, "  a  ", M::TrimStart, &[])), "a  ");
+        assert_eq!(text_of(call(h, "  a  ", M::TrimEnd, &[])), "  a");
+
+        let list = Value::List(Box::new(ListValue {
+            items: Some(vec![Value::Integer(Some(1)), Value::Integer(None), Value::Integer(Some(3))]),
+            r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, true),
+        }));
+        assert_eq!(text_of(method(h, list, M::Join, &[el(s(", "))])), "1, null, 3");
+        let words = string_list(vec![s("a"), s("b")]);
+        assert_eq!(text_of(method(h, words, M::Join, &[el(Value::Character(Some('-' as u32)))])), "a-b");
+    }
+
+    #[test]
+    fn list_and_dict_reading_methods() {
+        use apica_common::bytecodes::TypeBytecode as T;
+        use BuiltinMethodBytecode as M;
+        let mut host = HeadlessHost::new();
+        let h = &mut host;
+        let el = Element::init;
+        let int = |i: i64| el(Value::Integer(Some(i)));
+        let list_of = |items: Vec<Value>, kind| {
+            Value::List(Box::new(ListValue { items: Some(items), r#type: TypeValue::new(kind, false) }))
+        };
+        let ints = |values: &[i64]| list_of(values.iter().map(|&i| Value::Integer(Some(i))).collect(), T::Int);
+        let repr = |result: OperationResult| apica_common::operations::repr(&result.unwrap());
+
+        let l = ints(&[4, 1, 3, 1]);
+        assert_eq!(repr(method(h, l.clone(), M::Slice, &[int(1), int(3)])), "[1, 3]");
+        assert_eq!(repr(method(h, l.clone(), M::Slice, &[int(-2), int(4)])), "[3, 1]");
+        assert_eq!(repr(method(h, l.clone(), M::Slice, &[int(2), int(2)])), "[]");
+        assert_eq!(error_name(method(h, l.clone(), M::Slice, &[int(3), int(1)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        assert_eq!(error_name(method(h, l.clone(), M::Slice, &[int(0), int(5)])), errors::INDEX_OUT_OF_BOUNDS_ERROR);
+        assert_eq!(method(h, l.clone(), M::First, &[]).unwrap().value, Value::Integer(Some(4)));
+        assert_eq!(method(h, l.clone(), M::Last, &[]).unwrap().value, Value::Integer(Some(1)));
+        assert_eq!(method(h, l.clone(), M::Min, &[]).unwrap().value, Value::Integer(Some(1)));
+        assert_eq!(method(h, l.clone(), M::Max, &[]).unwrap().value, Value::Integer(Some(4)));
+        assert_eq!(method(h, l.clone(), M::Sum, &[]).unwrap().value, Value::Integer(Some(9)));
+        assert_eq!(method(h, l.clone(), M::Count, &[int(1)]).unwrap().value, Value::UnsignedInteger(Some(2)));
+        assert_eq!(method(h, l.clone(), M::LastIndexOf, &[int(1)]).unwrap().value, Value::UnsignedInteger(Some(3)));
+        let empty = ints(&[]);
+        assert_eq!(method(h, empty.clone(), M::First, &[]).unwrap().value, Value::Integer(None));
+        assert_eq!(method(h, empty.clone(), M::Max, &[]).unwrap().value, Value::Integer(None));
+        assert_eq!(method(h, empty, M::Sum, &[]).unwrap().value, Value::Integer(Some(0)));
+        let floats = list_of(vec![Value::Float(Some(0.5)), Value::Float(Some(1.25))], T::Float);
+        assert_eq!(method(h, floats, M::Sum, &[]).unwrap().value, Value::Float(Some(1.75)));
+        // Like `+`, integers wrap around.
+        assert_eq!(method(h, ints(&[i64::MAX, 1]), M::Sum, &[]).unwrap().value, Value::Integer(Some(i64::MIN)));
+        let words = string_list(vec![Value::string("pear"), Value::string("apple")]);
+        assert_eq!(method(h, words.clone(), M::Min, &[]).unwrap().value, Value::string("apple"));
+        assert_eq!(error_name(method(h, words, M::Sum, &[])), errors::METHOD_ERROR);
+        let mixed = list_of(vec![Value::Integer(Some(1)), Value::string("x")], T::Any);
+        assert_eq!(error_name(method(h, mixed, M::Max, &[])), errors::TYPE_ERROR);
+
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(DictKey::String("a".into()), Value::Integer(Some(1)));
+        let dict = Value::Dict(Box::new(apica_common::values::dict_value::DictValue {
+            key_type: TypeValue::new(T::String, false),
+            value_type: TypeValue::new(T::Int, false),
+            entries: Some(entries),
+        }));
+        assert_eq!(method(h, dict.clone(), M::Get, &[el(Value::string("a")), int(0)]).unwrap().value, Value::Integer(Some(1)));
+        assert_eq!(method(h, dict.clone(), M::Get, &[el(Value::string("z")), int(0)]).unwrap().value, Value::Integer(Some(0)));
+        assert_eq!(error_name(method(h, dict, M::Get, &[el(Value::string("z")), el(Value::string("x"))])), errors::TYPE_ERROR);
     }
 
     #[test]

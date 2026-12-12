@@ -21,6 +21,7 @@ cargo build --release
 # binary: target/release/Apica
 
 cargo build --release --no-default-features   # without the window and sound (headless only)
+# on Linux, the window needs ALSA and udev: libasound2-dev and libudev-dev (Debian, Ubuntu)
 ```
 
 On Linux, the sound needs the ALSA development files (`libasound2-dev` on Debian and
@@ -43,8 +44,7 @@ apps/
     APICA_MENU.apb        # started at boot
     assets/…
   my_game/
-    my_game.apb
-  other_app.apb           # flat layout also accepted
+    my_game.apb           # the directory and the bytecode have the same name
 logs/
   2026-11-28/
     APICA_MENU.log        # written when the app's `logger` spec is true
@@ -52,8 +52,9 @@ settings.cfg              # system settings, written when the menu changes one
 ```
 
 `apps/` and `logs/` are created if they are missing. At boot, the runtime starts
-`APICA_MENU`. An application `NAME` is looked up as `apps/NAME/NAME.apb`, then
-`apps/NAME.apb`, and its asset paths are relative to its directory.
+`APICA_MENU`. An application `NAME` is `apps/NAME/NAME.apb`: its own directory, named
+like its bytecode, which holds its assets and files. An `.apb` put directly in `apps/`,
+or in a directory of another name, is not an application.
 
 `Ctrl` + `Escape` asks the current application to quit.
 
@@ -85,23 +86,26 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
 | Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon` |
-| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height` |
-| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`         |
+| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height`, `SetFullscreen`, `IsFullscreen`, `SetCursorVisible` |
+| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`, `GetCharPressed` |
+| Gamepads     | `IsGamepadConnected`, `IsGamepadButtonPressed`, `IsGamepadButtonJustPressed`, `IsGamepadButtonReleased`, `IsGamepadButtonJustReleased`, `GetGamepadAxis` |
+| Clipboard    | `GetClipboardText`, `SetClipboardText`                                           |
 | Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
 | Random       | `RandomInt`, `RandomUint`, `RandomFloat`, `RandomFloatRange`, `RandomBool`, `Chance`, `SetRandomSeed` |
-| Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D` |
+| Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D`, `SmoothStep`, `Fract`, `Hypot`, `Remap` |
 | Animation    | `EaseIn`, `EaseOut`, `EaseInOut`                                                 |
-| Conversions  | `ParseInt`, `ParseUint`, `ParseFloat` (and `value as string` in the language)    |
+| Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language) |
 | Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
-| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt` and their `…OutlineAt` variants, `DrawLineAt` |
-| Colours      | `RGBColor`, `RGBAColor`, `HSVColor`, `LerpColor`, `ColorWithAlpha`               |
+| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt` |
+| Canvases     | `CreateCanvas`, `UnloadCanvas`, `BeginCanvas`, `EndCanvas`, `ClearCanvas`, `DrawCanvasAt`, `DrawCanvasExAt` |
+| Colours      | `HexColor`, `RGBColor`, `RGBAColor`, `HSVColor`, `LerpColor`, `ColorWithAlpha`, `GetColorRed` / `Green` / `Blue` / `Alpha`, `LightenColor`, `DarkenColor`, `InvertColor` |
 | Camera       | `SetCamera`, `ResetCamera`, `ShakeCamera`, `GetMouseWorldX`, `GetMouseWorldY`    |
-| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `SetMusicVolume`, `SetMasterVolume`, `GetMasterVolume` |
+| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `SeekMusic`, `SetMusicVolume`, `SetMasterVolume`, `GetMasterVolume` |
 | Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `MeasureTextWidth`, `MeasureTextHeight` |
 | Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `IsPointInRect`, `IsPointInCircle` |
 | Shaders      | `LoadShader`, `UnloadShader`, `UseShader`                                        |
 | System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
-| Time         | `GetDeltaTime`, `GetElapsedTime`, `GetFPS`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
+| Time         | `GetDeltaTime`, `GetElapsedTime`, `GetFPS`, `GetActualTimestamp`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
 
 ### Mouse, random and maths
 
@@ -130,8 +134,36 @@ max_step)` moves by at most `max_step` without passing the target. `EaseIn(t)`,
 `Lerp`. `Noise2D(x, y, seed)` is a smooth gradient (Perlin) noise between -1 and 1,
 always the same for the same arguments (0 at whole coordinates: sample between them).
 `ParseInt` / `ParseUint` read decimal or `0x` / `0o` / `0b` prefixed text and
-`ParseFloat` a finite decimal number, `null` when the text is not one. To turn a value
-into text, cast it: `score as string` gives the text `LogInfo` would print.
+`ParseFloat` a finite decimal number, `null` when the text is not one (the string
+methods `to_int`, `to_uint` and `to_float` do the same). To turn a value into text,
+cast it: `score as string` gives the text `LogInfo` would print; `FormatFloat(x,
+decimals)` rounds it to at most 20 decimals.
+
+`SmoothStep(edge0, edge1, x)` is the smooth (Hermite) step from 0 to 1 between the
+edges, `Fract(x)` the part above `Floor(x)`, `Hypot(x, y)` the length of `(x, y)` and
+`Remap(value, from_min, from_max, to_min, to_max)` maps a range onto another, without
+clamping (`from_min` must differ from `from_max`).
+
+### Typed text, gamepads and window
+
+`GetCharPressed()` returns the characters typed since the last frame one at a time,
+in order, with the keyboard layout, dead keys and accents applied (`null` when there
+are none left): use it for text fields, and `IsKeyPressed` for game controls. Control
+characters (Enter, Backspace…) are not given: read them as keys.
+
+Up to four gamepads are numbered 0 to 3 in the order they connect; a number keeps its
+gamepad until it disconnects. Buttons are `APICA::GamepadButton` members, laid out like
+a common controller (`South` is the lower face button); `GetGamepadAxis(pad, axis)`
+gives the sticks from -1 to 1 (up and left negative, like the screen) and the triggers
+from 0 to 1, and 0 for a gamepad that is not connected (a pad number above 3 never
+is). A button or axis that is not a member of its enumeration throws `ArgumentError`.
+
+`SetFullscreen(true)` shows the application borderless on the whole screen;
+`IsFullscreen()` follows the user leaving it. `SetCursorVisible(false)` hides the mouse
+cursor over the window. `GetClipboardText()` and `SetClipboardText(text)` share text
+with the other programs of the desktop (`null` when the clipboard holds no text; a
+refused write is logged as a warning). These four need the `APP` right; each
+application keeps its own fullscreen and cursor state.
 
 ### Collisions, window and time
 
@@ -153,7 +185,7 @@ line of `text` drawn at `size`, `MeasureTextHeight` the height of all its lines.
 | Language       | two lowercase letters (`"en"`)          | `"fr"`     |
 | Birthday       | `"MM-DD"` (`"02-29"` allowed)           | `null`     |
 | Hour format    | `APICA::HourFormat.H12` or `.H24`       | `H24`      |
-| Favorite color | `0xAARRGGBB`, always returned opaque    | `0xFF3A7BD5` |
+| Favorite color | `builtin<color>`, always returned opaque | `0xFF3A7BD5` |
 
 The settings are saved to `settings.cfg` (one `key=value` per line) after each change
 and loaded at startup; a missing file or an invalid line gives the default. An invalid
@@ -206,32 +238,44 @@ compiler's README): `push`, `pop`, `insert`, `remove_at`, `remove` and `clear`.
 | `DrawLineAt(x1, y1, x2, y2, thickness, color)`             | a segment from `(x1, y1)` to `(x2, y2)`    |
 | `DrawTriangleAt(x1, y1, x2, y2, x3, y3, color)`            | a triangle of those three corners          |
 | `DrawTriangleOutlineAt(x1, y1, x2, y2, x3, y3, thickness, color)` | the outline of that triangle, drawn inside it |
+| `DrawPolygonAt(points, color)`                             | a polygon, `points` being `[x1, y1, x2, y2, …]` |
+| `DrawPolygonOutlineAt(points, thickness, color)`           | the outline of that polygon, centred on its sides, with round joints |
+| `DrawArcAt(x, y, radius, start_angle, end_angle, thickness, color)` | a part of the circle centred on `(x, y)`, from `start_angle` to `end_angle` |
+| `DrawSectorAt(x, y, radius, start_angle, end_angle, color)` | a pie slice of the disc centred on `(x, y)` |
+| `DrawPixelAt(x, y, color)`                                 | a square of one logical pixel at `(x, y)`  |
 
 Positions and lengths are logical pixels (`float`, integers accepted). A negative
 length throws `ArgumentError`; a shape of size zero (or a flat triangle) draws nothing.
-Edges are anti-aliased.
+Edges are anti-aliased. Angles are in radians, clockwise on the screen from the right
+(`0` points right, `APICA::PI / 2` down). A polygon may be concave, its corners in
+either order, but at most 256 of them and without crossing itself (`ArgumentError`).
 Shapes are drawn in call order with sprites and text, always with the built-in shape
 shader (`UseShader` does not apply to them).
 
 ### Colours
 
-Every colour (shapes, sprite tints, favorite color) is a `uint` `0xAARRGGBB`: alpha
-first, `0xFF` being opaque and `0x00` invisible. `0xFF8800` is therefore a fully
-transparent orange: write `0xFFFF8800`. A value above `0xFFFFFFFF` throws
-`ArgumentError`. `APICA::RGBColor(red, green, blue)` builds an opaque colour and
-`APICA::RGBAColor(red, green, blue, alpha)` a translucent one, from channels of 0 to
-255 (`ArgumentError` above; with literal channels, the colour is computed by the
-compiler, which reports a channel above 255). `SetWindowClearColor(r, g, b)` keeps its
-three channels: the background is always opaque.
+Every colour (shapes, sprite tints, text, clear colour, favorite color) is a
+`builtin<color>`: a `uint` `0xAARRGGBB` at runtime, alpha first, `0xFF` being opaque
+and `0x00` invisible. `APICA::HexColor(0xFFFF8800)` makes one from its value
+(`0xFF8800` would be a fully transparent orange), `APICA::RGBColor(red, green, blue)`
+an opaque one and `APICA::RGBAColor(red, green, blue, alpha)` a translucent one, from
+channels of 0 to 255. A channel above 255 or a value above `0xFFFFFFFF` throws
+`ArgumentError` (with literal arguments, the colour is computed by the compiler, which
+reports it). A plain number is not a colour: use `HexColor` or `as builtin<color>`.
+`SetWindowClearColor(color)` ignores the alpha: the background is always opaque.
 
 `HSVColor(hue, saturation, value)` gives the opaque colour of a hue in degrees (any
 value: `-120` is `240`) and a saturation and value from 0 to 1, for rainbows and colour
 cycles. `LerpColor(from, to, t)` mixes two colours, alpha included (`t` clamped to
 0..1), and `ColorWithAlpha(color, alpha)` changes only the alpha of a colour.
+`GetColorRed(color)`, `GetColorGreen`, `GetColorBlue` and `GetColorAlpha` read one
+channel (0 to 255); `LightenColor(color, amount)` and `DarkenColor(color, amount)` move
+it towards white or black (`amount` from 0 to 1) and `InvertColor` gives its opposite,
+all three keeping the alpha.
 
 ```apica
-const ORANGE: uint! = APICA::RGBColor(255, 136, 0)        // 0xFFFF8800
-const SHADOW: uint! = APICA::RGBAColor(0, 0, 0, 96)       // translucent black
+const ORANGE: builtin<color>! = APICA::RGBColor(255, 136, 0) // 0xFFFF8800
+const SHADOW = APICA::HexColor(0x60000000)                     // translucent black
 const FADED = APICA::ColorWithAlpha(ORANGE, 128)          // 0x80FF8800
 const RAINBOW = APICA::HSVColor(APICA::GetElapsedTime() * 90, 1, 1)
 ```
@@ -242,6 +286,31 @@ const RAINBOW = APICA::HSVColor(APICA::GetElapsedTime() * 90, 1, 1)
 tint)` draws a frame in the box at `(x, y)`, turned by `rotation` radians clockwise
 around the centre of the box, mirrored horizontally and/or vertically, and multiplied
 by `tint` (`0xFFFFFFFF` leaves it unchanged; a lower alpha makes it translucent).
+
+### Canvases
+
+A canvas is an image the application draws into and then draws like a sprite: for a
+minimap, a trail that builds up from frame to frame, or a scene drawn once.
+`CreateCanvas(width, height)` makes a transparent one of that many pixels (1 to 4096 a
+side, at most 16 per application) and returns a `builtin<canvas>`. Between
+`BeginCanvas(canvas)` and `EndCanvas()`, sprites, text and shapes are drawn into it, in
+its own pixels (the camera still applies, the shake does not). It keeps what is drawn
+until `ClearCanvas(canvas, color)` fills it again.
+
+`DrawCanvasAt(canvas, x, y)` draws it at its size, `DrawCanvasExAt(canvas, x, y, width,
+height, rotation, flip_x, flip_y, tint)` like `DrawSprite2DExAt`. A canvas cannot be
+drawn into itself; `UnloadCanvas(canvas)` frees it, and the canvases of an application
+are freed when it closes. An unknown canvas, a wrong size or a seventeenth canvas throws
+`ArgumentError`.
+
+```apica
+const trail = APICA::CreateCanvas(320, 180)
+// in update:
+APICA::BeginCanvas(trail)
+APICA::DrawCircleAt(player.x, player.y, 2, APICA::ColorWithAlpha(APICA::CYAN, 60))
+APICA::EndCanvas()
+APICA::DrawCanvasAt(trail, 0, 0)
+```
 
 ### Camera
 
@@ -269,11 +338,16 @@ the current shake and `ShakeCamera(0, 0)` stops it. The mouse position is not sh
 
 `LoadSound(path)` loads a WAV, Ogg Vorbis, MP3 or FLAC file from the application
 directory and returns its id; a missing, unsafe or unreadable file throws
-`ArgumentError`. `PlaySound(sound, volume)` plays it once, over the other sounds.
+`ArgumentError`; the id is a `builtin<sound>`. `PlaySound(sound, volume)` plays it once, over the other sounds.
 `PlayMusic(sound, looping, volume)` plays it as the music, a single channel replacing
 the previous music, controlled by `StopMusic`, `PauseMusic`, `ResumeMusic` and
 `SetMusicVolume`. `SetMasterVolume(volume)` scales every sound and the music of the
-application (`GetMasterVolume` reads it). Volumes go from 0 (silent) to 1; another
+application (`GetMasterVolume` reads it). `StopSound(sound)` stops every play of a
+sound and `IsSoundPlaying(sound)` tells whether one is still heard;
+`SetSoundPitch(sound, pitch)` sets the speed of its next plays (`1` normal, `2` an
+octave higher, above 0 and at most 16). `IsMusicPlaying()` is `false` when the music is
+paused, stopped or over; `GetMusicPosition()` is its position in seconds and
+`SeekMusic(seconds)` moves it there. Volumes go from 0 (silent) to 1; another
 value, or a sound the application has not loaded, throws `ArgumentError`.
 
 ```apica
@@ -286,6 +360,25 @@ A sound file is read once and decoded each time it plays (music streams from mem
 While an application is paused by another one, its sounds stop and its music waits; it
 resumes with its music and volume. Its sounds are unloaded when it closes. Without an
 audio device, the sound builtins work and nothing is heard.
+
+### Files
+
+Each application has its files in its own directory, the one holding its `.apb`
+(`apps/<NAME>/`). `OpenFile(path, mode)` opens one with a member of `APICA::FileMode`
+(`Read`, `Overwrite`, `Append`, `CreateNew` or `ReadWrite`; writing modes create the
+missing directories) and returns a `builtin<file>`; `ReadFile`, `ReadLine`, `WriteFile`,
+`WriteLine` and `CloseFile` use it. `FileExists`, `DeleteFile` (a file or an empty
+directory), `ListFiles` and `CreateDirectory` take a path.
+
+Paths are relative, separated by `/`, without `..` or `:`; a symbolic link cannot lead
+out of the directory. The `.apb` and `.apd` files and the icon of the application can
+be read but never written or deleted. An application keeps at most 64 files open; they
+stay open while it is paused by another one and are closed when it ends. Every failure
+throws `FileError`.
+
+`value.serialize()` and `text.deserialize()` turn values into text and back, with
+their exact types (`list<int!>[1, -2]`, `struct<Save>{name: "Ada", best: 12u}`):
+together with the files, they save the state of an application.
 
 ### Shaders
 
@@ -328,7 +421,7 @@ APICA::LognInfo(APICA::GetActualFormattedDateTime("%A %-d %B %Y, %H:%M"))
 
 ### Text
 
-Text uses a built-in 8×8 ASCII font, or a font image laid out as a 16×6 grid of the
+Text uses a built-in 8×8 ASCII font (`APICA::DEFAULT_FONT`), or a font image laid out as a 16×6 grid of the
 ASCII characters `0x20` to `0x7F`. Asset paths must be relative and cannot contain
 `..` or `:`. `DisplayTextColoredAt(font, text, x, y, size, color)` multiplies the
 colour of the glyphs by `color` (white glyphs take exactly that colour, a lower alpha
@@ -341,7 +434,7 @@ makes them translucent); `DisplayTextAt` keeps the colours of the font.
 | `src/runtime.rs` | Application stack, boot, app lookup, transitions, crash logging         |
 | `src/vm/`        | Bytecode reader, function discovery, specs, rights, interpreter, builtins |
 | `src/host/`      | `Host` trait and its headless implementation: logs, input, resources, render commands |
-| `src/graphics/`  | `winit` window, `wgpu` renderer and `rodio` audio player (`gui` feature) |
+| `src/graphics/`  | `winit` window, `wgpu` renderer, `rodio` audio player, `gilrs` gamepads and `arboard` clipboard (`gui` feature) |
 | `src/test_runner.rs` | `Apica --test`                                                      |
 
 The VM never touches the window: builtins call the `Host`, which records render and

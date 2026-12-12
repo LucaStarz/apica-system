@@ -275,6 +275,9 @@ impl SystemRuntime {
                 }
             };
 
+        // The application cannot change its own icon.
+        self.host.app_icon = vm.specs.icon.clone();
+
         if vm.specs.logger_enabled {
             let log_file = self.logs_dir.join(format!("{app_name}.log"));
             self.host
