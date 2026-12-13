@@ -2,6 +2,7 @@ pub mod apps;
 pub mod datetime;
 pub mod distribuable;
 pub mod files;
+pub mod font;
 pub mod geometry;
 pub mod headless;
 pub mod paths;
@@ -18,7 +19,7 @@ use apica_common::constants::blend_mode::ApicaBlendMode;
 pub use paths::is_valid_app_name;
 #[cfg(feature = "gui")]
 pub use types::RenderCommand;
-pub use types::{AudioStatus, Camera, GamepadState, LogLevel, Rgba, Shape, ShapeKind};
+pub use types::{AudioStatus, Camera, CameraSetup, GamepadState, LogLevel, Rgba, Shape, ShapeKind};
 
 pub trait Host {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool);
@@ -162,7 +163,11 @@ pub trait Host {
     fn get_actual_formatted_datetime(&self, format: &str) -> Result<String, String>;
     fn get_actual_milli_timestamp(&self) -> u64;
 
-    fn load_font(&mut self, path: &str) -> Option<u64>;
+    /// Loads a TrueType or OpenType file, or an image of glyphs; `Err` holds the reason it
+    /// cannot be loaded.
+    fn load_font(&mut self, path: &str) -> Result<u64, String>;
+    /// The font `id` if it has glyphs of their own widths, `None` for the others.
+    fn get_vector_font(&self, id: u64) -> Option<&font::VectorFont>;
     fn unload_font(&mut self, id: u64);
     /// Draws `text` at `position`, the colour of its glyphs multiplied by `color`.
     fn display_text_at(&mut self, font: u64, text: &str, position: (f64, f64), size: f64, color: Rgba);
@@ -170,6 +175,9 @@ pub trait Host {
     /// Camera of the following draws (`Camera::IDENTITY` to draw on the screen).
     fn set_camera(&mut self, camera: Camera);
     fn get_camera(&self) -> Camera;
+    /// Computes the camera again from what the application asks of it.
+    fn set_up_camera(&mut self, setup: CameraSetup);
+    fn get_camera_setup(&self) -> CameraSetup;
     /// How the following draws mix with what is below them.
     fn set_blend_mode(&mut self, mode: ApicaBlendMode);
     /// Keeps the following draws inside the rectangle (and the one of the clip already

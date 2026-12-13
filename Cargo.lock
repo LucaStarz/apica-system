@@ -126,13 +126,14 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apica-common"
-version = "0.11.0"
-source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.11.0#ac5371c8ffaae0a682100a364678a0d0a6820569"
+version = "0.12.0"
+source = "git+https://github.com/LucaStarz/apica-common.git?tag=v0.12.0#bfb5e7299b7d699a3efe73f841ab014a05cd7c84"
 
 [[package]]
 name = "apica-system"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
+ "ab_glyph",
  "apica-common",
  "arboard",
  "bytemuck",

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0]
+
+Requires `apica-common` 0.12.0.
+
+### Added
+
+- The opcodes of `foreach` (`BuildIterator` and `NextElement`), also over a reference to a
+  list or a dict, whose elements can then be modified.
+- Runtime errors are located: the crash message in the log and `Apica --test` show the calls
+  being run with their file and line (`at Enemy.hit (src/enemy.apc:42)`), also for an endless
+  loop or recursion, and `error.stack_trace` holds them. The application must be compiled by
+  `apic` 0.12.0, without `--no-debug`.
+- The opcodes of `??` and of the references to an element (`JumpIfNotNull` and `ElementRef`).
+- `LoadFont` takes TrueType and OpenType fonts (`.ttf`, `.otf`): smooth at any size, with
+  characters of their own widths, which the measures, the alignment and the wrapping of
+  the text follow. An unreadable or invalid file is an `ArgumentError`.
+- The built-in font has the accented capitals of the European languages, the missing ASCII
+  characters (the apostrophe, `%`, `&`, `[`…) and `« » … € £ ° × ÷ ¿ ¡ ©`.
+- `MoveRectInTilemap`: `MoveRect` against the solid tiles of a map.
+- `GetAnimationFrame`: the frame of a spritesheet animation at a given time.
+- `WorldToScreenX`, `WorldToScreenY`, `SetCameraBounds` and `SetCameraRotation`.
+
+### Changed
+
+- A character a font does not have is drawn as the closest one it has (`é` as `e`, `’` as
+  `'`), rather than as a question mark.
+
+### Fixed
+
+- A `null` variable that was assigned a constant could not be assigned again.
+
 ## [0.11.0]
 
 Requires `apica-common` 0.11.0.
@@ -377,7 +408,8 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.12.0
 [0.11.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.11.0
 [0.10.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.10.0
 [0.9.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.9.0

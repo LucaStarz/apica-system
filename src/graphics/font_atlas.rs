@@ -1,46 +1,137 @@
+//! The built-in font, and the grid of the glyphs of a font loaded from an image.
+
+use crate::host::font::{base_letter, simplified};
+
+/// Grid of a font loaded from an image: the ASCII characters from the space.
 pub const FONT_ATLAS_COLS: u64 = 16;
 pub const FONT_ATLAS_ROWS: u64 = 6;
+/// The built-in font has more characters, below the ASCII ones.
+pub const BUILTIN_FONT_ROWS: u64 = FONT_ATLAS_ROWS + (EXTRA_GLYPHS.len() as u64).div_ceil(FONT_ATLAS_COLS);
 pub const FONT_GLYPH_W: u32 = 8;
 pub const FONT_GLYPH_H: u32 = 8;
 pub const FONT_ATLAS_WIDTH: u32 = (FONT_ATLAS_COLS as u32) * FONT_GLYPH_W;
-pub const FONT_ATLAS_HEIGHT: u32 = (FONT_ATLAS_ROWS as u32) * FONT_GLYPH_H;
+pub const BUILTIN_FONT_HEIGHT: u32 = (BUILTIN_FONT_ROWS as u32) * FONT_GLYPH_H;
 
 pub fn generate_builtin_font_rgba() -> Vec<u8> {
-    let mut rgba = vec![0u8; (FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT * 4) as usize];
-
-    for ascii in 0x20u8..=0x7Fu8 {
-        let idx = (ascii - 0x20) as u32;
+    let mut rgba = vec![0u8; (FONT_ATLAS_WIDTH * BUILTIN_FONT_HEIGHT * 4) as usize];
+    let glyphs = (0x20u8..=0x7Fu8).map(glyph_8x8).chain(EXTRA_GLYPHS.iter().map(|(_, glyph)| *glyph));
+    for (idx, glyph) in (0u32..).zip(glyphs) {
         let grid_col = idx % (FONT_ATLAS_COLS as u32);
         let grid_row = idx / (FONT_ATLAS_COLS as u32);
-        let glyph = glyph_8x8(ascii);
-
         for (row, &bits) in glyph.iter().enumerate() {
             for col in 0..8u32 {
                 if (bits >> (7 - col)) & 1 != 0 {
                     let px = grid_col * FONT_GLYPH_W + col;
                     let py = grid_row * FONT_GLYPH_H + (row as u32);
                     let offset = ((py * FONT_ATLAS_WIDTH + px) * 4) as usize;
-                    rgba[offset] = 255;
-                    rgba[offset + 1] = 255;
-                    rgba[offset + 2] = 255;
-                    rgba[offset + 3] = 255;
+                    rgba[offset..offset + 4].fill(255);
                 }
             }
         }
     }
-
     rgba
 }
 
-#[inline]
-pub fn ascii_to_glyph_frame(ch: char) -> Option<u64> {
-    let code = ch as u32;
-    if (0x20..=0x7F).contains(&code) {
-        Some(u64::from(code - 0x20))
-    } else {
-        Some(u64::from(b'?' - 0x20))
-    }
+/// Frame of `ch` in the grid of a font: its own glyph, that of the closest character the
+/// font has (`é` is `e` in a font loaded from an image), or the question mark.
+pub fn glyph_frame(ch: char, is_builtin: bool) -> u64 {
+    let own_frame = |ch: char| {
+        let code = u32::from(ch);
+        if (0x20..=0x7F).contains(&code) {
+            return Some(u64::from(code - 0x20));
+        }
+        if !is_builtin {
+            return None;
+        }
+        // The built-in font draws the small letters as capitals.
+        let mut upper = ch.to_uppercase();
+        let capital = upper.next().filter(|_| upper.next().is_none()).unwrap_or(ch);
+        let index = EXTRA_GLYPHS.iter().position(|(c, _)| *c == ch || *c == capital)?;
+        Some(0x60 + index as u64)
+    };
+    let simple = simplified(ch);
+    [ch, simple, base_letter(simple)].into_iter().find_map(own_frame).unwrap_or(u64::from(b'?' - 0x20))
 }
+
+/// Accents, two pixels high.
+const ACUTE: [u8; 2] = [0x0C, 0x18];
+const GRAVE: [u8; 2] = [0x30, 0x18];
+const CIRCUMFLEX: [u8; 2] = [0x38, 0x6C];
+const DIAERESIS: [u8; 2] = [0x6C, 0x6C];
+const TILDE: [u8; 2] = [0x76, 0xDC];
+const RING: [u8; 2] = [0x38, 0x38];
+const CARON: [u8; 2] = [0x6C, 0x38];
+
+const SMALL_A: [u8; 4] = [0x7C, 0xC6, 0xFE, 0xC6];
+const SMALL_C: [u8; 4] = [0x7E, 0xC0, 0xC0, 0x7E];
+const SMALL_I: [u8; 4] = [0x3C, 0x18, 0x18, 0x3C];
+const SMALL_N: [u8; 4] = [0xE6, 0xF6, 0xDE, 0xCE];
+const SMALL_O: [u8; 4] = [0x7C, 0xC6, 0xC6, 0x7C];
+const SMALL_S: [u8; 4] = [0x7E, 0xF0, 0x1E, 0xFC];
+const SMALL_U: [u8; 4] = [0xC6, 0xC6, 0xC6, 0x7C];
+const SMALL_Y: [u8; 4] = [0x66, 0x3C, 0x18, 0x3C];
+const SMALL_Z: [u8; 4] = [0xFE, 0x1C, 0x70, 0xFE];
+
+const fn accented(accent: [u8; 2], letter: [u8; 4]) -> [u8; 8] {
+    [accent[0], accent[1], 0x00, letter[0], letter[1], letter[2], letter[3], 0x00]
+}
+
+/// An `E` needs five pixels: its accent touches it.
+const fn accented_e(accent: [u8; 2]) -> [u8; 8] {
+    [accent[0], accent[1], 0xFE, 0xC0, 0xF8, 0xC0, 0xFE, 0x00]
+}
+
+/// Characters of the built-in font beyond ASCII, in capitals.
+const EXTRA_GLYPHS: &[(char, [u8; 8])] = &[
+    ('À', accented(GRAVE, SMALL_A)),
+    ('Á', accented(ACUTE, SMALL_A)),
+    ('Â', accented(CIRCUMFLEX, SMALL_A)),
+    ('Ã', accented(TILDE, SMALL_A)),
+    ('Ä', accented(DIAERESIS, SMALL_A)),
+    ('Å', accented(RING, SMALL_A)),
+    ('È', accented_e(GRAVE)),
+    ('É', accented_e(ACUTE)),
+    ('Ê', accented_e([0x10, 0x28])),
+    ('Ë', accented_e([0x6C, 0x00])),
+    ('Ì', accented(GRAVE, SMALL_I)),
+    ('Í', accented(ACUTE, SMALL_I)),
+    ('Î', accented(CIRCUMFLEX, SMALL_I)),
+    ('Ï', accented(DIAERESIS, SMALL_I)),
+    ('Ñ', accented(TILDE, SMALL_N)),
+    ('Ò', accented(GRAVE, SMALL_O)),
+    ('Ó', accented(ACUTE, SMALL_O)),
+    ('Ô', accented(CIRCUMFLEX, SMALL_O)),
+    ('Õ', accented(TILDE, SMALL_O)),
+    ('Ö', accented(DIAERESIS, SMALL_O)),
+    ('Ù', accented(GRAVE, SMALL_U)),
+    ('Ú', accented(ACUTE, SMALL_U)),
+    ('Û', accented(CIRCUMFLEX, SMALL_U)),
+    ('Ü', accented(DIAERESIS, SMALL_U)),
+    ('Ý', accented(ACUTE, SMALL_Y)),
+    ('Ÿ', accented(DIAERESIS, SMALL_Y)),
+    ('Ć', accented(ACUTE, SMALL_C)),
+    ('Č', accented(CARON, SMALL_C)),
+    ('Š', accented(CARON, SMALL_S)),
+    ('Ž', accented(CARON, SMALL_Z)),
+    ('Ç', [0x3C, 0x66, 0xC0, 0xC0, 0x66, 0x3C, 0x08, 0x18]),
+    ('Œ', [0x7E, 0xD8, 0xD8, 0xDE, 0xD8, 0xD8, 0x7E, 0x00]),
+    ('Æ', [0x3E, 0x78, 0xD8, 0xFE, 0xD8, 0xD8, 0xDE, 0x00]),
+    ('Ø', [0x7A, 0xC4, 0xCE, 0xD6, 0xE6, 0x46, 0xBC, 0x00]),
+    ('Ł', [0xF0, 0x60, 0x68, 0x70, 0xE2, 0x66, 0xFE, 0x00]),
+    ('ß', [0x78, 0xCC, 0xCC, 0xD8, 0xCC, 0xC6, 0xDC, 0x00]),
+    ('«', [0x00, 0x36, 0x6C, 0xD8, 0x6C, 0x36, 0x00, 0x00]),
+    ('»', [0x00, 0xD8, 0x6C, 0x36, 0x6C, 0xD8, 0x00, 0x00]),
+    ('¿', [0x30, 0x00, 0x30, 0x30, 0x60, 0xC6, 0x7C, 0x00]),
+    ('¡', [0x18, 0x00, 0x18, 0x18, 0x3C, 0x3C, 0x18, 0x00]),
+    ('°', [0x38, 0x6C, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    ('·', [0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00]),
+    ('…', [0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0xDB, 0x00]),
+    ('€', [0x3E, 0x60, 0xF8, 0x60, 0xF8, 0x60, 0x3E, 0x00]),
+    ('£', [0x3C, 0x66, 0x60, 0xF8, 0x60, 0x60, 0xFE, 0x00]),
+    ('×', [0x00, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0x00, 0x00]),
+    ('÷', [0x00, 0x18, 0x00, 0x7E, 0x00, 0x18, 0x00, 0x00]),
+    ('©', [0x7C, 0x82, 0xBA, 0xA2, 0xBA, 0x82, 0x7C, 0x00]),
+];
 
 const fn glyph_8x8(c: u8) -> [u8; 8] {
     match c {
@@ -95,6 +186,60 @@ const fn glyph_8x8(c: u8) -> [u8; 8] {
         b'Y' | b'y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x3C, 0x00],
         b'Z' | b'z' => [0xFE, 0xC6, 0x8C, 0x18, 0x32, 0x66, 0xFE, 0x00],
         b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0x00],
+        b'$' => [0x18, 0x7E, 0xD8, 0x7C, 0x1A, 0xFC, 0x18, 0x00],
+        b'%' => [0xC6, 0xCC, 0x18, 0x30, 0x60, 0xCC, 0x8C, 0x00],
+        b'&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
+        b'\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'*' => [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00],
+        b';' => [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30],
+        b'<' => [0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00],
+        b'>' => [0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60, 0x00],
+        b'@' => [0x7C, 0xC6, 0xDE, 0xDE, 0xDC, 0xC0, 0x7C, 0x00],
+        b'[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
+        b'\\' => [0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x02, 0x00],
+        b']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
+        b'^' => [0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00],
+        b'`' => [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'{' => [0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E, 0x00],
+        b'|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+        b'}' => [0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70, 0x00],
+        b'~' => [0x00, 0x00, 0x76, 0xDC, 0x00, 0x00, 0x00, 0x00],
         _ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_frames() {
+        let index = |c: char| 0x60 + EXTRA_GLYPHS.iter().position(|(glyph, _)| *glyph == c).unwrap() as u64;
+        let letter = |c: char| u64::from(c) - 0x20;
+        let builtin = |c| glyph_frame(c, true);
+        assert_eq!([builtin(' '), builtin('A'), builtin('~')], [0, letter('A'), letter('~')]);
+        assert_eq!([builtin('É'), builtin('é'), builtin('ç')], [index('É'), index('É'), index('Ç')]);
+        assert_eq!([builtin('ÿ'), builtin('ß'), builtin('œ')], [index('Ÿ'), index('ß'), index('Œ')]);
+        assert_eq!([builtin('ő'), builtin('’')], [letter('o'), letter('\'')], "the closest character");
+        assert_eq!([builtin('語'), builtin('\r')], [letter('?'); 2]);
+
+        let image = |c| glyph_frame(c, false);
+        assert_eq!([image('a'), image('é'), image('Ç')], [letter('a'), letter('e'), letter('C')]);
+        assert_eq!([image('«'), image('…')], [letter('?'), letter('.')]);
+    }
+
+    #[test]
+    fn every_glyph_is_drawn() {
+        let mut glyphs: Vec<[u8; 8]> = (b'!'..=b'~').map(glyph_8x8).collect();
+        assert!(!glyphs.contains(&glyph_8x8(0x7F)), "no box in place of a character");
+        glyphs.retain(|g| g.iter().any(|row| *row != 0));
+        assert_eq!(glyphs.len(), 94);
+
+        for (i, (c, glyph)) in EXTRA_GLYPHS.iter().enumerate() {
+            let others = || EXTRA_GLYPHS.iter().skip(i + 1);
+            assert!(others().all(|(other, g)| other != c && g != glyph), "{c} is there twice");
+        }
+        let rgba = generate_builtin_font_rgba();
+        assert_eq!(rgba.len(), (FONT_ATLAS_WIDTH * BUILTIN_FONT_HEIGHT * 4) as usize);
     }
 }

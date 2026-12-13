@@ -1,11 +1,18 @@
 //! Layout of the text drawn by `APICA::DisplayTextAt`, shared by the renderer and
-//! `APICA::MeasureTextWidth` / `MeasureTextHeight`: every glyph is a `size` x `size`
-//! square, and `\n` starts a new line `size * LINE_SPACING` lower.
+//! `APICA::MeasureTextWidth` / `MeasureTextHeight`. Every glyph of the built-in font and
+//! of a font loaded from an image is a `size` x `size` square; those of a
+//! [`VectorFont`] have their own width. `\n` starts a new line `size * LINE_SPACING`
+//! lower.
 
+use crate::host::font::VectorFont;
 use apica_common::constants::text_align::ApicaTextAlign;
 
 /// Distance between two lines, in glyph sizes.
 pub const LINE_SPACING: f64 = 1.2;
+
+/// Part of the size of a glyph a line can be wider than its limit by: sums of floats are
+/// not exact.
+const WIDTH_TOLERANCE: f64 = 1e-6;
 
 /// Size of a glyph drawn at `size` (never below one logical pixel).
 #[inline]
@@ -13,53 +20,73 @@ pub fn glyph_size(size: f64) -> f64 {
     size.max(1.0)
 }
 
+/// Distance from `ch` to the next character, drawn at `size` with `font` (`None`: a font
+/// of square glyphs).
+pub fn advance(font: Option<&VectorFont>, ch: char, size: f64) -> f64 {
+    let size = glyph_size(size);
+    font.map_or(size, |font| font.advance(ch, size))
+}
+
+/// Width of `line`, which has no line break.
+fn line_width(font: Option<&VectorFont>, line: &str, size: f64) -> f64 {
+    match font {
+        None => line.chars().count() as f64 * glyph_size(size),
+        Some(_) => line.chars().map(|c| advance(font, c, size)).sum(),
+    }
+}
+
 /// Width and height of `text` drawn at `size`, in logical pixels: the longest line,
 /// and the lines from the top of the first to the bottom of the last. An empty text
 /// is one empty line: `(0, size)`.
-pub fn measure_text(text: &str, size: f64) -> (f64, f64) {
+pub fn measure_text(font: Option<&VectorFont>, text: &str, size: f64) -> (f64, f64) {
     let glyph = glyph_size(size);
     let mut lines = 0usize;
-    let mut longest = 0usize;
+    let mut longest = 0.0f64;
     for line in text.split('\n') {
         lines += 1;
-        longest = longest.max(line.chars().count());
+        longest = longest.max(line_width(font, line, size));
     }
-    (longest as f64 * glyph, glyph + (lines - 1) as f64 * glyph * LINE_SPACING)
+    (longest, glyph + (lines - 1) as f64 * glyph * LINE_SPACING)
 }
 
 /// `text` with line breaks added so that no line is wider than `max_width` at `size`:
 /// between words when possible, inside a word wider than a line otherwise (a line holds
 /// at least one character). The spaces where a line breaks are dropped.
-pub fn wrap_text(text: &str, max_width: f64, size: f64) -> String {
-    let columns = ((max_width / glyph_size(size)) as usize).max(1);
+pub fn wrap_text(font: Option<&VectorFont>, text: &str, max_width: f64, size: f64) -> String {
+    let limit = max_width + glyph_size(size) * WIDTH_TOLERANCE;
+    let space = advance(font, ' ', size);
     let mut wrapped = String::with_capacity(text.len());
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             wrapped.push('\n');
         }
-        // Characters on the current line, and spaces waiting for the next word.
-        let mut used = 0;
+        // Width of the current line, and spaces waiting for the next word.
+        let mut used = 0.0;
+        let mut is_empty = true;
         let mut spaces = 0;
         for (j, word) in line.split(' ').enumerate() {
             spaces += usize::from(j > 0);
-            let length = word.chars().count();
-            if length == 0 {
+            if word.is_empty() {
                 continue;
             }
-            if used + spaces + length <= columns {
+            let gap = spaces as f64 * space;
+            if used + gap + line_width(font, word, size) <= limit {
                 wrapped.extend(std::iter::repeat_n(' ', spaces));
-                used += spaces;
-            } else if used > 0 {
+                used += gap;
+            } else if !is_empty {
                 wrapped.push('\n');
-                used = 0;
+                used = 0.0;
+                is_empty = true;
             }
             for c in word.chars() {
-                if used == columns {
+                let width = advance(font, c, size);
+                if !is_empty && used + width > limit {
                     wrapped.push('\n');
-                    used = 0;
+                    used = 0.0;
                 }
                 wrapped.push(c);
-                used += 1;
+                used += width;
+                is_empty = false;
             }
             spaces = 0;
         }
@@ -69,10 +96,15 @@ pub fn wrap_text(text: &str, max_width: f64, size: f64) -> String {
 
 /// The lines of `text`, each with its top-left corner from the point the text is aligned
 /// on.
-pub fn align_lines(text: &str, size: f64, align: ApicaTextAlign) -> impl Iterator<Item = (f64, f64, &str)> {
+pub fn align_lines<'a>(
+    font: Option<&VectorFont>,
+    text: &'a str,
+    size: f64,
+    align: ApicaTextAlign,
+) -> impl Iterator<Item = (f64, f64, &'a str)> {
     let glyph = glyph_size(size);
     text.split('\n').enumerate().map(move |(i, line)| {
-        let width = line.chars().count() as f64 * glyph;
+        let width = line_width(font, line, size);
         let x = match align {
             ApicaTextAlign::Left => 0.0,
             ApicaTextAlign::Center => -width / 2.0,
@@ -86,22 +118,28 @@ pub fn align_lines(text: &str, size: f64, align: ApicaTextAlign) -> impl Iterato
 mod tests {
     use super::*;
 
+    fn vector_font() -> VectorFont {
+        VectorFont::parse(crate::host::font::tests::font_bytes()).unwrap()
+    }
+
     #[test]
     fn wraps_between_words() {
-        assert_eq!(wrap_text("the quick brown fox", 80.0, 8.0), "the quick\nbrown fox");
-        assert_eq!(wrap_text("one two", 56.0, 8.0), "one two", "a line exactly as wide");
-        assert_eq!(wrap_text("a  b", 100.0, 8.0), "a  b", "spaces inside a line are kept");
-        assert_eq!(wrap_text("ab   cd", 24.0, 8.0), "ab\ncd");
-        assert_eq!(wrap_text("abcdefgh ij", 24.0, 8.0), "abc\ndef\ngh\nij", "a word wider than a line is cut");
-        assert_eq!(wrap_text("a\n\nbc d", 16.0, 8.0), "a\n\nbc\nd", "the line breaks of the text are kept");
-        assert_eq!(wrap_text("abc", 0.0, 8.0), "a\nb\nc", "at least one character a line");
-        assert_eq!(wrap_text("", 80.0, 8.0), "");
-        assert_eq!(wrap_text("éà ü", 16.0, 8.0), "éà\nü");
+        let wrap = |text, max_width| wrap_text(None, text, max_width, 8.0);
+        assert_eq!(wrap("the quick brown fox", 80.0), "the quick\nbrown fox");
+        assert_eq!(wrap("one two", 56.0), "one two", "a line exactly as wide");
+        assert_eq!(wrap("a  b", 100.0), "a  b", "spaces inside a line are kept");
+        assert_eq!(wrap("ab   cd", 24.0), "ab\ncd");
+        assert_eq!(wrap("abcdefgh ij", 24.0), "abc\ndef\ngh\nij", "a word wider than a line is cut");
+        assert_eq!(wrap("a\n\nbc d", 16.0), "a\n\nbc\nd", "the line breaks of the text are kept");
+        assert_eq!(wrap("abc", 0.0), "a\nb\nc", "at least one character a line");
+        assert_eq!(wrap("", 80.0), "");
+        assert_eq!(wrap("éà ü", 16.0), "éà\nü");
+        assert_eq!(wrap_text(None, "0123456789", 10.0 * 8.1, 8.1), "0123456789", "sums of floats are not exact");
     }
 
     #[test]
     fn aligns_every_line() {
-        let lines = |align| align_lines("abcd\nab", 10.0, align).collect::<Vec<_>>();
+        let lines = |align| align_lines(None, "abcd\nab", 10.0, align).collect::<Vec<_>>();
         assert_eq!(lines(ApicaTextAlign::Left), [(0.0, 0.0, "abcd"), (0.0, 12.0, "ab")]);
         assert_eq!(lines(ApicaTextAlign::Center), [(-20.0, 0.0, "abcd"), (-10.0, 12.0, "ab")]);
         assert_eq!(lines(ApicaTextAlign::Right), [(-40.0, 0.0, "abcd"), (-20.0, 12.0, "ab")]);
@@ -109,9 +147,22 @@ mod tests {
 
     #[test]
     fn measures_the_longest_line_and_every_line() {
-        assert_eq!(measure_text("SCORE", 8.0), (40.0, 8.0));
-        assert_eq!(measure_text("ab\nabcd\n", 10.0), (40.0, 10.0 + 2.0 * 12.0));
-        assert_eq!(measure_text("", 8.0), (0.0, 8.0));
-        assert_eq!(measure_text("é!", 0.5), (2.0, 1.0), "chars, and at least one pixel");
+        assert_eq!(measure_text(None, "SCORE", 8.0), (40.0, 8.0));
+        assert_eq!(measure_text(None, "ab\nabcd\n", 10.0), (40.0, 10.0 + 2.0 * 12.0));
+        assert_eq!(measure_text(None, "", 8.0), (0.0, 8.0));
+        assert_eq!(measure_text(None, "é!", 0.5), (2.0, 1.0), "chars, and at least one pixel");
+    }
+
+    #[test]
+    fn vector_fonts_have_their_own_widths() {
+        let font = vector_font();
+        let font = Some(&font);
+        // `A` is 6 wide at size 10, `i` 3 and a space 2.5.
+        assert_eq!(measure_text(font, "iA i\nAA", 10.0), (14.5, 22.0));
+        assert_eq!(measure_text(font, "i", 0.1), (0.3, 1.0), "at least one pixel high");
+        assert_eq!(wrap_text(font, "ii ii A", 14.5, 10.0), "ii ii\nA");
+        assert_eq!(wrap_text(font, "AAii", 12.0, 10.0), "AA\nii");
+        let lines: Vec<_> = align_lines(font, "AA\ni", 10.0, ApicaTextAlign::Right).collect();
+        assert_eq!(lines, [(-12.0, 0.0, "AA"), (-3.0, 12.0, "i")]);
     }
 }

@@ -1,6 +1,7 @@
 use apica_common::bytecodes::{ApicaBytecode, TypeBytecode};
 use apica_common::bytecodes::format::{MAX_STRING_BYTES, MAX_TYPE_DEPTH};
 use apica_common::values::TypeValue;
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VmError {
@@ -11,7 +12,54 @@ pub enum VmError {
     UndefinedFunction(u16),
     FuelExhausted,
     Aborted,
-    UnhandledException { name: String, details: String },
+    UnhandledException { name: String, details: String, stack_trace: Vec<String> },
+}
+
+/// Starts the line of a stack trace that only counts calls.
+pub const HIDDEN_CALLS_MARK: char = '…';
+
+/// What stopped the code of an application, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VmFailure {
+    pub error: VmError,
+    /// The calls being run, the innermost first. Empty when the bytecode has no debug
+    /// information.
+    pub stack_trace: Vec<String>,
+}
+
+impl From<VmError> for VmFailure {
+    fn from(mut error: VmError) -> Self {
+        let stack_trace = match &mut error {
+            VmError::UnhandledException { stack_trace, .. } => std::mem::take(stack_trace),
+            _ => Vec::new(),
+        };
+        Self { error, stack_trace }
+    }
+}
+
+impl fmt::Display for VmFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.error {
+            VmError::UnhandledException { name, details, .. } => {
+                write!(f, "Unhandled exception `{name}`")?;
+                if !details.is_empty() {
+                    write!(f, ": {details}")?;
+                }
+            }
+            VmError::FuelExhausted => {
+                write!(f, "VM fatal error: too many instructions in one frame (an endless loop?)")?;
+            }
+            VmError::StackOverflow => {
+                write!(f, "VM fatal error: stack overflow (an endless recursion?)")?;
+            }
+            other => write!(f, "VM fatal error: {other:?}")?,
+        }
+        for call in &self.stack_trace {
+            let at = if call.starts_with(HIDDEN_CALLS_MARK) { "" } else { "at " };
+            write!(f, "\n    {at}{call}")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]

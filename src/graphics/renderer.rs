@@ -1,8 +1,10 @@
 use crate::host::text;
 use crate::graphics::font_atlas::{
-    FONT_ATLAS_COLS, FONT_ATLAS_HEIGHT, FONT_ATLAS_ROWS, FONT_ATLAS_WIDTH, ascii_to_glyph_frame,
-    generate_builtin_font_rgba,
+    BUILTIN_FONT_HEIGHT, BUILTIN_FONT_ROWS, FONT_ATLAS_COLS, FONT_ATLAS_ROWS, FONT_ATLAS_WIDTH,
+    generate_builtin_font_rgba, glyph_frame,
 };
+use crate::graphics::glyph_cache::{CachedGlyph, GlyphCache, PAGE_SIZE, raster_size};
+use crate::host::font::VectorFont;
 use crate::host::types::{BUILTIN_SHADER_ID, Clip, DEFAULT_CLEAR_COLOR, Gradient};
 use crate::host::{Camera, HeadlessHost, RenderCommand, Rgba, Shape, ShapeKind};
 use apica_common::constants::blend_mode::{ALL_BLEND_MODES, ApicaBlendMode};
@@ -15,6 +17,14 @@ use std::time::Instant;
 use winit::window::Window;
 
 const BUILTIN_FONT_SHEET_ID: u64 = 0;
+
+/// Marks the ids of the sheets that are not those of an application: the image of a font,
+/// and a page of glyphs.
+const FONT_SHEET_FLAG: u64 = 1 << 63;
+const GLYPH_PAGE_FLAG: u64 = 1 << 62;
+
+/// Logical pixels the tiles of a map overlap by when the camera is turned.
+const SEAM: f32 = 0.02;
 
 const SHADER_PRELUDE: &str = include_str!("shader_prelude.wgsl");
 const BUILTIN_SHADER: &str = include_str!("builtin_shader.wgsl");
@@ -42,9 +52,9 @@ struct SpriteInstance {
 }
 
 impl SpriteInstance {
-    /// An upright, untinted sprite.
-    fn plain(pos_size: [f32; 4], uv_rect: [f32; 4]) -> Self {
-        Self { pos_size, uv_rect, params: [0.0; 4], fade: [0.0; 4] }
+    /// An untinted sprite turned by `angle` radians.
+    fn turned(pos_size: [f32; 4], uv_rect: [f32; 4], angle: f64) -> Self {
+        Self { pos_size, uv_rect, params: [angle as f32, 0.0, 0.0, 0.0], fade: [0.0; 4] }
     }
 }
 
@@ -439,6 +449,13 @@ struct GpuSpritesheet {
     rows: u64,
 }
 
+/// How the text of a font is drawn.
+enum GpuFont {
+    /// Square glyphs, from the grid of this sheet.
+    Grid(u64),
+    Vector(VectorFont),
+}
+
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -465,7 +482,12 @@ pub struct GpuRenderer {
     shape_pipeline: BlendedPipelines,
     shape_buffer: InstanceBuffer,
     spritesheets: HashMap<u64, GpuSpritesheet>,
-    fonts: HashMap<u64, u64>,
+    fonts: HashMap<u64, GpuFont>,
+    glyphs: GlyphCache,
+    /// Textures of the glyph pages, which are drawn like spritesheets.
+    glyph_pages: HashMap<u64, wgpu::Texture>,
+    /// Smooth sampler of the glyph pages.
+    glyph_sampler: wgpu::Sampler,
     logical_size: (u32, u32),
     clear_color: wgpu::Color,
     /// Camera of the next draws, set by `RenderCommand::SetCamera`.
@@ -583,6 +605,13 @@ impl GpuRenderer {
             ..Default::default()
         });
 
+        let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("apica_glyph_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let param_buffer = ParamBuffer::new(&device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("apica_pipeline_layout"),
@@ -647,6 +676,9 @@ impl GpuRenderer {
             shape_buffer,
             spritesheets: HashMap::new(),
             fonts: HashMap::new(),
+            glyphs: GlyphCache::default(),
+            glyph_pages: HashMap::new(),
+            glyph_sampler,
             logical_size: initial_logical_size,
             clear_color: rgb_to_color(DEFAULT_CLEAR_COLOR, format.is_srgb()),
             camera: Camera::IDENTITY,
@@ -659,9 +691,9 @@ impl GpuRenderer {
             BUILTIN_FONT_SHEET_ID,
             &font_rgba,
             FONT_ATLAS_WIDTH,
-            FONT_ATLAS_HEIGHT,
+            BUILTIN_FONT_HEIGHT,
             FONT_ATLAS_COLS,
-            FONT_ATLAS_ROWS,
+            BUILTIN_FONT_ROWS,
         );
 
         Ok(renderer)
@@ -789,7 +821,7 @@ impl GpuRenderer {
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.texture_bind_group(&view);
+        let bind_group = self.texture_bind_group(&view, &self.sampler);
 
         self.spritesheets.insert(
             id,
@@ -804,8 +836,8 @@ impl GpuRenderer {
         true
     }
 
-    /// Bind group sampling the texture `view`.
-    fn texture_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// Bind group sampling the texture `view` with `sampler`.
+    fn texture_bind_group(&self, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("spritesheet_bind_group"),
             layout: &self.texture_bind_group_layout,
@@ -816,7 +848,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         })
@@ -854,7 +886,7 @@ impl GpuRenderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
         let sheet = GpuSpritesheet {
-            bind_group: self.texture_bind_group(&view),
+            bind_group: self.texture_bind_group(&view, &self.sampler),
             frame_width: width as f32,
             frame_height: height as f32,
             columns: 1,
@@ -884,6 +916,129 @@ impl GpuRenderer {
         self.upload_rgba_sheet(id, &rgba, w, h, columns, rows)
     }
 
+    /// The glyphs of `text` drawn on `target` with the font `font_id`, each with its sheet.
+    fn text_sprites(
+        &mut self,
+        target: Option<u64>,
+        font_id: u64,
+        text: &str,
+        (x, y): (f64, f64),
+        size: f64,
+    ) -> Vec<(u64, SpriteInstance)> {
+        let view = self.view_for(target);
+        let size = text::glyph_size(size);
+        let lines = (0u32..).zip(text.split('\n'));
+        let line_top = |line: u32| y + f64::from(line) * size * text::LINE_SPACING;
+        let mut sprites = Vec::with_capacity(text.len());
+
+        let sheet_id = match self.fonts.get(&font_id) {
+            Some(GpuFont::Vector(font)) => {
+                let font = font.clone();
+                let space = self.pixel_scale(target);
+                for (line, text) in lines {
+                    let mut pen = x;
+                    for ch in text.chars() {
+                        let origin = (pen, line_top(line) + font.ascent(size));
+                        sprites.extend(self.glyph_sprite((font_id, &font), ch, origin, size, view, space));
+                        pen += font.advance(ch, size);
+                    }
+                }
+                return sprites;
+            }
+            Some(GpuFont::Grid(sheet)) => *sheet,
+            None => BUILTIN_FONT_SHEET_ID,
+        };
+        let Some(sheet) = self.spritesheets.get(&sheet_id) else {
+            return sprites;
+        };
+        let (uv_w, uv_h) = (1.0 / sheet.columns as f32, 1.0 / sheet.rows as f32);
+        for (line, text) in lines {
+            for (column, ch) in (0u32..).zip(text.chars()) {
+                let frame = glyph_frame(ch, sheet_id == BUILTIN_FONT_SHEET_ID);
+                let (u, v) = ((frame % sheet.columns) as f32 * uv_w, (frame / sheet.columns) as f32 * uv_h);
+                let drawn = view.box_to_screen([x + f64::from(column) * size, line_top(line), size, size]);
+                sprites.push((sheet_id, SpriteInstance::turned(drawn, [u, v, uv_w, uv_h], -view.angle)));
+            }
+        }
+        sprites
+    }
+
+    /// Physical pixels of a logical one on `target`, and where the first logical one is.
+    fn pixel_scale(&self, target: Option<u64>) -> [(f64, f64); 2] {
+        if target.is_some() {
+            return [(1.0, 1.0), (0.0, 0.0)];
+        }
+        let window = (self.config.width, self.config.height);
+        let (sx, sy, ox, oy) = HeadlessHost::compute_logical_viewport(window, self.logical_size);
+        [(f64::from(sx), f64::from(sy)), (f64::from(ox), f64::from(oy))]
+    }
+
+    /// The glyph `ch` of a vector font, `origin` being the start of its baseline in the
+    /// world; `None` for a blank.
+    fn glyph_sprite(
+        &mut self,
+        (font_id, font): (u64, &VectorFont),
+        ch: char,
+        origin: (f64, f64),
+        size: f64,
+        view: Camera,
+        space: [(f64, f64); 2],
+    ) -> Option<(u64, SpriteInstance)> {
+        let physical_size = size * view.zoom * space[0].1;
+        if !(physical_size.is_finite() && physical_size > 0.0) {
+            return None;
+        }
+        let raster = raster_size(physical_size);
+        let cached = self.cached_glyph((font_id, font), font.glyph(ch), raster)?;
+        let [u, v, width, height] = cached.region.map(|p| p as f32 / PAGE_SIZE as f32);
+        let drawn = place_glyph(&cached, raster, origin, size, view, space);
+        let sprite = SpriteInstance::turned(drawn, [u, v, width, height], -view.angle);
+        Some((GLYPH_PAGE_FLAG | cached.page, sprite))
+    }
+
+    /// The glyph from the cache, written in its page first when it is new.
+    fn cached_glyph(&mut self, font: (u64, &VectorFont), glyph: ab_glyph::GlyphId, size: u32) -> Option<CachedGlyph> {
+        let mut new = None;
+        let cached = self.glyphs.get(font, glyph, size, |_, upload| new = Some(upload))?;
+        if let Some(upload) = new {
+            if upload.is_new_page {
+                self.create_glyph_page(cached.page);
+            }
+            let pixels: Vec<u8> = upload.coverage.iter().flat_map(|alpha| [255, 255, 255, *alpha]).collect();
+            if let Some(page) = self.glyph_pages.get(&cached.page) {
+                write_pixels(&self.queue, page, cached.region, &pixels);
+            }
+        }
+        Some(cached)
+    }
+
+    /// Creates an empty page: transparent white, so that the edges of the glyphs do not
+    /// darken.
+    fn create_glyph_page(&mut self, page: u64) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyph_page_texture"),
+            size: wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let empty = [255, 255, 255, 0].repeat((PAGE_SIZE * PAGE_SIZE) as usize);
+        write_pixels(&self.queue, &texture, [0, 0, PAGE_SIZE, PAGE_SIZE], &empty);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sheet = GpuSpritesheet {
+            bind_group: self.texture_bind_group(&view, &self.glyph_sampler),
+            frame_width: PAGE_SIZE as f32,
+            frame_height: PAGE_SIZE as f32,
+            columns: 1,
+            rows: 1,
+        };
+        self.spritesheets.insert(GLYPH_PAGE_FLAG | page, sheet);
+        self.glyph_pages.insert(page, texture);
+    }
+
     /// The camera with the shake of the screen.
     fn view(&self) -> Camera {
         self.camera.shifted(self.shake)
@@ -905,6 +1060,10 @@ impl GpuRenderer {
         let srgb = self.format.is_srgb();
         let mut screenshots: Vec<&PathBuf> = Vec::new();
         self.params.begin_frame();
+        for page in self.glyphs.begin_frame() {
+            self.glyph_pages.remove(&page);
+            self.spritesheets.remove(&(GLYPH_PAGE_FLAG | page));
+        }
 
         for cmd in commands {
             match cmd {
@@ -950,17 +1109,15 @@ impl GpuRenderer {
 
                     let (width, height) = size.unwrap_or((sheet.frame_width, sheet.frame_height));
                     let view = self.view_for(target);
-                    let (sx, sy) = view.to_screen(f64::from(x), f64::from(y));
-                    let zoom = view.zoom as f32;
                     // A mirrored frame is read from its other side.
                     let (u, uv_w) = if flip_x { (col * uv_w + uv_w, -uv_w) } else { (col * uv_w, uv_w) };
                     let (v, uv_h) = if flip_y { (row * uv_h + uv_h, -uv_h) } else { (row * uv_h, uv_h) };
 
                     let idx = instances.len() as u32;
                     instances.push(SpriteInstance {
-                        pos_size: [sx as f32, sy as f32, width * zoom, height * zoom],
+                        pos_size: view.box_to_screen([x, y, width, height].map(f64::from)),
                         uv_rect: [u, v, uv_w, uv_h],
-                        params: [angle, 0.0, 0.0, 0.0],
+                        params: [angle - view.angle as f32, 0.0, 0.0, 0.0],
                         fade: tint_fade(tint),
                     });
 
@@ -976,10 +1133,20 @@ impl GpuRenderer {
                         continue;
                     };
                     let view = self.view_for(target);
-                    let (left, top) = view.to_screen(f64::from(*x), f64::from(*y));
-                    let tile_w = f64::from(*tile_width) * view.zoom;
-                    let tile_h = f64::from(*tile_height) * view.zoom;
-                    let (visible_x, visible_y) = self.visible_area(target);
+                    let (mut visible_x, mut visible_y) = self.visible_area(target);
+                    // Where the cells are laid out: on the screen, or in the world when
+                    // the camera is turned, each cell being turned after that.
+                    let is_turned = view.angle != 0.0;
+                    let ((left, top), scale) = if is_turned {
+                        let area = [visible_x.0, visible_y.0, visible_x.1 - visible_x.0, visible_y.1 - visible_y.0];
+                        let [area_x, area_y, width, height] = Camera::bounding_box(area, |x, y| view.to_world(x, y));
+                        (visible_x, visible_y) = ((area_x, area_x + width), (area_y, area_y + height));
+                        ((f64::from(*x), f64::from(*y)), 1.0)
+                    } else {
+                        (view.to_screen(f64::from(*x), f64::from(*y)), view.zoom)
+                    };
+                    let tile_w = f64::from(*tile_width) * scale;
+                    let tile_h = f64::from(*tile_height) * scale;
                     let rows = (tiles.len() / (*columns).max(1) as usize) as u32;
                     let (uv_w, uv_h) = (1.0 / sheet.columns as f32, 1.0 / sheet.rows as f32);
                     let frames = sheet.columns.saturating_mul(sheet.rows);
@@ -1002,7 +1169,13 @@ impl GpuRenderer {
                             let u = (frame % sheet.columns) as f32 * uv_w;
                             let v = (frame / sheet.columns) as f32 * uv_h;
                             let idx = instances.len() as u32;
-                            instances.push(SpriteInstance::plain([x0, y0, x1 - x0, y1 - y0], [u, v, uv_w, uv_h]));
+                            let mut drawn = [x0, y0, x1 - x0, y1 - y0];
+                            if is_turned {
+                                let [x, y, w, h] = view.box_to_screen(drawn.map(f64::from));
+                                // Slightly larger: turned edges do not meet exactly.
+                                drawn = [x - SEAM / 2.0, y - SEAM / 2.0, w + SEAM, h + SEAM];
+                            }
+                            instances.push(SpriteInstance::turned(drawn, [u, v, uv_w, uv_h], -view.angle));
                             push_sprite(&mut batches, state, shader, *spritesheet, idx);
                         }
                     }
@@ -1020,32 +1193,35 @@ impl GpuRenderer {
                         continue;
                     };
                     let view = self.view_for(target);
-                    let (sx, sy) = view.to_screen(f64::from(x), f64::from(y));
-                    let zoom = view.zoom as f32;
                     let idx = instances.len() as u32;
-                    instances.push(SpriteInstance::plain([sx as f32, sy as f32, width * zoom, height * zoom], uv_rect));
+                    let drawn = view.box_to_screen([x, y, width, height].map(f64::from));
+                    instances.push(SpriteInstance::turned(drawn, uv_rect, -view.angle));
                     let state = DrawState { blend: self.blend_mode, clip };
                     let shader = (self.active_shader, self.params.index_for(self.active_shader));
                     push_sprite(&mut batches, state, shader, spritesheet, idx);
                 }
                 RenderCommand::LoadFont { id, full_path } => {
-                    let custom_sheet_id = 0x8000_0000_0000_0000 | *id;
+                    let custom_sheet_id = FONT_SHEET_FLAG | *id;
                     if self.upload_spritesheet(
                         custom_sheet_id,
                         full_path,
                         FONT_ATLAS_COLS,
                         FONT_ATLAS_ROWS,
                     ) {
-                        self.fonts.insert(*id, custom_sheet_id);
-                    } else {
-                        self.fonts.insert(*id, BUILTIN_FONT_SHEET_ID);
+                        self.fonts.insert(*id, GpuFont::Grid(custom_sheet_id));
                     }
                 }
+                RenderCommand::LoadVectorFont { id, font } => {
+                    self.fonts.insert(*id, GpuFont::Vector(font.clone()));
+                }
                 RenderCommand::UnloadFont { id } => {
-                    if let Some(sheet_id) = self.fonts.remove(id)
-                        && sheet_id != BUILTIN_FONT_SHEET_ID {
+                    match self.fonts.remove(id) {
+                        Some(GpuFont::Grid(sheet_id)) => {
                             self.spritesheets.remove(&sheet_id);
                         }
+                        Some(GpuFont::Vector(_)) => self.glyphs.forget_font(*id),
+                        None => {}
+                    }
                 }
                 RenderCommand::DisplayText {
                     font,
@@ -1055,49 +1231,14 @@ impl GpuRenderer {
                     size,
                     color,
                 } => {
-                    let sheet_id = self
-                        .fonts
-                        .get(font)
-                        .copied()
-                        .unwrap_or(BUILTIN_FONT_SHEET_ID);
-                    let Some(sheet) = self.spritesheets.get(&sheet_id) else {
-                        continue;
-                    };
-                    let uv_w = 1.0 / (sheet.columns as f32);
-                    let uv_h = 1.0 / (sheet.rows as f32);
-                    let view = self.view_for(target);
-                    let zoom = view.zoom as f32;
-                    let glyph_size = text::glyph_size(f64::from(*size)) as f32 * zoom;
-                    let line_height = glyph_size * text::LINE_SPACING as f32;
-                    let (start_x, start_y) = view.to_screen(f64::from(*x), f64::from(*y));
                     let fade = tint_fade(*color);
                     let state = DrawState { blend: self.blend_mode, clip };
-                    let start_x = start_x as f32;
                     let shader = (self.active_shader, self.params.index_for(self.active_shader));
-
-                    let mut cursor_x = start_x;
-                    let mut cursor_y = start_y as f32;
-                    for ch in text.chars() {
-                        if ch == '\n' {
-                            cursor_x = start_x;
-                            cursor_y += line_height;
-                            continue;
-                        }
-                        if let Some(frame) = ascii_to_glyph_frame(ch) {
-                            let col = (frame % sheet.columns) as f32;
-                            let row = (frame / sheet.columns) as f32;
-                            let idx = instances.len() as u32;
-                            instances.push(SpriteInstance {
-                                fade,
-                                ..SpriteInstance::plain(
-                                    [cursor_x, cursor_y, glyph_size, glyph_size],
-                                    [col * uv_w, row * uv_h, uv_w, uv_h],
-                                )
-                            });
-
-                            push_sprite(&mut batches, state, shader, sheet_id, idx);
-                        }
-                        cursor_x += glyph_size;
+                    let position = (f64::from(*x), f64::from(*y));
+                    for (sheet, sprite) in self.text_sprites(target, *font, text, position, f64::from(*size)) {
+                        let idx = instances.len() as u32;
+                        instances.push(SpriteInstance { fade, ..sprite });
+                        push_sprite(&mut batches, state, shader, sheet, idx);
                     }
                 }
                 RenderCommand::LoadShader {
@@ -1363,6 +1504,46 @@ impl GpuRenderer {
             }
         }
     }
+}
+
+/// Where a glyph rasterized at `raster` pixels is drawn at `size`, its region included:
+/// logical position and size, before the rotation of the view. `space`: scale and offset
+/// of the physical pixels.
+fn place_glyph(
+    glyph: &CachedGlyph,
+    raster: u32,
+    origin: (f64, f64),
+    size: f64,
+    view: Camera,
+    [scale, offset]: [(f64, f64); 2],
+) -> [f32; 4] {
+    let [_, _, width, height] = glyph.region.map(f64::from);
+    let (left, top) = (f64::from(glyph.offset.0), f64::from(glyph.offset.1));
+    let physical = size * view.zoom * scale.1;
+    if view.angle == 0.0 && raster_size(physical) == raster && physical < f64::from(raster) + 1.0 {
+        // A texel for each pixel: the text is sharp.
+        let (x, y) = view.to_screen(origin.0, origin.1);
+        let x = (x * scale.0 + offset.0).round() + left;
+        let y = (y * scale.1 + offset.1).round() + top;
+        return [(x - offset.0) / scale.0, (y - offset.1) / scale.1, width / scale.0, height / scale.1].map(|v| v as f32);
+    }
+    let texel = size / f64::from(raster);
+    view.box_to_screen([origin.0 + left * texel, origin.1 + top * texel, width * texel, height * texel])
+}
+
+/// Writes RGBA `pixels` in the region (x, y, width, height) of `texture`.
+fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y, width, height]: [u32; 4], pixels: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
 }
 
 /// Lines added before an application shader (the prelude and a line break).
@@ -1779,7 +1960,7 @@ mod tests {
         assert_eq!(pill.corner_c[2], 10.0);
         assert!(shape_instance(&Shape::rounded(0.0, 0.0, 4.0, 4.0, -1.0, white), false).is_none());
         // The camera scales the corners too.
-        let camera = Camera { zoom: 2.0, offset: (0.0, 0.0) };
+        let camera = Camera { zoom: 2.0, ..Camera::IDENTITY };
         assert_eq!(Shape::rounded(0.0, 0.0, 40.0, 20.0, 6.0, white).through(&camera).radius, 12.0);
     }
 
@@ -1827,9 +2008,41 @@ mod tests {
     }
 
     #[test]
+    fn shapes_through_a_turned_camera() {
+        use std::f64::consts::FRAC_PI_2;
+        let setup = crate::host::CameraSetup { view: Some((100.0, 50.0, 2.0)), angle: FRAC_PI_2, ..Default::default() };
+        let camera = setup.camera((400, 300));
+        let white = (255, 255, 255, 255);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // The world turns the other way around the centre of the screen.
+        let rect = Shape::boxed(ShapeKind::Rectangle, 100.0, 50.0, 20.0, 10.0, white).through(&camera);
+        assert!(near(rect.x, 190.0) && near(rect.y, 120.0) && near(rect.width, 40.0) && near(rect.height, 20.0), "{rect:?}");
+        assert!(near(rect.angle, -FRAC_PI_2 as f32));
+        let part = Shape::polygon_part([[100.0, 50.0], [110.0, 50.0], [100.0, 60.0]], 5, white).through(&camera);
+        assert_eq!((part.angle, part.inner_edges), (0.0, 5));
+        let corners = part.points.map(|[x, y]| [x + part.x, y + part.y]);
+        for (corner, expected) in corners.iter().zip([[200.0, 150.0], [200.0, 130.0], [220.0, 150.0]]) {
+            assert!(near(corner[0], expected[0]) && near(corner[1], expected[1]), "{corners:?}");
+        }
+    }
+
+    #[test]
+    fn glyph_places() {
+        let glyph = CachedGlyph { page: 1, region: [0, 0, 12, 14], offset: (-1.0, -11.0) };
+        let camera = Camera::IDENTITY;
+        // Twice as many physical pixels, after bars of 3 pixels: on whole pixels.
+        let space = [(2.0, 2.0), (3.0, 0.0)];
+        let drawn = place_glyph(&glyph, 20, (10.1, 30.2), 10.0, camera, space);
+        assert_eq!(drawn, [9.5, 24.5, 6.0, 7.0]);
+        // Stretched when it is drawn bigger than it is rasterized.
+        let big = place_glyph(&glyph, 256, (0.0, 0.0), 512.0, camera, [(1.0, 1.0), (0.0, 0.0)]);
+        assert_eq!(big, [-2.0, -22.0, 24.0, 28.0]);
+    }
+
+    #[test]
     fn shaken_camera() {
-        let camera = Camera { zoom: 2.0, offset: (10.0, 20.0) }.shifted((3.0, -4.0));
-        assert_eq!(camera, Camera { zoom: 2.0, offset: (13.0, 16.0) });
+        let camera = Camera { zoom: 2.0, offset: (10.0, 20.0), angle: 0.0 }.shifted((3.0, -4.0));
+        assert_eq!(camera, Camera { zoom: 2.0, offset: (13.0, 16.0), angle: 0.0 });
         assert_eq!(camera.to_screen(1.0, 1.0), (15.0, 18.0));
     }
 

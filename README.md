@@ -69,7 +69,17 @@ the child quits (or crashes), the parent is resumed with its window settings and
 resources. When the last application quits, the runtime exits.
 
 Unhandled exceptions are written to the application's log file
-(`logs/<date>/<NAME>.log`) instead of stopping the runtime.
+(`logs/<date>/<NAME>.log`) instead of stopping the runtime, with the calls being run, the
+innermost first:
+
+```text
+Unhandled exception `ZeroDivisionError`: Division or modulo by zero
+    at Enemy.hit (src/enemy.apc:42)
+    at entry update (src/main.apc:18)
+```
+
+The lines come from the bytecode: an application built with `apic build --no-debug`, or by a
+version of `apic` older than 0.12.0, only has the first one.
 
 ### Rights
 
@@ -94,17 +104,17 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseDeltaX`, `GetMouseDeltaY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
 | Random       | `RandomInt`, `RandomUint`, `RandomFloat`, `RandomFloatRange`, `RandomBool`, `Chance`, `SetRandomSeed` |
 | Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D`, `SmoothStep`, `Fract`, `Hypot`, `Remap` |
-| Animation    | `EaseIn`, `EaseOut`, `EaseInOut`                                                 |
+| Animation    | `EaseIn`, `EaseOut`, `EaseInOut`, `GetAnimationFrame`                            |
 | Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language) |
 | Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `DrawSprite2DRegionAt`, `DrawTilemapAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
 | Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt`, `DrawGradientRectangleAt` |
 | Drawing      | `BeginClip`, `EndClip`, `SetBlendMode`, `SaveScreenshot`                         |
 | Canvases     | `CreateCanvas`, `UnloadCanvas`, `BeginCanvas`, `EndCanvas`, `ClearCanvas`, `DrawCanvasAt`, `DrawCanvasExAt` |
 | Colours      | `HexColor`, `RGBColor`, `RGBAColor`, `HSVColor`, `LerpColor`, `ColorWithAlpha`, `GetColorRed` / `Green` / `Blue` / `Alpha`, `LightenColor`, `DarkenColor`, `InvertColor` |
-| Camera       | `SetCamera`, `ResetCamera`, `ShakeCamera`, `GetMouseWorldX`, `GetMouseWorldY`    |
+| Camera       | `SetCamera`, `ResetCamera`, `SetCameraRotation`, `SetCameraBounds`, `ShakeCamera`, `WorldToScreenX`, `WorldToScreenY`, `GetMouseWorldX`, `GetMouseWorldY` |
 | Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `SetSoundPan`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `GetMusicLength`, `SeekMusic`, `SetMusicVolume`, `FadeMusic`, `SetMasterVolume`, `GetMasterVolume` |
 | Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `DisplayTextAlignedAt`, `DisplayTextWrappedAt`, `MeasureTextWidth`, `MeasureTextHeight`, `MeasureWrappedTextHeight` |
-| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `CheckLinesCollision`, `CheckLineRectCollision`, `IsPointInRect`, `IsPointInCircle`, `IsPointInPolygon`, `MoveRect` |
+| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `CheckLinesCollision`, `CheckLineRectCollision`, `IsPointInRect`, `IsPointInCircle`, `IsPointInPolygon`, `MoveRect`, `MoveRectInTilemap` |
 | Files        | `OpenFile`, `CloseFile`, `ReadFile`, `ReadLine`, `WriteFile`, `WriteLine`, `FileExists`, `DirectoryExists`, `GetFileSize`, `ListFiles`, `CreateDirectory`, `RenameFile`, `CopyFile`, `DeleteFile` |
 | Shaders      | `LoadShader`, `UnloadShader`, `UseShader`, `SetShaderFloat`, `SetShaderColor`    |
 | System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
@@ -213,6 +223,29 @@ const move = APICA::MoveRect(x, y, 16, 16, speed_x * dt, speed_y * dt, walls)
 x = move.x
 y = move.y
 if (move.hit_bottom || move.hit_top) speed_y = 0.0
+```
+
+`MoveRectInTilemap(x, y, width, height, dx, dy, tiles, columns, tile_width, tile_height,
+solid_tiles)` does the same in a map drawn by `DrawTilemapAt`: the obstacles are the tiles
+whose number is in the list `solid_tiles`. The map starts at `(0, 0)` (subtract its
+position from `x` and `y` if it is drawn elsewhere), and nothing is solid outside it. Only
+the tiles around the move are read, so the size of the map does not matter:
+
+```apica
+const move = APICA::MoveRectInTilemap(x, y, 12, 14, speed_x * dt, speed_y * dt,
+    level, 40, 16, 16, [0, 1, 2])
+```
+
+### Spritesheet animations
+
+`GetAnimationFrame(first, count, fps, time, looping)` is the frame to draw `time` seconds
+after the start of an animation: it has `count` frames from the frame `first`, `fps` of
+them each second. It starts again after the last one when `looping` is `true`, and stays on
+it otherwise; before its start (a negative time), it is on the first one.
+
+```apica
+const run_frame = APICA::GetAnimationFrame(8, 6, 12, APICA::GetElapsedTime(), true)
+APICA::DrawSprite2DAt(hero, run_frame, x, y)
 ```
 
 `GetWindowWidth` / `Height` follow the window when the user resizes it;
@@ -428,8 +461,19 @@ APICA::DisplayTextAt(font, $"Score: {score}", 8.0, 8.0, 8.0)
 ```
 
 `GetMouseWorldX()` and `GetMouseWorldY()` are the mouse position in the world, through
-the current camera. The camera is kept from one frame to the next, and each
-application has its own.
+the current camera; `WorldToScreenX(x, y)` and `WorldToScreenY(x, y)` are where a point of
+the world is drawn, to place an arrow or a health bar in the interface (call them before
+`ResetCamera()`). The camera is kept from one frame to the next, and each application has
+its own.
+
+`SetCameraBounds(x, y, width, height)` keeps the camera inside a part of the world: what
+the screen shows never goes out of the level, which is centred when it is smaller than the
+screen. A width or a height of 0 is no limit on that axis, so
+`SetCameraBounds(0, 0, 0, 0)` removes the bounds. `SetCameraRotation(angle)` turns the
+camera around the centre of the screen, in radians clockwise: the world is drawn turned
+the other way. Both stay for the next `SetCamera`, and neither applies to what is drawn
+after `ResetCamera`. A clip drawn through a turned camera is the upright rectangle around
+it.
 
 `ShakeCamera(intensity, duration)` shakes the whole screen (interface included) by up
 to `intensity` logical pixels, fading out over `duration` seconds; a new call replaces
@@ -549,8 +593,20 @@ APICA::LognInfo(APICA::GetActualFormattedDateTime("%A %-d %B %Y, %H:%M"))
 
 ### Text
 
-Text uses a built-in 8×8 ASCII font (`APICA::DEFAULT_FONT`), or a font image laid out as a 16×6 grid of the
-ASCII characters `0x20` to `0x7F`. Asset paths must be relative and cannot contain
+Text is drawn with the built-in font (`APICA::DEFAULT_FONT`) or one that `LoadFont` loads:
+
+- The built-in font is made of 8×8 glyphs, all in capitals: ASCII, the accented letters of
+  the European languages and a few symbols (`« » … € £ ° × ÷ ¿ ¡ ©`).
+- A `.ttf` or `.otf` file is a TrueType or OpenType font, smooth at any size. Its
+  characters have their own widths, and `size` is the height from the top of the tallest
+  letters to the bottom of the descenders. An unreadable or invalid file is an
+  `ArgumentError`.
+- Any other file is an image laid out as a 16×6 grid of the ASCII characters `0x20` to
+  `0x7F`.
+
+Every glyph of the built-in font and of an image is a square of `size` logical pixels. A
+character the font does not have is drawn as the closest one it has (`é` as `e`), then as
+`?`. Use `MeasureTextWidth` rather than a number of characters to place a text. Asset paths must be relative and cannot contain
 `..` or `:`. `DisplayTextColoredAt(font, text, x, y, size, color)` multiplies the
 colour of the glyphs by `color` (white glyphs take exactly that colour, a lower alpha
 makes them translucent); `DisplayTextAt` keeps the colours of the font.

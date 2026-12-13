@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 pub use crate::vm::rights::{DEFAULT_MENU_APP, VmRights, check_rights, required_rights};
 
 use crate::host::random::noise_2d;
 use crate::host::{geometry, text};
 use crate::host::types::{Gradient, NO_TINT, argb_channels};
-use crate::host::{Camera, Host, LogLevel, Rgba, Shape, ShapeKind};
+use crate::host::{CameraSetup, Host, LogLevel, Rgba, Shape, ShapeKind};
 use apica_common::bytecodes::{BuiltinFunctionBytecode, BuiltinMethodBytecode};
 use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::errors;
@@ -197,14 +198,6 @@ fn move_result_value(moved: geometry::Moved) -> Value {
 #[inline]
 pub fn clamp_dimension(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-/// The loaders return `uint!`: a refused path is an error, never `null`.
-fn invalid_asset_path(path: &str, func_name: &str) -> Signal {
-    Signal::error(
-        errors::ARGUMENT_ERROR,
-        format!("Invalid or unsafe asset path `{path}` in `APICA::{func_name}`"),
-    )
 }
 
 fn datetime_format_error(reason: &str, func_name: &str) -> Signal {
@@ -780,7 +773,9 @@ pub fn eval_builtin_function(
 
         B::LoadFont => {
             let path = extract_str(arg(args, 0, "LoadFont")?, "LoadFont")?;
-            let id = host.load_font(path).ok_or_else(|| invalid_asset_path(path, "LoadFont"))?;
+            let id = host
+                .load_font(path)
+                .map_err(|reason| Signal::error(errors::ARGUMENT_ERROR, format!("{reason} in `APICA::LoadFont`")))?;
             Ok(Element::init(Value::UnsignedInteger(Some(id))))
         }
         B::UnloadFont => {
@@ -1075,11 +1070,10 @@ pub fn eval_builtin_function(
         B::GetElapsedTime => float_value(host.get_elapsed_time()),
         B::MeasureTextWidth | B::MeasureTextHeight => {
             let name = if bytecode == B::MeasureTextWidth { "MeasureTextWidth" } else { "MeasureTextHeight" };
-            // Every font has the same layout: the font is not needed yet.
-            extract_u64(arg(args, 0, name)?, name)?;
+            let font = extract_u64(arg(args, 0, name)?, name)?;
             let text = extract_str(arg(args, 1, name)?, name)?;
             let [size] = shape_lengths(args, 2, 0, ["size"], name)?;
-            let (width, height) = crate::host::text::measure_text(text, size);
+            let (width, height) = text::measure_text(host.get_vector_font(font), text, size);
             float_value(if bytecode == B::MeasureTextWidth { width } else { height })
         }
 
@@ -1119,13 +1113,35 @@ pub fn eval_builtin_function(
                     format!("Invalid camera ({x}, {y}) x{zoom} in `APICA::SetCamera`: expected finite numbers and a positive zoom"),
                 ));
             }
-            let camera = Camera::centred_on(x, y, zoom, host.get_renderer_size());
-            host.set_camera(camera);
+            host.set_up_camera(CameraSetup { view: Some((x, y, zoom)), ..host.get_camera_setup() });
             Ok(Element::init(Value::Null))
         }
         B::ResetCamera => {
-            host.set_camera(Camera::IDENTITY);
+            host.set_up_camera(CameraSetup { view: None, ..host.get_camera_setup() });
             Ok(Element::init(Value::Null))
+        }
+        B::SetCameraRotation => {
+            let angle = angle_arg(args, 0, "angle", "SetCameraRotation")?;
+            host.set_up_camera(CameraSetup { angle, ..host.get_camera_setup() });
+            Ok(Element::init(Value::Null))
+        }
+        B::SetCameraBounds => {
+            let name = "SetCameraBounds";
+            let [x, y, width, height] = shape_lengths(args, 0, 2, ["x", "y", "width", "height"], name)?;
+            if ![x, y, width, height].iter().all(|v| v.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid bounds in `APICA::{name}`: expected finite numbers"),
+                ));
+            }
+            host.set_up_camera(CameraSetup { bounds: [x, y, width, height], ..host.get_camera_setup() });
+            Ok(Element::init(Value::Null))
+        }
+        B::WorldToScreenX | B::WorldToScreenY => {
+            let name = if bytecode == B::WorldToScreenX { "WorldToScreenX" } else { "WorldToScreenY" };
+            let [x, y] = float_args(args, name)?;
+            let (sx, sy) = host.get_camera().to_screen(x, y);
+            float_value(if bytecode == B::WorldToScreenX { sx } else { sy })
         }
         B::GetMouseWorldX | B::GetMouseWorldY => {
             let (mx, my) = host.get_mouse_position();
@@ -1673,7 +1689,8 @@ pub fn eval_builtin_function(
             let align = ApicaTextAlign::from_u64(raw_align)
                 .ok_or_else(|| not_a_member("alignment", raw_align, "TextAlign", name))?;
             let color = extract_color(arg(args, 6, name)?, name)?;
-            for (dx, dy, line) in text::align_lines(text, size, align) {
+            let vector_font = host.get_vector_font(font).cloned();
+            for (dx, dy, line) in text::align_lines(vector_font.as_ref(), text, size, align) {
                 host.display_text_at(font, line, (x + dx, y + dy), size, color);
             }
             Ok(Element::init(Value::Null))
@@ -1687,16 +1704,17 @@ pub fn eval_builtin_function(
             let [max_width] = shape_lengths(args, 4, 0, ["max_width"], name)?;
             let size = extract_f64(arg(args, 5, name)?, name)?;
             let color = extract_color(arg(args, 6, name)?, name)?;
-            host.display_text_at(font, &text::wrap_text(text, max_width, size), (x, y), size, color);
+            let wrapped = text::wrap_text(host.get_vector_font(font), text, max_width, size);
+            host.display_text_at(font, &wrapped, (x, y), size, color);
             Ok(Element::init(Value::Null))
         }
         B::MeasureWrappedTextHeight => {
             let name = "MeasureWrappedTextHeight";
-            // Every font has the same layout: the font is not needed yet.
-            extract_u64(arg(args, 0, name)?, name)?;
+            let font = extract_u64(arg(args, 0, name)?, name)?;
             let text = extract_str(arg(args, 1, name)?, name)?;
             let [max_width, size] = shape_lengths(args, 2, 0, ["max_width", "size"], name)?;
-            float_value(text::measure_text(&text::wrap_text(text, max_width, size), size).1)
+            let font = host.get_vector_font(font);
+            float_value(text::measure_text(font, &text::wrap_text(font, text, max_width, size), size).1)
         }
         B::BeginClip => {
             let [x, y, width, height] = shape_lengths(args, 0, 2, ["x", "y", "width", "height"], "BeginClip")?;
@@ -1890,6 +1908,70 @@ pub fn eval_builtin_function(
             let obstacles = rectangles(arg(args, 6, name)?, "obstacles", name)?;
             let moved = geometry::move_rect((x, y, width, height), (dx, dy), &obstacles);
             Ok(Element::init(move_result_value(moved)))
+        }
+
+        B::MoveRectInTilemap => {
+            let name = "MoveRectInTilemap";
+            let [x, y, width, height] = shape_lengths(args, 0, 2, ["x", "y", "width", "height"], name)?;
+            let dx = extract_f64(arg(args, 4, name)?, name)?;
+            let dy = extract_f64(arg(args, 5, name)?, name)?;
+            let tiles = list_items(arg(args, 6, name)?, "tiles", name)?;
+            let columns = extract_u64(arg(args, 7, name)?, name)?;
+            let tile_width = extract_f64(arg(args, 8, name)?, name)?;
+            let tile_height = extract_f64(arg(args, 9, name)?, name)?;
+            let solid = list_items(arg(args, 10, name)?, "solid tiles", name)?;
+            let invalid = |reason: String| {
+                Signal::error(errors::ARGUMENT_ERROR, format!("Invalid move in `APICA::{name}`: {reason}"))
+            };
+            if ![x, y, width, height, dx, dy].iter().all(|v| v.is_finite()) {
+                return Err(invalid("expected finite numbers".to_string()));
+            }
+            if ![tile_width, tile_height].iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err(invalid(format!("the tiles cannot be {tile_width} x {tile_height}")));
+            }
+            if columns == 0 {
+                return Err(invalid("expected at least one column".to_string()));
+            }
+            if !(tiles.len() as u64).is_multiple_of(columns) {
+                return Err(invalid(format!("{} tiles do not fill rows of {columns}", tiles.len())));
+            }
+            let tile = |value: &Value| match value {
+                Value::Integer(Some(v)) => Ok(i128::from(*v)),
+                Value::UnsignedInteger(Some(v)) => Ok(i128::from(*v)),
+                _ => Err(invalid("expected tiles that are integers".to_string())),
+            };
+            let solid = solid.iter().map(tile).collect::<Result<HashSet<i128>, Signal>>()?;
+            let map = geometry::TileGrid {
+                columns: columns as usize,
+                rows: (tiles.len() as u64 / columns) as usize,
+                tile: (tile_width, tile_height),
+            };
+            let mut obstacles = Vec::new();
+            for (index, rectangle) in map.cells_on_the_way((x, y, width, height), (dx, dy)) {
+                if solid.contains(&tile(&tiles[index])?) {
+                    obstacles.push(rectangle);
+                }
+            }
+            let moved = geometry::move_rect((x, y, width, height), (dx, dy), &obstacles);
+            Ok(Element::init(move_result_value(moved)))
+        }
+        B::GetAnimationFrame => {
+            let name = "GetAnimationFrame";
+            let first = extract_u64(arg(args, 0, name)?, name)?;
+            let count = extract_u64(arg(args, 1, name)?, name)?;
+            let fps = extract_f64(arg(args, 2, name)?, name)?;
+            let time = extract_f64(arg(args, 3, name)?, name)?;
+            let looping = extract_bool(arg(args, 4, name)?, name)?;
+            if count == 0 || !(fps.is_finite() && fps >= 0.0 && time.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid animation in `APICA::{name}`: expected at least one frame, a positive fps and a finite time"),
+                ));
+            }
+            // A negative time (an animation that has not started) saturates to zero.
+            let elapsed = (time * fps).floor() as u64;
+            let frame = if looping { elapsed % count } else { elapsed.min(count - 1) };
+            uint_value(first.saturating_add(frame))
         }
 
         B::SetSoundPan => {
@@ -2168,7 +2250,7 @@ fn values_equal(a: &Value, b: &Element) -> bool {
 
 /// A total order of dictionary keys, for `keys` and `values`: numbers, then booleans,
 /// characters and strings.
-fn dict_key_order(a: &DictKey, b: &DictKey) -> std::cmp::Ordering {
+pub fn dict_key_order(a: &DictKey, b: &DictKey) -> std::cmp::Ordering {
     let rank = |k: &DictKey| match k {
         DictKey::Integer(i) => (0, i128::from(*i)),
         DictKey::UnsignedInteger(u) => (0, i128::from(*u)),
@@ -2179,6 +2261,45 @@ fn dict_key_order(a: &DictKey, b: &DictKey) -> std::cmp::Ordering {
     match (a, b) {
         (DictKey::String(x), DictKey::String(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// The values a `foreach` goes through, the next one last: the items of a list, the keys
+/// of a dict (in order) or the characters of a string; `with_keys`, each one comes after
+/// its index, or the value after its key for a dict.
+pub fn iterator_items(collection: Value, with_keys: bool) -> Result<Vec<Value>, Signal> {
+    let indexed = |items: Vec<Value>| {
+        let mut items = if with_keys {
+            let pairs = items.into_iter().enumerate();
+            pairs.flat_map(|(i, item)| [Value::UnsignedInteger(Some(i as u64)), item]).collect()
+        } else {
+            items
+        };
+        items.reverse();
+        items
+    };
+    match collection {
+        Value::List(list) if list.items.is_some() => Ok(indexed(list.items.unwrap_or_default())),
+        Value::String(Some(text)) => {
+            Ok(indexed(text.chars().map(|c| Value::Character(Some(u32::from(c)))).collect()))
+        }
+        Value::Dict(dict) if dict.entries.is_some() => {
+            let mut entries: Vec<(DictKey, Value)> = dict.entries.into_iter().flatten().collect();
+            entries.sort_by(|a, b| dict_key_order(&b.0, &a.0));
+            Ok(if with_keys {
+                entries.into_iter().flat_map(|(key, value)| [value, key.to_value()]).collect()
+            } else {
+                entries.into_iter().map(|(key, _)| key.to_value()).collect()
+            })
+        }
+        null if null.is_null() => Err(Signal::null_operation_error("foreach")),
+        other => Err(Signal::error(
+            errors::TYPE_ERROR,
+            format!(
+                "Cannot iterate over `{}`: expected a list, a dict or a string",
+                apica_common::operations::repr_value(&other)
+            ),
+        )),
     }
 }
 
@@ -3290,6 +3411,158 @@ pub(crate) mod tests {
         run(&mut host, B::ResetCamera, &[]);
         assert_eq!(host.get_camera(), Camera::IDENTITY);
         assert_eq!(host.render_commands.last(), Some(&RenderCommand::SetCamera(Camera::IDENTITY)));
+    }
+
+    #[test]
+    fn turned_and_bounded_camera() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.logical_size = (400, 300);
+        let close = |a: (f64, f64), b: (f64, f64)| assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "{a:?} {b:?}");
+        let on_screen = |host: &mut HeadlessHost, x: f64, y: f64| {
+            let [sx, sy] = [B::WorldToScreenX, B::WorldToScreenY].map(|b| run(host, b, &[float(x), float(y)]));
+            let (Value::Float(Some(sx)), Value::Float(Some(sy))) = (sx, sy) else { panic!("expected floats") };
+            (sx, sy)
+        };
+        assert_eq!(on_screen(&mut host, 12.0, 34.0), (12.0, 34.0), "no camera");
+        run(&mut host, B::SetCamera, &[u(1000), u(500), u(2)]);
+        assert_eq!(on_screen(&mut host, 1010.0, 490.0), (220.0, 130.0));
+
+        // A quarter turn clockwise: what is on the right of the world goes up.
+        run(&mut host, B::SetCameraRotation, &[float(std::f64::consts::FRAC_PI_2)]);
+        close(on_screen(&mut host, 1000.0, 500.0), (200.0, 150.0));
+        close(on_screen(&mut host, 1010.0, 500.0), (200.0, 130.0));
+        host.mouse_position = (200.0, 130.0);
+        let mouse = [B::GetMouseWorldX, B::GetMouseWorldY].map(|b| run(&mut host, b, &[]));
+        let [Value::Float(Some(x)), Value::Float(Some(y))] = mouse else { panic!("expected floats") };
+        close((x, y), (1010.0, 500.0));
+
+        // `ResetCamera` draws on the screen; the next `SetCamera` is turned again.
+        run(&mut host, B::ResetCamera, &[]);
+        assert_eq!(host.get_camera(), Camera::IDENTITY);
+        run(&mut host, B::SetCamera, &[u(0), u(0), u(1)]);
+        close(on_screen(&mut host, 10.0, 0.0), (200.0, 140.0));
+        run(&mut host, B::SetCameraRotation, &[u(0)]);
+        assert_eq!(host.get_camera(), Camera::centred_on(0.0, 0.0, 1.0, (400, 300)));
+
+        // The view stays in the bounds, which apply at once.
+        run(&mut host, B::SetCameraBounds, &[u(0), u(0), u(1000), u(200)]);
+        assert_eq!(on_screen(&mut host, 0.0, 100.0), (0.0, 150.0), "stops on the left, centred on the small height");
+        run(&mut host, B::SetCamera, &[u(5000), u(0), u(2)]);
+        assert_eq!(on_screen(&mut host, 1000.0, 0.0), (400.0, 0.0));
+        run(&mut host, B::SetCameraBounds, &[u(0), u(0), u(1000), u(0)]);
+        run(&mut host, B::SetCamera, &[u(500), int(-900), u(1)]);
+        assert_eq!(on_screen(&mut host, 500.0, -900.0), (200.0, 150.0), "no limit for a zero height");
+        // Turned by a quarter, the view is 300 wide.
+        run(&mut host, B::SetCameraRotation, &[float(std::f64::consts::FRAC_PI_2)]);
+        run(&mut host, B::SetCamera, &[u(0), u(0), u(1)]);
+        close(host.get_camera().to_world(200.0, 150.0), (150.0, 0.0));
+
+        let setup = host.get_camera_setup();
+        for (bytecode, args) in [
+            (B::SetCameraRotation, vec![float(f64::NAN)]),
+            (B::SetCameraBounds, vec![u(0), u(0), int(-1), u(5)]),
+            (B::SetCameraBounds, vec![float(f64::INFINITY), u(0), u(1), u(5)]),
+        ] {
+            assert_eq!(error_name(eval_builtin_function(bytecode, &args, VmRights::App, &mut host)), errors::ARGUMENT_ERROR);
+        }
+        assert_eq!(host.get_camera_setup(), setup);
+        let state = host.take_app_state();
+        assert_eq!(host.get_camera_setup(), Default::default());
+        host.restore_app_state(state);
+        assert_eq!(host.get_camera_setup(), setup);
+        host.release_app_resources();
+        assert_eq!(host.get_camera_setup(), Default::default());
+    }
+
+    #[test]
+    fn animation_frames() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let args = |count, fps, time, looping| [u(10), u(count), float(fps), float(time), Element::init(Value::Boolean(Some(looping)))];
+        let mut frame = |time, looping| run(&mut host, B::GetAnimationFrame, &args(4, 8.0, time, looping));
+        for (time, looping, expected) in [
+            (0.0, true, 10), (0.124, true, 10), (0.125, true, 11), (0.49, true, 13), (0.5, true, 10), (0.5, false, 13),
+            (1e300, false, 13), (-3.0, true, 10), (-3.0, false, 10),
+        ] {
+            assert_eq!(frame(time, looping), Value::UnsignedInteger(Some(expected)), "{time} {looping}");
+        }
+        for bad in [args(0, 8.0, 0.0, true), args(4, -1.0, 0.0, true), args(4, f64::NAN, 0.0, true), args(4, 8.0, f64::INFINITY, true)] {
+            assert_eq!(error_name(eval_builtin_function(B::GetAnimationFrame, &bad, VmRights::App, &mut host)), errors::ARGUMENT_ERROR);
+        }
+    }
+
+    #[test]
+    fn moves_in_a_tilemap() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let tiles = |items: &[i64]| Element::init(Value::List(Box::new(ListValue {
+            items: Some(items.iter().map(|v| Value::Integer(Some(*v))).collect()),
+            r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, false),
+        })));
+        // A floor of 1 and 2, a wall of 1 on the right; 3 is not solid.
+        let map = [-1, -1, 3, 1, -1, -1, 3, 1, 1, 2, 1, 1];
+        let args = |at: (f64, f64), by: (f64, f64), map: &[i64], columns, tile: f64, solid: &[i64]| {
+            [float(at.0), float(at.1), u(8), u(8), float(by.0), float(by.1), tiles(map), u(columns), float(tile), u(16), tiles(solid)]
+        };
+        let mut go = |at, by, solid: &[i64]| {
+            let Value::Struct(moved) = run(&mut host, B::MoveRectInTilemap, &args(at, by, &map, 4, 16.0, solid)) else {
+                panic!("expected a structure");
+            };
+            moved.fields.unwrap().into_iter().map(|(_, v)| repr(&Element::init(v))).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(go((2.0, 2.0), (100.0, 100.0), &[1, 2]), "40.0 24.0 false true false true");
+        assert_eq!(go((2.0, 24.0), (5.0, 1.0), &[1, 2]), "7.0 24.0 false false false true", "slides over the floor tiles");
+        assert_eq!(go((18.0, 20.0), (0.0, 100.0), &[1]), "18.0 120.0 false false false false", "2 is a hole");
+        assert_eq!(go((2.0, 2.0), (-100.0, -50.0), &[1, 2]), "-98.0 -48.0 false false false false", "nothing solid outside");
+        assert_eq!(go((2.0, 2.0), (100.0, 0.0), &[]), "102.0 2.0 false false false false");
+        for bad in [
+            args((0.0, 0.0), (1.0, 1.0), &map, 0, 16.0, &[1]),
+            args((0.0, 0.0), (1.0, 1.0), &map, 5, 16.0, &[1]),
+            args((0.0, 0.0), (1.0, 1.0), &map, 4, 0.0, &[1]),
+            args((0.0, 0.0), (f64::NAN, 1.0), &map, 4, 16.0, &[1]),
+        ] {
+            assert_eq!(error_name(eval_builtin_function(B::MoveRectInTilemap, &bad, VmRights::App, &mut host)), errors::ARGUMENT_ERROR);
+        }
+    }
+
+    #[test]
+    fn vector_fonts() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = app_dir_with(&[]);
+        std::fs::write(host.current_app_dir.join("a.TTF"), crate::host::font::tests::font_bytes()).unwrap();
+        std::fs::write(host.current_app_dir.join("bad.otf"), b"nothing").unwrap();
+        let Value::UnsignedInteger(Some(id)) = run(&mut host, B::LoadFont, &[s("a.TTF")]) else { panic!("expected a font") };
+        assert!(matches!(host.render_commands.last(), Some(RenderCommand::LoadVectorFont { id: loaded, .. }) if *loaded == id));
+        let mut width = |font| run(&mut host, B::MeasureTextWidth, &[u(font), s("Ai"), u(10)]);
+        assert_eq!([width(id), width(0)], [Value::Float(Some(9.0)), Value::Float(Some(20.0))]);
+        assert_eq!(run(&mut host, B::MeasureWrappedTextHeight, &[u(id), s("AA AA"), u(20), u(10)]), Value::Float(Some(22.0)));
+        for bad in ["bad.otf", "missing.ttf", "../a.ttf"] {
+            assert_eq!(error_name(eval_builtin_function(B::LoadFont, &[s(bad)], VmRights::App, &mut host)), errors::ARGUMENT_ERROR, "{bad}");
+        }
+        assert!(matches!(run(&mut host, B::LoadFont, &[s("glyphs.png")]), Value::UnsignedInteger(Some(_))));
+
+        run(&mut host, B::UnloadFont, &[u(id)]);
+        assert_eq!(host.render_commands.last(), Some(&RenderCommand::UnloadFont { id }));
+        assert!(host.get_vector_font(id).is_none());
+    }
+
+    #[test]
+    fn iterated_collections() {
+        let texts = |value: Value, with_keys| {
+            iterator_items(value, with_keys).map(|mut items| {
+                items.reverse();
+                items.into_iter().map(|v| repr(&Element::init(v))).collect::<Vec<_>>().join(" ")
+            })
+        };
+        assert_eq!(texts(Value::string("hé"), false).unwrap(), "h é");
+        assert_eq!(texts(Value::string("hé"), true).unwrap(), "0 h 1 é");
+        assert_eq!(texts(Value::string(""), true).unwrap(), "");
+        for null in [Value::Null, Value::String(None)] {
+            assert_eq!(error_name(texts(null, false).map(|_| Element::init(Value::Null))), errors::NULL_OPERATION_ERROR);
+        }
+        assert_eq!(error_name(texts(Value::Integer(Some(3)), false).map(|_| Element::init(Value::Null))), errors::TYPE_ERROR);
     }
 
     #[test]

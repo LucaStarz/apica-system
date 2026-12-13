@@ -5,7 +5,6 @@ use crate::host::types::AppHostState;
 use crate::host::{HeadlessHost, Host, LogLevel, is_valid_app_name};
 use crate::vm::builtins::{DEFAULT_MENU_APP, VmRights, clamp_dimension};
 use crate::vm::machine::VirtualMachine;
-use crate::vm::reader::VmError;
 use crate::vm::discovery::read_specs;
 use apica_common::bytecodes::EntrypointBytecode;
 use std::fs;
@@ -110,19 +109,6 @@ impl SystemRuntime {
         self.current_app.is_some()
     }
 
-    fn format_vm_error(err: &VmError) -> String {
-        match err {
-            VmError::UnhandledException { name, details } => {
-                if details.is_empty() {
-                    format!("Unhandled exception `{name}`")
-                } else {
-                    format!("Unhandled exception `{name}`: {details}")
-                }
-            }
-            other => format!("VM fatal error: {other:?}"),
-        }
-    }
-
     fn write_crash_to_log_file(&mut self, app_name: &str, message: &str) {
         let log_file = self.logs_dir.join(format!("{app_name}.log"));
         if self.host.has_log_writer() {
@@ -199,7 +185,7 @@ impl SystemRuntime {
         };
 
         if let Some((crashed_app, err)) = update_err {
-            let msg = Self::format_vm_error(&err);
+            let msg = err.to_string();
             self.write_crash_to_log_file(&crashed_app, &msg);
             let _ = self.current_app.take();
             self.restore_parent_or_close();
@@ -229,7 +215,7 @@ impl SystemRuntime {
                     .vm
                     .run_entrypoint(EntrypointBytecode::Quit, &mut self.host)
                 {
-                    let msg = Self::format_vm_error(&err);
+                    let msg = err.to_string();
                     self.write_crash_to_log_file(&active.name, &msg);
                 }
             self.restore_parent_or_close();
@@ -284,7 +270,7 @@ impl SystemRuntime {
             match VirtualMachine::load(bytecode, rights, &mut self.host, self.abort_flag.clone()) {
                 Ok(vm) => vm,
                 Err(err) => {
-                    let msg = Self::format_vm_error(&err);
+                    let msg = err.to_string();
                     self.write_crash_to_log_file(app_name, &msg);
                     self.restore_parent_or_close();
                     return;
@@ -301,7 +287,7 @@ impl SystemRuntime {
         }
 
         if let Err(err) = vm.run_entrypoint(EntrypointBytecode::Init, &mut self.host) {
-            let msg = Self::format_vm_error(&err);
+            let msg = err.to_string();
             self.write_crash_to_log_file(app_name, &msg);
             self.restore_parent_or_close();
             return;

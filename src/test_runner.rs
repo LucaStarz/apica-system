@@ -47,11 +47,11 @@ fn run(path: &Path) -> Result<(), String> {
     host.app_version = crate::runtime::version_of(&bytecode);
 
     let mut vm = VirtualMachine::load(bytecode, VmRights::Menu, &mut host, abort_flag)
-        .map_err(|e| format!("Failed to load VM:\n{e:?}"))?;
+        .map_err(|e| format!("Failed to load VM:\n{e}"))?;
     host.app_icon = vm.specs.icon.clone();
 
     vm.run_entrypoint(EntrypointBytecode::Init, &mut host)
-        .map_err(|e| format!("Unhandled exception in `init`:\n{e:?}"))?;
+        .map_err(|e| format!("Failure in `init`:\n{e}"))?;
 
     let mut ticks = 0usize;
     while !host.quit_requested {
@@ -63,12 +63,12 @@ fn run(path: &Path) -> Result<(), String> {
         }
         host.begin_frame(TEST_DELTA_TIME);
         vm.run_entrypoint(EntrypointBytecode::Update, &mut host)
-            .map_err(|e| format!("Unhandled exception in `update`:\n{e:?}"))?;
+            .map_err(|e| format!("Failure in `update`:\n{e}"))?;
         host.end_frame_inputs();
     }
 
     vm.run_entrypoint(EntrypointBytecode::Quit, &mut host)
-        .map_err(|e| format!("Unhandled exception in `quit`:\n{e:?}"))?;
+        .map_err(|e| format!("Failure in `quit`:\n{e}"))?;
 
     let errors: Vec<&str> = host
         .logs

@@ -3,9 +3,11 @@ pub use crate::vm::specs::AppSpecs;
 use crate::host::Host;
 use crate::vm::builtins::{
     VmRights, clamp_dimension, eval_builtin_function, eval_builtin_method, eval_member_access,
+    dict_key_order, iterator_items,
 };
 use crate::vm::discovery::{discover_functions, read_spec_value};
-use crate::vm::reader::{BytecodeReader, VmError};
+use crate::vm::reader::{BytecodeReader, HIDDEN_CALLS_MARK, VmError, VmFailure};
+use apica_common::bytecodes::debug::DebugInfo;
 use apica_common::bytecodes::{
     ApicaBytecode, BuiltinFunctionBytecode, BuiltinMethodBytecode, EntrypointBytecode,
     SpecificationBytecode, TypeBytecode,
@@ -15,7 +17,7 @@ use apica_common::results::{Element, ElementModifier, Signal};
 use apica_common::utils::boolean_state;
 use apica_common::values::dict_value::{DictKey, DictValue};
 use apica_common::values::{
-    ErrorValue, FunctionValue, ListValue, ReferenceValue, StructValue, TypeValue, Value,
+    ErrorValue, FunctionValue, ListValue, ReferenceStep, ReferenceValue, StructValue, TypeValue, Value,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +33,9 @@ const LOCAL_SLOTS_PER_FRAME: usize = 256;
 /// Maximum number of nested calls, so that runaway recursion fails cleanly instead of
 /// exhausting the host memory.
 const MAX_CALL_DEPTH: usize = 8_192;
+/// Calls shown at each end of a stack trace; those in between are only counted.
+const TRACE_INNER_CALLS: usize = 16;
+const TRACE_OUTER_CALLS: usize = 4;
 /// Tag bit of a reference to a global slot. References are stored as `u32`.
 const GLOBAL_REF_TAG: u32 = 1 << 31;
 
@@ -93,6 +98,8 @@ struct TryFrame {
 
 pub struct VirtualMachine {
     pub code: Vec<u8>,
+    /// Names and lines of the code, when the bytecode has them.
+    debug: Option<DebugInfo>,
     pub specs: AppSpecs,
     pub rights: VmRights,
     pub entrypoints: [Option<(usize, usize)>; 3],
@@ -112,21 +119,25 @@ pub struct VirtualMachine {
 
 impl VirtualMachine {
     pub fn load(
-        bytecode: Vec<u8>,
+        mut bytecode: Vec<u8>,
         rights: VmRights,
         host: &mut dyn Host,
         abort_flag: Arc<AtomicBool>,
-    ) -> Result<Self, VmError> {
+    ) -> Result<Self, VmFailure> {
         let mut reader = BytecodeReader::new(&bytecode, 0);
         let version = reader.read_u64()?;
         if version > BYTECODE_VERSION {
-            return Err(VmError::UnsupportedVersion(version));
+            return Err(VmError::UnsupportedVersion(version).into());
         }
+        let start_pc = reader.pc;
 
-        let functions = discover_functions(&bytecode, reader.pc);
+        let (code_length, debug) = DebugInfo::split(&bytecode);
+        bytecode.truncate(code_length);
+        let functions = discover_functions(&bytecode, start_pc);
 
         let mut vm = Self {
             code: bytecode,
+            debug,
             specs: AppSpecs::default(),
             rights,
             entrypoints: [None; 3],
@@ -141,7 +152,7 @@ impl VirtualMachine {
             abort_flag,
         };
 
-        vm.execute_range(8, vm.code.len(), host)?;
+        vm.execute_range(start_pc, vm.code.len(), host)?;
         Ok(vm)
     }
 
@@ -149,7 +160,7 @@ impl VirtualMachine {
         &mut self,
         entry: EntrypointBytecode,
         host: &mut dyn Host,
-    ) -> Result<(), VmError> {
+    ) -> Result<(), VmFailure> {
         let Some((start_pc, end_pc)) = self.entrypoints[entry as usize] else {
             return Ok(());
         };
@@ -199,19 +210,46 @@ impl VirtualMachine {
         Ok(&mut self.globals[index])
     }
 
+    /// The calls being run when the instruction containing `at` fails, the innermost
+    /// first: `Enemy.hit (src/enemy.apc:42)`. Empty without debug information.
+    fn stack_trace(&self, at: usize) -> Vec<String> {
+        let Some(debug) = &self.debug else {
+            return Vec::new();
+        };
+        // A caller is inside its call, which ends where the callee returns.
+        let calls = self.call_frames.iter().rev().map(|frame| frame.return_pc.saturating_sub(1));
+        let offsets: Vec<usize> = std::iter::once(at).chain(calls).collect();
+        let describe = |offsets: &[usize]| -> Vec<String> {
+            offsets.iter().filter_map(|&offset| debug.describe(offset as u32)).collect()
+        };
+        if offsets.len() <= TRACE_INNER_CALLS + TRACE_OUTER_CALLS + 1 {
+            return describe(&offsets);
+        }
+        let hidden = TRACE_INNER_CALLS..offsets.len() - TRACE_OUTER_CALLS;
+        let mut trace = describe(&offsets[..hidden.start]);
+        trace.push(format!("{HIDDEN_CALLS_MARK} {} more calls", hidden.len()));
+        trace.extend(describe(&offsets[hidden.end..]));
+        trace
+    }
+
     fn dispatch_signal(&mut self, signal: Signal, pc: &mut usize) -> Result<(), VmError> {
         let err_elem = Element::init(signal.value);
         self.unwind_exception(err_elem, pc)
     }
 
     fn unwind_exception(&mut self, thrown: Element, pc: &mut usize) -> Result<(), VmError> {
-        let err_val = match thrown.value {
-            Value::Error(e) => Value::Error(e),
+        let mut error = match thrown.value {
+            Value::Error(e) => e,
             other => {
                 let text = ops::repr_value(&other);
-                Value::Error(Box::new(ErrorValue::new(text.clone(), text)))
+                Box::new(ErrorValue::new(text.clone(), text))
             }
         };
+        // An error thrown again keeps the place where it comes from. `pc` is already after
+        // the instruction that fails.
+        if error.stack_trace.is_empty() {
+            error.stack_trace = self.stack_trace(pc.saturating_sub(1));
+        }
 
         // Handlers left behind by a `return`, `break` or `continue` out of a `try` body
         // are not on the active path any more: they are discarded, never jumped to.
@@ -233,19 +271,15 @@ impl VirtualMachine {
             while self.iterations.last().is_some_and(|i| i.call_depth >= handler.call_depth) {
                 self.iterations.pop();
             }
-            self.push(Element::init(err_val))?;
+            self.push(Element::init(Value::Error(error)))?;
             *pc = handler.catch_pc;
             Ok(())
         } else {
-            let (name, details) = if let Value::Error(e) = &err_val {
-                (
-                    e.name.clone().unwrap_or_else(|| "Error".to_string()),
-                    e.details.clone().unwrap_or_default(),
-                )
-            } else {
-                ("Error".to_string(), String::new())
-            };
-            Err(VmError::UnhandledException { name, details })
+            Err(VmError::UnhandledException {
+                name: error.name.unwrap_or_else(|| "Error".to_string()),
+                details: error.details.unwrap_or_default(),
+                stack_trace: error.stack_trace,
+            })
         }
     }
 
@@ -283,17 +317,69 @@ impl VirtualMachine {
         }
     }
 
-    /// Value a reference designates: its slot, then each field of its path.
+    /// Value a reference designates: its slot, then each step of its path.
     fn resolve_ref_target(&mut self, reference: &ReferenceValue) -> Result<&mut Value, Signal> {
         let Some(abs_index) = reference.index else {
             return Err(Signal::null_operation_error("*"));
         };
         let element = self.resolve_ref_mut(abs_index).ok_or_else(dangling_reference_error)?;
         let mut value = &mut element.value;
-        for &field in &reference.path {
-            value = field_mut(value, field)?;
+        for step in &reference.path {
+            value = step_mut(value, step)?;
         }
         Ok(value)
+    }
+
+    /// Like `resolve_ref_target`, to modify the value: the elements of a constant
+    /// collection are constant too.
+    fn resolve_mutable_target(&mut self, reference: &ReferenceValue) -> Result<&mut Value, Signal> {
+        let is_element = reference.path.iter().any(|step| !matches!(step, ReferenceStep::Field(_)));
+        if is_element
+            && let Some(index) = reference.index
+            && self.resolve_ref_mut(index).is_some_and(|el| el.modifier.constant)
+        {
+            return Err(Signal::constant_operation_error("="));
+        }
+        self.resolve_ref_target(reference)
+    }
+
+    /// The values a `foreach` over a reference goes through (see `iterator_items`):
+    /// references to the elements of the collection.
+    fn reference_items(&mut self, reference: &ReferenceValue, with_keys: bool) -> Result<Vec<Value>, Signal> {
+        if reference.index.is_none() {
+            return Err(Signal::null_operation_error("foreach"));
+        }
+        // The keys, in order, as the loop gives them and as steps of a path.
+        let (keys, steps): (Vec<Value>, Vec<ReferenceStep>) = match self.resolve_ref_target(reference)? {
+            Value::List(list) if list.items.is_some() => (0..list.items.as_ref().map_or(0, Vec::len))
+                .map(|i| (Value::UnsignedInteger(Some(i as u64)), ReferenceStep::Item(i)))
+                .unzip(),
+            Value::Dict(dict) if dict.entries.is_some() => {
+                if !with_keys {
+                    return Err(Signal::error(errors::TYPE_ERROR, "The keys of a dict cannot be referenced"));
+                }
+                let mut keys: Vec<DictKey> = dict.entries.iter().flatten().map(|(key, _)| key.clone()).collect();
+                keys.sort_by(dict_key_order);
+                keys.into_iter().map(|key| (key.to_value(), ReferenceStep::Key(key))).unzip()
+            }
+            value if value.is_null() => return Err(Signal::null_operation_error("foreach")),
+            _ => {
+                return Err(Signal::error(
+                    errors::TYPE_ERROR,
+                    "Cannot iterate over this reference: expected a reference to a list or a dict",
+                ));
+            }
+        };
+        let mut items = Vec::with_capacity(keys.len() * if with_keys { 2 } else { 1 });
+        for (key, step) in keys.into_iter().zip(steps).rev() {
+            let mut item = reference.clone();
+            item.path.push(step);
+            items.push(Value::Reference(Box::new(item)));
+            if with_keys {
+                items.push(key);
+            }
+        }
+        Ok(items)
     }
 
     fn return_from_call(&mut self) -> Option<(usize, CallResult)> {
@@ -362,7 +448,7 @@ impl VirtualMachine {
         let name = method.source_name();
         let (list, target) = match receiver.value {
             Value::Reference(reference) if method.modifies_receiver() => {
-                (self.resolve_ref_target(&reference)?.clone(), Some(*reference))
+                (self.resolve_mutable_target(&reference)?.clone(), Some(*reference))
             }
             value => (value, None),
         };
@@ -525,6 +611,21 @@ impl VirtualMachine {
         start_pc: usize,
         end_pc: usize,
         host: &mut dyn Host,
+    ) -> Result<(), VmFailure> {
+        let mut instruction = start_pc;
+        self.execute(start_pc, end_pc, &mut instruction, host).map_err(|error| match error {
+            VmError::UnhandledException { .. } => error.into(),
+            _ => VmFailure { error, stack_trace: self.stack_trace(instruction) },
+        })
+    }
+
+    /// Runs `execute_range`; `instruction` follows the offset of the one being run.
+    fn execute(
+        &mut self,
+        start_pc: usize,
+        end_pc: usize,
+        instruction: &mut usize,
+        host: &mut dyn Host,
     ) -> Result<(), VmError> {
         let mut pc = start_pc;
         let mut fuel = self.fuel_budget;
@@ -533,6 +634,7 @@ impl VirtualMachine {
         let base_depth = self.call_frames.len();
 
         while pc < end_pc || self.call_frames.len() > base_depth {
+            *instruction = pc;
             if fuel == 0 {
                 return Err(VmError::FuelExhausted);
             }
@@ -703,7 +805,8 @@ impl VirtualMachine {
                     let right = self.pop()?;
                     let target = self.get_local_mut(slot)?;
                     if matches!(target.value, Value::Null) {
-                        *target = right;
+                        // Not its modifiers: the variable is not constant like `right` may be.
+                        target.value = right.value;
                     } else if let Err(signal) = ops::assign(target, &right) {
                         self.dispatch_signal(signal, &mut pc)?;
                     }
@@ -722,7 +825,8 @@ impl VirtualMachine {
                     let right = self.pop()?;
                     let target = self.get_global_mut(slot)?;
                     if matches!(target.value, Value::Null) {
-                        *target = right;
+                        // Not its modifiers: the variable is not constant like `right` may be.
+                        target.value = right.value;
                     } else if let Err(signal) = ops::assign(target, &right) {
                         self.dispatch_signal(signal, &mut pc)?;
                     }
@@ -930,7 +1034,7 @@ impl VirtualMachine {
                     let result = match &receiver.value {
                         Value::Reference(reference) => {
                             let reference = (**reference).clone();
-                            self.resolve_ref_target(&reference).and_then(|target| {
+                            self.resolve_mutable_target(&reference).and_then(|target| {
                                 if method == BuiltinMethodBytecode::Shuffle {
                                     // The generator of the system, so that `SetRandomSeed` applies.
                                     ops::methods::shuffle(target, |n| host.rng().below(n))
@@ -979,7 +1083,7 @@ impl VirtualMachine {
                     {
                         // Through a field: the field takes the value as it is, like a
                         // variable that is assigned for the first time.
-                        match self.resolve_ref_target(ref_val) {
+                        match self.resolve_mutable_target(ref_val) {
                             Ok(target) => {
                                 let mut slot = Element::init(std::mem::replace(target, Value::Null));
                                 let result = if matches!(slot.value, Value::Null) {
@@ -1008,7 +1112,7 @@ impl VirtualMachine {
                             continue;
                         };
                         if matches!(target.value, Value::Null) {
-                            *target = right.clone();
+                            target.value = right.value.clone();
                             self.push(right)?;
                         } else {
                             match ops::assign(target, &right) {
@@ -1263,6 +1367,16 @@ impl VirtualMachine {
                         next_pc
                     };
                 }
+                ApicaBytecode::JumpIfNotNull => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let dist = r.read_u32()? as usize;
+                    pc = r.pc;
+                    if self.stack.last().ok_or(VmError::StackUnderflow)?.value.is_null() {
+                        self.pop()?;
+                    } else {
+                        pc += dist;
+                    }
+                }
                 ApicaBytecode::LoopBack => {
                     let mut r = BytecodeReader::new(&self.code, pc);
                     let dist = r.read_u32()? as usize;
@@ -1374,7 +1488,7 @@ impl VirtualMachine {
                     let mut target = self.pop()?;
                     match &mut target.value {
                         Value::Reference(reference) if reference.index.is_some() => {
-                            reference.path.push(field);
+                            reference.path.push(ReferenceStep::Field(field));
                             self.push(target)?;
                         }
                         Value::Reference(_) | Value::Null => {
@@ -1387,6 +1501,29 @@ impl VirtualMachine {
                             );
                             self.dispatch_signal(signal, &mut pc)?;
                         }
+                    }
+                }
+
+                ApicaBytecode::ElementRef => {
+                    let index = self.pop()?;
+                    let mut target = self.pop()?;
+                    let Value::Reference(reference) = &mut target.value else {
+                        let signal = Signal::error(
+                            errors::TYPE_ERROR,
+                            "Only a reference designates the element of a collection",
+                        );
+                        self.dispatch_signal(signal, &mut pc)?;
+                        continue;
+                    };
+                    let step = self
+                        .resolve_ref_target(reference)
+                        .and_then(|collection| ops::element_step(collection, &index));
+                    match step {
+                        Ok(step) => {
+                            reference.path.push(step);
+                            self.push(target)?;
+                        }
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
                     }
                 }
 
@@ -1405,12 +1542,51 @@ impl VirtualMachine {
                         continue;
                     };
                     let stored = self
-                        .resolve_ref_target(&reference)
+                        .resolve_mutable_target(&reference)
                         .and_then(|instance| field_mut(instance, field))
                         .map(|slot| *slot = value.value.clone());
                     match stored {
                         Ok(()) => self.push(value)?,
                         Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+
+                ApicaBytecode::BuildIterator => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let with_keys = r.read_u8()? == 2;
+                    pc = r.pc;
+                    let collection = self.pop()?;
+                    let items = match &collection.value {
+                        Value::Reference(reference) => self.reference_items(reference, with_keys),
+                        _ => iterator_items(collection.value, with_keys),
+                    };
+                    match items {
+                        Ok(items) => self.push(Element::init(Value::List(Box::new(ListValue {
+                            items: Some(items),
+                            r#type: TypeValue::new(TypeBytecode::Any, true),
+                        }))))?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::NextElement => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let slot = r.read_u16()?;
+                    let is_global = r.read_bool()?;
+                    let count = r.read_u8()?;
+                    let dist = r.read_u32()? as usize;
+                    pc = r.pc;
+                    for _ in 0..count {
+                        // Taken out of the variable in place: a step costs the same
+                        // whatever the size of the collection.
+                        let iterator = if is_global { self.get_global_mut(slot)? } else { self.get_local_mut(slot)? };
+                        let Value::List(list) = &mut iterator.value else {
+                            return Err(VmError::CorruptedBytecode("`NextElement` without an iterator"));
+                        };
+                        let Some(value) = list.items.as_mut().and_then(Vec::pop) else {
+                            pc += dist;
+                            break;
+                        };
+                        self.push(Element::init(value))?;
                     }
                 }
 
@@ -1498,6 +1674,25 @@ fn dangling_reference_error() -> Signal {
     )
 }
 
+/// The value held by `value` that `step` designates.
+fn step_mut<'a>(value: &'a mut Value, step: &ReferenceStep) -> Result<&'a mut Value, Signal> {
+    let missing = |name: &str, what: String| Signal::error(name, format!("The referenced {what} no longer exists"));
+    match (step, value) {
+        (ReferenceStep::Field(field), value) => field_mut(value, *field),
+        (ReferenceStep::Item(index), Value::List(list)) => list
+            .items
+            .as_mut()
+            .and_then(|items| items.get_mut(*index))
+            .ok_or_else(|| missing(errors::INDEX_OUT_OF_BOUNDS_ERROR, format!("element {index} of the list"))),
+        (ReferenceStep::Key(key), Value::Dict(dict)) => dict
+            .entries
+            .as_mut()
+            .and_then(|entries| entries.get_mut(key))
+            .ok_or_else(|| missing(errors::KEY_ERROR, format!("value `{}` of the dict", ops::repr_value(&key.to_value())))),
+        _ => Err(dangling_reference_error()),
+    }
+}
+
 /// Field `field` of the instance `value`.
 fn field_mut(value: &mut Value, field: u16) -> Result<&mut Value, Signal> {
     match value {
@@ -1531,4 +1726,52 @@ fn function_value(address: usize, mut signature: TypeValue) -> Result<Value, VmE
         address: Some(address),
         r#type: signature,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HeadlessHost;
+    use apica_common::bytecodes::debug::{DebugFunction, DebugLine};
+
+    /// A program whose `update` runs `body`, on line 7 of `src/main.apc`.
+    fn failure_of(body: &[u8], with_debug_info: bool) -> VmFailure {
+        let mut code = BYTECODE_VERSION.to_le_bytes().to_vec();
+        code.extend_from_slice(&[ApicaBytecode::Entrypoint as u8, EntrypointBytecode::Update as u8]);
+        code.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        let start = code.len() as u32;
+        code.extend_from_slice(body);
+        let end = code.len() as u32;
+        code.push(ApicaBytecode::Halt as u8);
+        if with_debug_info {
+            DebugInfo {
+                files: vec!["src/main.apc".to_string()],
+                functions: vec![DebugFunction { name: "entry update".to_string(), start, end }],
+                lines: vec![DebugLine { offset: 8, file: 0, line: 6 }, DebugLine { offset: start, file: 0, line: 7 }],
+            }
+            .append_to(&mut code);
+        }
+        let mut host = HeadlessHost::new();
+        let mut vm = VirtualMachine::load(code, VmRights::App, &mut host, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(vm.code.len(), end as usize + 1, "the debug information is not code");
+        vm.run_entrypoint(EntrypointBytecode::Update, &mut host).unwrap_err()
+    }
+
+    #[test]
+    fn failures_are_located() {
+        let throw = [ApicaBytecode::LoadTrue as u8, ApicaBytecode::Throw as u8];
+        assert_eq!(
+            failure_of(&throw, true).to_string(),
+            "Unhandled exception `true`: true\n    at entry update (src/main.apc:7)"
+        );
+        assert_eq!(failure_of(&throw, false).to_string(), "Unhandled exception `true`: true");
+
+        let endless = failure_of(&[ApicaBytecode::LoopBack as u8, 5, 0, 0, 0], true);
+        assert_eq!(endless.error, VmError::FuelExhausted);
+        assert_eq!(endless.stack_trace, ["entry update (src/main.apc:7)"]);
+
+        let invalid = failure_of(&[ApicaBytecode::Pop as u8], true);
+        assert_eq!(invalid.error, VmError::StackUnderflow);
+        assert_eq!(invalid.stack_trace, ["entry update (src/main.apc:7)"]);
+    }
 }

@@ -1,11 +1,12 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
 use crate::host::clipboard::{Clipboard, MemoryClipboard};
 use crate::host::types::{
-    AppHostState, AudioCommand, AudioStatus, GamepadState, BUILTIN_SHADER_ID, Camera, Clip, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
+    AppHostState, AudioCommand, AudioStatus, GamepadState, BUILTIN_SHADER_ID, Camera, CameraSetup, Clip, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
     Shape, SpritesheetMeta, Vibration,
 };
 use crate::host::Host;
 use crate::host::files::{self, AppFiles};
+use crate::host::font::{VectorFont, is_vector_font_path};
 use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::file_mode::ApicaFileMode;
 use apica_common::constants::gamepad::MAX_GAMEPADS;
@@ -74,13 +75,15 @@ pub struct HeadlessHost {
     pub rng: Rng,
     pub spritesheets: HashMap<u64, SpritesheetMeta>,
     /// Fonts loaded by the current application (ids from `alloc_id`).
-    pub fonts: HashSet<u64>,
+    pub fonts: HashMap<u64, Option<VectorFont>>,
     /// Shaders loaded by the current application (ids from `alloc_id`).
     pub shaders: HashSet<u64>,
     /// Shader selected by `UseShader`, `BUILTIN_SHADER_ID` by default.
     pub active_shader: u64,
     /// Camera set by `SetCamera`, `Camera::IDENTITY` without one.
     pub camera: Camera,
+    /// What `camera` was computed from (`SetCamera`, `SetCameraRotation`…).
+    pub camera_setup: CameraSetup,
     pub blend_mode: ApicaBlendMode,
     /// Clips in place, each inside the previous one.
     clips: Vec<Clip>,
@@ -174,10 +177,11 @@ impl HeadlessHost {
             mouse_wheel: 0.0,
             rng: Rng::from_entropy(),
             spritesheets: HashMap::new(),
-            fonts: HashSet::new(),
+            fonts: HashMap::new(),
             shaders: HashSet::new(),
             active_shader: BUILTIN_SHADER_ID,
             camera: Camera::IDENTITY,
+            camera_setup: CameraSetup::default(),
             blend_mode: ApicaBlendMode::default(),
             clips: Vec::new(),
             screen_clips: Vec::new(),
@@ -285,6 +289,7 @@ impl HeadlessHost {
             clear_color: self.clear_color,
             elapsed_time: self.elapsed_time,
             camera: self.camera,
+            camera_setup: self.camera_setup,
             blend_mode: self.blend_mode,
             name: std::mem::take(&mut self.app_name),
             version: std::mem::take(&mut self.app_version),
@@ -317,6 +322,7 @@ impl HeadlessHost {
         self.select_shader(state.active_shader);
         self.resizable = state.resizable;
         self.elapsed_time = state.elapsed_time;
+        self.camera_setup = state.camera_setup;
         self.set_camera(state.camera);
         self.set_blend_mode(state.blend_mode);
         self.clips.clear();
@@ -346,7 +352,7 @@ impl HeadlessHost {
             self.render_commands
                 .push(RenderCommand::UnloadSpritesheet2D { id });
         }
-        let mut fonts: Vec<u64> = self.fonts.drain().collect();
+        let mut fonts: Vec<u64> = self.fonts.drain().map(|(id, _)| id).collect();
         fonts.sort_unstable();
         for id in fonts {
             self.render_commands.push(RenderCommand::UnloadFont { id });
@@ -357,6 +363,7 @@ impl HeadlessHost {
             self.render_commands.push(RenderCommand::UnloadShader { id });
         }
         self.select_shader(BUILTIN_SHADER_ID);
+        self.camera_setup = CameraSetup::default();
         self.set_camera(Camera::IDENTITY);
         self.set_blend_mode(ApicaBlendMode::default());
         self.clips.clear();
@@ -977,21 +984,32 @@ impl Host for HeadlessHost {
             .unwrap_or_else(|_| self.start_instant.elapsed().as_millis() as u64)
     }
 
-    fn load_font(&mut self, path: &str) -> Option<u64> {
+    fn load_font(&mut self, path: &str) -> Result<u64, String> {
         if !is_safe_asset_path(path) {
-            return None;
+            return Err(format!("Invalid or unsafe asset path `{path}`"));
         }
+        let full_path = self.current_app_dir.join(path);
+        let font = if is_vector_font_path(path) {
+            let data = fs::read(&full_path).map_err(|e| format!("Failed to read font `{path}`: {e}"))?;
+            Some(VectorFont::parse(data).map_err(|e| format!("Invalid font `{path}`: {e}"))?)
+        } else {
+            None
+        };
         let id = self.alloc_id();
-        self.fonts.insert(id);
-        self.render_commands.push(RenderCommand::LoadFont {
-            id,
-            full_path: self.current_app_dir.join(path),
+        self.render_commands.push(match font.clone() {
+            Some(font) => RenderCommand::LoadVectorFont { id, font },
+            None => RenderCommand::LoadFont { id, full_path },
         });
-        Some(id)
+        self.fonts.insert(id, font);
+        Ok(id)
+    }
+
+    fn get_vector_font(&self, id: u64) -> Option<&VectorFont> {
+        self.fonts.get(&id)?.as_ref()
     }
 
     fn unload_font(&mut self, id: u64) {
-        if !self.fonts.remove(&id) {
+        if self.fonts.remove(&id).is_none() {
             return;
         }
         self.render_commands.push(RenderCommand::UnloadFont { id });
@@ -1021,14 +1039,29 @@ impl Host for HeadlessHost {
         self.camera
     }
 
+    fn set_up_camera(&mut self, setup: CameraSetup) {
+        self.camera_setup = setup;
+        self.set_camera(setup.camera(self.get_renderer_size()));
+    }
+
+    fn get_camera_setup(&self) -> CameraSetup {
+        self.camera_setup
+    }
+
     fn set_blend_mode(&mut self, mode: ApicaBlendMode) {
         self.blend_mode = mode;
         self.render_commands.push(RenderCommand::SetBlendMode(mode));
     }
 
     fn begin_clip(&mut self, x: f64, y: f64, width: f64, height: f64) {
-        let (x, y) = self.camera.to_screen(x, y);
-        let clip = Clip { x, y, width: width * self.camera.zoom, height: height * self.camera.zoom };
+        // A turned rectangle is clipped by the upright one around it.
+        let [x, y, width, height] = if self.camera.angle == 0.0 {
+            let (left, top) = self.camera.to_screen(x, y);
+            [left, top, width * self.camera.zoom, height * self.camera.zoom]
+        } else {
+            Camera::bounding_box([x, y, width, height], |x, y| self.camera.to_screen(x, y))
+        };
+        let clip = Clip { x, y, width, height };
         self.clips.push(self.clips.last().map_or(clip, |outer| clip.intersect(*outer)));
         self.sync_clip();
     }

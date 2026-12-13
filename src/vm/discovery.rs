@@ -204,11 +204,20 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         A::MemberAccess | A::ConditionalMemberAccess => {
             r.read_str()?;
         }
+        A::BuildIterator => {
+            r.read_u8()?;
+        }
+        A::NextElement => {
+            r.read_u16()?;
+            r.read_bool()?;
+            r.read_u8()?;
+            r.read_u32()?;
+        }
         A::ReferenceOf => {
             r.read_bool()?;
             r.read_u16()?;
         }
-        A::Jump | A::JumpIfFalse | A::JumpIfTrue | A::LoopBack | A::TryBegin => {
+        A::Jump | A::JumpIfFalse | A::JumpIfTrue | A::JumpIfNotNull | A::LoopBack | A::TryBegin => {
             r.read_u32()?;
         }
         A::Halt
@@ -257,6 +266,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         | A::IndexAccess
         | A::IndexAssign
         | A::Dereference
+        | A::ElementRef
         | A::Cast
         | A::Typeof
         | A::BlankReturn

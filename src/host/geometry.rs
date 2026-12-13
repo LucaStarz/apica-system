@@ -88,6 +88,41 @@ pub fn move_rect((x, y, width, height): (f64, f64, f64, f64), (dx, dy): (f64, f6
     }
 }
 
+/// A map of tiles of the same size, its top-left corner at the origin.
+#[derive(Debug, Clone, Copy)]
+pub struct TileGrid {
+    pub columns: usize,
+    pub rows: usize,
+    /// Width and height of a tile, above zero.
+    pub tile: (f64, f64),
+}
+
+impl TileGrid {
+    /// The cells (index and rectangle) that a rectangle `(x, y, width, height)` moved by
+    /// `(dx, dy)` may meet: those around everything it goes over.
+    pub fn cells_on_the_way(
+        self,
+        (x, y, width, height): (f64, f64, f64, f64),
+        (dx, dy): (f64, f64),
+    ) -> impl Iterator<Item = (usize, [f64; 4])> {
+        // One more cell on each side: a move also stops on what it only touches.
+        let range = |start: f64, length: f64, delta: f64, tile: f64, count: usize| {
+            // Conversions to integers saturate.
+            let first = ((start.min(start + delta) / tile).floor() - 1.0) as usize;
+            let end = ((start.max(start + delta) + length) / tile).ceil() + 1.0;
+            first.min(count)..(end as usize).min(count)
+        };
+        let columns = range(x, width, dx, self.tile.0, self.columns);
+        let rows = range(y, height, dy, self.tile.1, self.rows);
+        rows.flat_map(move |row| {
+            columns.clone().map(move |column| {
+                let (tile_x, tile_y) = (column as f64 * self.tile.0, row as f64 * self.tile.1);
+                (row * self.columns + column, [tile_x, tile_y, self.tile.0, self.tile.1])
+            })
+        })
+    }
+}
+
 /// Whether two ranges (start and length) share more than a contact.
 fn overlap(a: (f64, f64), b: (f64, f64)) -> bool {
     a.0 + a.1 > b.0 + CONTACT && b.0 + b.1 > a.0 + CONTACT
@@ -144,6 +179,20 @@ mod tests {
         // An obstacle already overlapped does not hold the rectangle.
         assert_eq!(go(45.0, 20.0, 30.0, 0.0), still(75.0, 20.0));
         assert_eq!(move_rect((1.0, 2.0, 3.0, 4.0), (5.0, 6.0), &[]), still(6.0, 8.0));
+    }
+
+    #[test]
+    fn cells_around_a_move() {
+        let grid = TileGrid { columns: 5, rows: 4, tile: (10.0, 20.0) };
+        let cells = |rect, by| grid.cells_on_the_way(rect, by).map(|(index, _)| index).collect::<Vec<_>>();
+        assert_eq!(cells((21.0, 41.0, 8.0, 8.0), (0.0, 0.0)), [6, 7, 8, 11, 12, 13, 16, 17, 18]);
+        assert_eq!(cells((21.0, 41.0, 8.0, 8.0), (-15.0, 0.0)), [5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18]);
+        assert_eq!(cells((-500.0, 0.0, 8.0, 8.0), (0.0, 0.0)), [], "outside the map");
+        assert_eq!(cells((0.0, 900.0, 8.0, 8.0), (0.0, 5.0)), [], "below the map");
+        assert_eq!(cells((-1e300, -1e300, 8.0, 8.0), (1.9e300, 1.9e300)).len(), 20, "never more than the map");
+        assert_eq!(grid.cells_on_the_way((31.0, 1.0, 1.0, 1.0), (0.0, 0.0)).last(), Some((9, [40.0, 20.0, 10.0, 20.0])));
+        let empty = TileGrid { rows: 0, ..grid };
+        assert_eq!(empty.cells_on_the_way((0.0, 0.0, 8.0, 8.0), (1.0, 1.0)).count(), 0);
     }
 
     #[test]
