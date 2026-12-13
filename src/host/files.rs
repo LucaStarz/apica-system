@@ -126,18 +126,103 @@ pub fn resolve(root: &Path, path: &str, allow_root: bool) -> Result<PathBuf, Str
 /// Whether `full` is a file of the application the application may not change: a
 /// bytecode (`.apb`), a distribuable (`.apd`) or its icon.
 pub fn is_protected(root: &Path, full: &Path, icon: Option<&str>) -> bool {
-    let extension = full.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    if matches!(extension.as_deref(), Some("apb" | "apd")) {
+    // Windows ignores the dots and spaces that end a name: `GAME.apb.` is `GAME.apb`.
+    let plain = |name: &std::ffi::OsStr| name.to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase();
+    if full.file_name().is_some_and(|name| plain(name).ends_with(".apb") || plain(name).ends_with(".apd")) {
         return true;
     }
     // Compared part by part and without case, like the file systems that ignore it.
     let parts = |p: &Path| -> Vec<String> {
         p.components()
             .filter(|c| !matches!(c, Component::CurDir))
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .map(|c| plain(c.as_os_str()))
             .collect()
     };
     icon.is_some_and(|icon| parts(&root.join(icon)) == parts(full))
+}
+
+/// Whether the directory `full` holds, at any depth, a file the application may not
+/// change (`is_protected`).
+fn holds_protected(root: &Path, full: &Path, icon: Option<&str>) -> Result<bool, std::io::Error> {
+    for entry in fs::read_dir(full)? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_protected(root, &path, icon) || (entry.file_type()?.is_dir() && holds_protected(root, &path, icon)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Creates the missing parents of `full`.
+fn create_parents(full: &Path, path: &str) -> Result<(), String> {
+    match full.parent() {
+        Some(parent) => fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create the directory of `{path}`: {}", io_reason(&e))),
+        None => Ok(()),
+    }
+}
+
+/// Makes `full` ready to be written as a file: it is not a directory and its parents
+/// exist.
+pub fn prepare_destination(full: &Path, path: &str) -> Result<(), String> {
+    if full.is_dir() {
+        return Err(format!("`{path}` is a directory"));
+    }
+    create_parents(full, path)
+}
+
+/// Size in bytes of the file `full`.
+pub fn size(full: &Path, path: &str) -> Result<u64, String> {
+    let metadata = fs::metadata(full).map_err(|e| format!("Failed to read the size of `{path}`: {}", io_reason(&e)))?;
+    if metadata.is_dir() {
+        return Err(format!("`{path}` is a directory"));
+    }
+    Ok(metadata.len())
+}
+
+/// Moves `from` to `to` (each with the path the application gave, both already checked
+/// with `is_protected`). A file replaces the file `to`; a directory holding a protected
+/// file does not move.
+pub fn rename(
+    root: &Path,
+    icon: Option<&str>,
+    (source, from): (&Path, &str),
+    (destination, to): (&Path, &str),
+) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("Failed to rename `{from}` to `{to}`: {}", io_reason(&e));
+    let is_dir = fs::symlink_metadata(source).map_err(error)?.is_dir();
+    if is_dir {
+        if source.canonicalize().map_err(error)? == root.canonicalize().map_err(error)? {
+            return Err("The directory of the application cannot be renamed".to_string());
+        }
+        if holds_protected(root, source, icon).map_err(error)? {
+            return Err(format!("`{from}` holds a protected file of the application: it cannot be renamed"));
+        }
+    }
+    if destination.is_dir() || (is_dir && destination.exists()) {
+        return Err(format!("Failed to rename `{from}` to `{to}`: `{to}` already exists"));
+    }
+    create_parents(destination, to)?;
+    fs::rename(source, destination).map_err(error)
+}
+
+/// Copies the file `from` to `to` (each with the path the application gave), replacing
+/// the file `to`.
+pub fn copy((source, from): (&Path, &str), (destination, to): (&Path, &str)) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("Failed to copy `{from}` to `{to}`: {}", io_reason(&e));
+    let real = source.canonicalize().map_err(error)?;
+    for (full, path) in [(source, from), (destination, to)] {
+        if full.is_dir() {
+            return Err(format!("`{path}` is a directory"));
+        }
+    }
+    // Copying a file on itself would empty it.
+    if destination.canonicalize().is_ok_and(|d| d == real) {
+        return Err(format!("`{from}` and `{to}` are the same file"));
+    }
+    create_parents(destination, to)?;
+    fs::copy(source, destination).map(|_| ()).map_err(error)
 }
 
 /// Opens `full` (the path `path` of the application) in `mode`.
@@ -145,10 +230,8 @@ pub fn open(full: &Path, path: &str, mode: ApicaFileMode) -> Result<OpenFile, St
     if full.is_dir() {
         return Err(format!("`{path}` is a directory"));
     }
-    if mode.can_write()
-        && let Some(parent) = full.parent()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create the directory of `{path}`: {}", io_reason(&e)))?;
+    if mode.can_write() {
+        create_parents(full, path)?;
     }
     let mut options = OpenOptions::new();
     match mode {

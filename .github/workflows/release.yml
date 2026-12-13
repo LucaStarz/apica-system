@@ -69,8 +69,29 @@ jobs:
             echo "create=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build:
+  # The applications shipped with the runtime, fetched before the long builds.
+  apps:
     needs: check-version
+    if: needs.check-version.outputs.create == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the applications
+        env:
+          # The secret is only needed if the apica-apps repository is private.
+          GH_TOKEN: ${{ secrets.APICA_APPS_TOKEN || github.token }}
+        run: |
+          gh release download latest --repo "$GITHUB_REPOSITORY_OWNER/apica-apps" --pattern apica-apps.zip
+          unzip -q apica-apps.zip -d apps
+          # Started at boot: without it, the runtime has nothing to run.
+          test -f apps/APICA_MENU/APICA_MENU.apb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apps
+          path: apps
+
+  build:
+    needs: [check-version, apps]
     if: needs.check-version.outputs.create == 'true'
     strategy:
       fail-fast: false
@@ -111,7 +132,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/Apica${{ matrix.ext }}" \
-             "dist/Apica-${{ matrix.name }}${{ matrix.ext }}"
+             "dist/Apica${{ matrix.ext }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -119,7 +140,7 @@ jobs:
           path: dist/*
 
   release:
-    needs: [check-version, build]
+    needs: [check-version, apps, build]
     if: needs.check-version.outputs.create == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -132,11 +153,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          merge-multiple: true
+
+      # `artifacts/` holds `apps/` and a directory `Apica-<platform>/` per binary.
+      - name: Zip the runtime and the applications
+        run: |
+          mkdir dist
+          for dir in artifacts/Apica-*/; do
+            name=$(basename "$dir")
+            # Artifacts lose the executable permission.
+            chmod +x "$dir"Apica*
+            cp -r artifacts/apps "$dir"apps
+            (cd "$dir" && zip -r "$GITHUB_WORKSPACE/dist/$name.zip" .)
+          done
 
       - name: Create tag and release
         run: |
-          gh release create "${{ needs.check-version.outputs.tag }}" artifacts/* \
+          gh release create "${{ needs.check-version.outputs.tag }}" dist/*.zip \
             --target "$GITHUB_SHA" \
             --title "apica-system ${{ needs.check-version.outputs.tag }}" \
             --generate-notes

@@ -2,6 +2,7 @@ pub mod apps;
 pub mod datetime;
 pub mod distribuable;
 pub mod files;
+pub mod geometry;
 pub mod headless;
 pub mod paths;
 pub mod polygon;
@@ -13,6 +14,7 @@ pub mod types;
 
 pub use headless::HeadlessHost;
 use crate::vm::specs::AppSpecs;
+use apica_common::constants::blend_mode::ApicaBlendMode;
 pub use paths::is_valid_app_name;
 #[cfg(feature = "gui")]
 pub use types::RenderCommand;
@@ -28,6 +30,16 @@ pub trait Host {
     /// `Err` with the reason the file was refused.
     fn load_new_distribuable(&mut self) -> Result<Option<String>, String>;
 
+    /// Deletes the installed application `app_name` and its files; `Err` holds the
+    /// reason it cannot be (unknown, the menu, running).
+    fn uninstall_application(&mut self, app_name: &str) -> Result<(), String>;
+    /// Name of the current application.
+    fn app_name(&self) -> &str;
+    /// `version` spec of the current application.
+    fn app_version(&self) -> &str;
+
+    /// Whether the window receives the keyboard.
+    fn is_window_focused(&self) -> bool;
     fn set_window_title(&mut self, title: &str);
     fn set_window_resizable(&mut self, resizable: bool);
     fn set_window_clear_color(&mut self, r: u8, g: u8, b: u8);
@@ -41,6 +53,8 @@ pub trait Host {
 
     /// Cursor position in logical (renderer) coordinates.
     fn get_mouse_position(&self) -> (f64, f64);
+    /// Movement of the cursor since the last frame, in logical coordinates.
+    fn get_mouse_delta(&self) -> (f64, f64);
     /// Wheel movement during the last frame, in lines (positive: away from the user).
     fn get_mouse_wheel(&self) -> f64;
     fn is_mouse_button_just_released(&self, button: u64) -> bool;
@@ -53,6 +67,14 @@ pub trait Host {
     fn next_typed_char(&mut self) -> Option<char>;
     /// Gamepad `pad` (0 for the first one), `None` when it is not connected.
     fn gamepad(&self, pad: u64) -> Option<&GamepadState>;
+    /// Makes gamepad `pad` vibrate at `strength` (0 to 1) for `seconds`, replacing its
+    /// vibration; nothing happens without such a gamepad.
+    fn vibrate_gamepad(&mut self, pad: u64, strength: f64, seconds: f64);
+    /// The key pressed last during this frame (a member of `APICA::Key`), `None` without
+    /// one.
+    fn last_key_pressed(&self) -> Option<u64>;
+    /// What the key `key` types on the keyboard of the user, `None` when it is not known.
+    fn key_label(&self, key: u64) -> Option<char>;
     fn set_fullscreen(&mut self, fullscreen: bool);
     fn is_fullscreen(&self) -> bool;
     fn set_cursor_visible(&mut self, visible: bool);
@@ -81,6 +103,22 @@ pub trait Host {
         flip: (bool, bool),
         tint: Rgba,
     );
+    /// Draws `tiles` (a frame for each cell, row by row, an unknown one leaving the cell
+    /// empty) in rows of `columns` cells from `position`.
+    fn draw_tilemap(
+        &mut self,
+        id: u64,
+        tiles: Vec<i32>,
+        columns: u32,
+        position: (f64, f64),
+        tile_size: (f64, f64),
+    );
+    /// Draws the part `source` (x, y, width and height in pixels) of the image at
+    /// `position`, stretched to `size`.
+    fn draw_sprite_region(&mut self, id: u64, source: [f64; 4], position: (f64, f64), size: (f64, f64));
+    /// Saves the screen at the end of the frame as the PNG file `path` of the
+    /// application; `Err` holds the reason the path is refused.
+    fn save_screenshot(&mut self, path: &str) -> Result<(), String>;
     fn get_spritesheet_2d_columns(&self, id: u64) -> u64;
     fn get_spritesheet_2d_rows(&self, id: u64) -> u64;
     fn get_spritesheet_2d_frames(&self, id: u64) -> u64;
@@ -132,6 +170,13 @@ pub trait Host {
     /// Camera of the following draws (`Camera::IDENTITY` to draw on the screen).
     fn set_camera(&mut self, camera: Camera);
     fn get_camera(&self) -> Camera;
+    /// How the following draws mix with what is below them.
+    fn set_blend_mode(&mut self, mode: ApicaBlendMode);
+    /// Keeps the following draws inside the rectangle (and the one of the clip already
+    /// in place), until `end_clip` or the end of the canvas or frame.
+    fn begin_clip(&mut self, x: f64, y: f64, width: f64, height: f64);
+    /// Goes back to the clip in place before the last `begin_clip`.
+    fn end_clip(&mut self);
     /// Shakes the screen by up to `intensity` logical pixels, fading out over
     /// `duration` seconds; a zero intensity or duration stops the shake.
     fn shake_camera(&mut self, intensity: f64, duration: f64);
@@ -157,6 +202,13 @@ pub trait Host {
     /// Speed of the next plays of a sound (1 unchanged); `false` if the application
     /// does not own `id`.
     fn set_sound_pitch(&mut self, id: u64, pitch: f64) -> bool;
+    /// Where the next plays of a sound are heard (-1 on the left, 1 on the right);
+    /// `false` if the application does not own `id`.
+    fn set_sound_pan(&mut self, id: u64, pan: f64) -> bool;
+    /// Brings the volume of the music to `volume` over `seconds`.
+    fn fade_music(&mut self, volume: f64, seconds: f64);
+    /// Length of the music in seconds, `None` without a music or when it is not known.
+    fn music_length(&self) -> Option<f64>;
     /// Moves the music to `seconds` from its start.
     fn seek_music(&mut self, seconds: f64);
     fn audio_status(&self) -> &AudioStatus;
@@ -193,6 +245,11 @@ pub trait Host {
     /// Selects the shader used by the next draws (`0` = built-in); `false` if the
     /// current application does not own `id`.
     fn use_shader(&mut self, id: u64) -> bool;
+    /// Gives a shader its number `index`; `false` if the current application does not
+    /// own `id`.
+    fn set_shader_float(&mut self, id: u64, index: usize, value: f64) -> bool;
+    /// Like `set_shader_float`, for a colour.
+    fn set_shader_color(&mut self, id: u64, index: usize, color: Rgba) -> bool;
 
     // Files of the application, in its directory. `Err` holds the reason of a failure.
 
@@ -206,6 +263,13 @@ pub trait Host {
     fn read_line(&mut self, id: u64) -> Result<Option<String>, String>;
     fn write_file(&mut self, id: u64, text: &str) -> Result<(), String>;
     fn file_exists(&self, path: &str) -> Result<bool, String>;
+    fn directory_exists(&self, path: &str) -> Result<bool, String>;
+    /// Size of a file, in bytes.
+    fn file_size(&self, path: &str) -> Result<u64, String>;
+    /// Moves a file (replacing the file `to`) or a directory (`to` must not exist).
+    fn rename_file(&mut self, from: &str, to: &str) -> Result<(), String>;
+    /// Copies a file, replacing the file `to`.
+    fn copy_file(&mut self, from: &str, to: &str) -> Result<(), String>;
     /// Deletes a file or an empty directory.
     fn delete_file(&mut self, path: &str) -> Result<(), String>;
     /// Entries of a directory (`""` for the application directory), sorted;

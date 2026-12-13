@@ -1,10 +1,16 @@
 pub use crate::vm::rights::{DEFAULT_MENU_APP, VmRights, check_rights, required_rights};
 
 use crate::host::random::noise_2d;
-use crate::host::types::{NO_TINT, argb_channels};
+use crate::host::{geometry, text};
+use crate::host::types::{Gradient, NO_TINT, argb_channels};
 use crate::host::{Camera, Host, LogLevel, Rgba, Shape, ShapeKind};
 use apica_common::bytecodes::{BuiltinFunctionBytecode, BuiltinMethodBytecode};
+use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::errors;
+use apica_common::constants::keys::ApicaKey;
+use apica_common::constants::move_result::{MOVE_RESULT_FIELDS, MOVE_RESULT_STRUCT_NAME};
+use apica_common::constants::shader_params::{SHADER_COLOR_COUNT, SHADER_FLOAT_COUNT};
+use apica_common::constants::text_align::ApicaTextAlign;
 use apica_common::operations::repr;
 use apica_common::results::{Element, OperationResult, Signal};
 use apica_common::constants::app_info::{APP_INFO_FIELDS, APP_INFO_STRUCT_NAME};
@@ -170,6 +176,20 @@ fn app_info_value(name: &str, specs: Option<&AppSpecs>) -> Value {
         name: APP_INFO_STRUCT_NAME.into(),
         fields: Some(fields),
     }))
+}
+
+/// `APICA::MoveResult` instance.
+fn move_result_value(moved: geometry::Moved) -> Value {
+    let values = [
+        Value::Float(Some(moved.x)),
+        Value::Float(Some(moved.y)),
+        Value::Boolean(Some(moved.hit_left)),
+        Value::Boolean(Some(moved.hit_right)),
+        Value::Boolean(Some(moved.hit_top)),
+        Value::Boolean(Some(moved.hit_bottom)),
+    ];
+    let fields = MOVE_RESULT_FIELDS.iter().zip(values).map(|(&(name, _), value)| (Box::<str>::from(name), value)).collect();
+    Value::Struct(Box::new(StructValue { name: MOVE_RESULT_STRUCT_NAME.into(), fields: Some(fields) }))
 }
 
 /// Window / renderer dimension from a script value: `u64` values above `u32::MAX`
@@ -1641,11 +1661,286 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::string(format!("{x:.*}", decimals as usize))))
         }
         B::GetActualTimestamp => uint_value(host.get_actual_milli_timestamp() / 1000),
+
+        B::DisplayTextAlignedAt => {
+            let name = "DisplayTextAlignedAt";
+            let font = extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let x = extract_f64(arg(args, 2, name)?, name)?;
+            let y = extract_f64(arg(args, 3, name)?, name)?;
+            let size = extract_f64(arg(args, 4, name)?, name)?;
+            let raw_align = extract_u64(arg(args, 5, name)?, name)?;
+            let align = ApicaTextAlign::from_u64(raw_align)
+                .ok_or_else(|| not_a_member("alignment", raw_align, "TextAlign", name))?;
+            let color = extract_color(arg(args, 6, name)?, name)?;
+            for (dx, dy, line) in text::align_lines(text, size, align) {
+                host.display_text_at(font, line, (x + dx, y + dy), size, color);
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::DisplayTextWrappedAt => {
+            let name = "DisplayTextWrappedAt";
+            let font = extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let x = extract_f64(arg(args, 2, name)?, name)?;
+            let y = extract_f64(arg(args, 3, name)?, name)?;
+            let [max_width] = shape_lengths(args, 4, 0, ["max_width"], name)?;
+            let size = extract_f64(arg(args, 5, name)?, name)?;
+            let color = extract_color(arg(args, 6, name)?, name)?;
+            host.display_text_at(font, &text::wrap_text(text, max_width, size), (x, y), size, color);
+            Ok(Element::init(Value::Null))
+        }
+        B::MeasureWrappedTextHeight => {
+            let name = "MeasureWrappedTextHeight";
+            // Every font has the same layout: the font is not needed yet.
+            extract_u64(arg(args, 0, name)?, name)?;
+            let text = extract_str(arg(args, 1, name)?, name)?;
+            let [max_width, size] = shape_lengths(args, 2, 0, ["max_width", "size"], name)?;
+            float_value(text::measure_text(&text::wrap_text(text, max_width, size), size).1)
+        }
+        B::BeginClip => {
+            let [x, y, width, height] = shape_lengths(args, 0, 2, ["x", "y", "width", "height"], "BeginClip")?;
+            host.begin_clip(x, y, width, height);
+            Ok(Element::init(Value::Null))
+        }
+        B::EndClip => {
+            host.end_clip();
+            Ok(Element::init(Value::Null))
+        }
+
+        B::UninstallApp => {
+            let app_name = extract_str(arg(args, 0, "UninstallApp")?, "UninstallApp")?;
+            host.uninstall_application(app_name)
+                .map_err(|reason| Signal::error(errors::APP_UNINSTALL_ERROR, reason))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::IsWindowFocused => bool_value(host.is_window_focused()),
+        B::GetAppName => Ok(Element::init(Value::string(host.app_name()))),
+        B::GetOwnVersion => Ok(Element::init(Value::string(host.app_version()))),
+
+        B::CheckLinesCollision => {
+            let [ax1, ay1, ax2, ay2, bx1, by1, bx2, by2] = float_args(args, "CheckLinesCollision")?;
+            bool_value(geometry::segments_cross([(ax1, ay1), (ax2, ay2)], [(bx1, by1), (bx2, by2)]))
+        }
+        B::CheckLineRectCollision => {
+            let [x1, y1, x2, y2, x, y, w, h] = collision_args(
+                args,
+                &[(0, 6)],
+                ["x1", "y1", "x2", "y2", "x", "y", "width", "height"],
+                "CheckLineRectCollision",
+            )?;
+            bool_value(geometry::segment_enters_rect([(x1, y1), (x2, y2)], (x, y, w, h)))
+        }
+        B::IsPointInPolygon => {
+            let name = "IsPointInPolygon";
+            let px = extract_f64(arg(args, 0, name)?, name)?;
+            let py = extract_f64(arg(args, 1, name)?, name)?;
+            let points = polygon_points(arg(args, 2, name)?, name)?;
+            bool_value(geometry::polygon_contains(&points, (px, py)))
+        }
+        B::GetMouseDeltaX => float_value(host.get_mouse_delta().0),
+        B::GetMouseDeltaY => float_value(host.get_mouse_delta().1),
+        B::VibrateGamepad => {
+            let name = "VibrateGamepad";
+            let pad = extract_u64(arg(args, 0, name)?, name)?;
+            let strength = unit_arg(args, 1, "strength", name)?;
+            let seconds = extract_f64(arg(args, 2, name)?, name)?;
+            if !(0.0..=MAX_VIBRATION_SECONDS).contains(&seconds) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid seconds `{seconds}` in `APICA::{name}`: expected 0 to {MAX_VIBRATION_SECONDS}"),
+                ));
+            }
+            host.vibrate_gamepad(pad, strength, seconds);
+            Ok(Element::init(Value::Null))
+        }
+        B::SetBlendMode => {
+            let raw = extract_u64(arg(args, 0, "SetBlendMode")?, "SetBlendMode")?;
+            let mode = ApicaBlendMode::from_u64(raw)
+                .ok_or_else(|| not_a_member("blend mode", raw, "BlendMode", "SetBlendMode"))?;
+            host.set_blend_mode(mode);
+            Ok(Element::init(Value::Null))
+        }
+
+        B::RenameFile | B::CopyFile => {
+            let name = if bytecode == B::RenameFile { "RenameFile" } else { "CopyFile" };
+            let from = extract_str(arg(args, 0, name)?, name)?;
+            let to = extract_str(arg(args, 1, name)?, name)?;
+            let result = if bytecode == B::RenameFile { host.rename_file(from, to) } else { host.copy_file(from, to) };
+            result.map_err(|reason| file_error(reason, name))?;
+            Ok(Element::init(Value::Null))
+        }
+        B::DirectoryExists => {
+            let path = extract_str(arg(args, 0, "DirectoryExists")?, "DirectoryExists")?;
+            bool_value(host.directory_exists(path).map_err(|reason| file_error(reason, "DirectoryExists"))?)
+        }
+        B::GetFileSize => {
+            let path = extract_str(arg(args, 0, "GetFileSize")?, "GetFileSize")?;
+            uint_value(host.file_size(path).map_err(|reason| file_error(reason, "GetFileSize"))?)
+        }
+
+        B::SetShaderFloat | B::SetShaderColor => {
+            let (name, count) = if bytecode == B::SetShaderFloat {
+                ("SetShaderFloat", SHADER_FLOAT_COUNT)
+            } else {
+                ("SetShaderColor", SHADER_COLOR_COUNT)
+            };
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let index = extract_u64(arg(args, 1, name)?, name)?;
+            if index >= count {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid index `{index}` in `APICA::{name}`: expected 0 to {}", count - 1),
+                ));
+            }
+            let known = if bytecode == B::SetShaderFloat {
+                let value = extract_f64(arg(args, 2, name)?, name)?;
+                // Shaders compute on 32 bits.
+                if !(value as f32).is_finite() {
+                    return Err(Signal::error(
+                        errors::ARGUMENT_ERROR,
+                        format!("Invalid value `{value}` in `APICA::{name}`: expected a finite 32-bit number"),
+                    ));
+                }
+                host.set_shader_float(id, index as usize, value)
+            } else {
+                host.set_shader_color(id, index as usize, extract_color(arg(args, 2, name)?, name)?)
+            };
+            if !known {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Unknown shader `{id}` in `APICA::{name}`: load it with `APICA::LoadShader`"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawTilemapAt => {
+            let name = "DrawTilemapAt";
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let items = list_items(arg(args, 1, name)?, "tiles", name)?;
+            let columns = extract_u64(arg(args, 2, name)?, name)?;
+            let [x, y, tile_width, tile_height] =
+                shape_lengths(args, 3, 2, ["x", "y", "tile_width", "tile_height"], name)?;
+            let invalid = |reason: String| {
+                Signal::error(errors::ARGUMENT_ERROR, format!("Invalid tiles in `APICA::{name}`: {reason}"))
+            };
+            if columns == 0 {
+                return Err(invalid("expected at least one column".to_string()));
+            }
+            if !(items.len() as u64).is_multiple_of(columns) {
+                return Err(invalid(format!("{} tiles do not fill rows of {columns}", items.len())));
+            }
+            // The columns fit: the list holds at least as many tiles, or none.
+            let Some(columns) = u32::try_from(columns).ok().filter(|_| !items.is_empty()) else {
+                return Ok(Element::init(Value::Null));
+            };
+            let mut tiles = Vec::with_capacity(items.len());
+            for item in items {
+                let frame = match item {
+                    Value::Integer(Some(v)) => i32::try_from(*v).unwrap_or(-1),
+                    Value::UnsignedInteger(Some(v)) => i32::try_from(*v).unwrap_or(-1),
+                    _ => return Err(invalid("expected integers".to_string())),
+                };
+                tiles.push(frame);
+            }
+            host.draw_tilemap(id, tiles, columns, (x, y), (tile_width, tile_height));
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawSprite2DRegionAt => {
+            let name = "DrawSprite2DRegionAt";
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let [sx, sy, sw, sh] =
+                shape_lengths(args, 1, 2, ["source_x", "source_y", "source_width", "source_height"], name)?;
+            let [x, y, width, height] = shape_lengths(args, 5, 2, ["x", "y", "width", "height"], name)?;
+            host.draw_sprite_region(id, [sx, sy, sw, sh], (x, y), (width, height));
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawGradientRectangleAt => {
+            let name = "DrawGradientRectangleAt";
+            let ([x, y, width, height], from) = shape_args(args, 2, ["x", "y", "width", "height"], name)?;
+            let to = extract_color(arg(args, 5, name)?, name)?;
+            let vertical = extract_bool(arg(args, 6, name)?, name)?;
+            host.draw_shape(Shape::shaded(x, y, width, height, from, Gradient { to, vertical }));
+            Ok(Element::init(Value::Null))
+        }
+        B::SaveScreenshot => {
+            let path = extract_str(arg(args, 0, "SaveScreenshot")?, "SaveScreenshot")?;
+            host.save_screenshot(path).map_err(|reason| file_error(reason, "SaveScreenshot"))?;
+            Ok(Element::init(Value::Null))
+        }
+
+        B::GetLastKeyPressed => Ok(Element::init(Value::UnsignedInteger(host.last_key_pressed()))),
+        B::GetKeyName => {
+            let raw = extract_u64(arg(args, 0, "GetKeyName")?, "GetKeyName")?;
+            let key = ApicaKey::from_u64(raw).ok_or_else(|| not_a_member("key", raw, "Key", "GetKeyName"))?;
+            let name = host.key_label(raw).map_or_else(|| key.name(), String::from);
+            Ok(Element::init(Value::string(name)))
+        }
+        B::MoveRect => {
+            let name = "MoveRect";
+            let [x, y, width, height] = shape_lengths(args, 0, 2, ["x", "y", "width", "height"], name)?;
+            let dx = extract_f64(arg(args, 4, name)?, name)?;
+            let dy = extract_f64(arg(args, 5, name)?, name)?;
+            if ![x, y, width, height, dx, dy].iter().all(|v| v.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid move in `APICA::{name}`: expected finite numbers"),
+                ));
+            }
+            let obstacles = rectangles(arg(args, 6, name)?, "obstacles", name)?;
+            let moved = geometry::move_rect((x, y, width, height), (dx, dy), &obstacles);
+            Ok(Element::init(move_result_value(moved)))
+        }
+
+        B::SetSoundPan => {
+            let name = "SetSoundPan";
+            let id = extract_u64(arg(args, 0, name)?, name)?;
+            let pan = extract_f64(arg(args, 1, name)?, name)?;
+            if !(-1.0..=1.0).contains(&pan) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid pan `{pan}` in `APICA::{name}`: expected -1 (left) to 1 (right)"),
+                ));
+            }
+            if !host.set_sound_pan(id, pan) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Unknown sound `{id}` in `APICA::{name}`: load it with `APICA::LoadSound`"),
+                ));
+            }
+            Ok(Element::init(Value::Null))
+        }
+        B::FadeMusic => {
+            let volume = extract_volume(args, 0, "FadeMusic")?;
+            let seconds = extract_f64(arg(args, 1, "FadeMusic")?, "FadeMusic")?;
+            if !(0.0..=MAX_FADE_SECONDS).contains(&seconds) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid seconds `{seconds}` in `APICA::FadeMusic`: expected 0 to {MAX_FADE_SECONDS}"),
+                ));
+            }
+            host.fade_music(volume, seconds);
+            Ok(Element::init(Value::Null))
+        }
+        B::GetMusicLength => Ok(Element::init(Value::Float(host.music_length()))),
     }
 }
 
 /// Fastest speed of `APICA::SetSoundPitch`.
 const MAX_PITCH: f64 = 16.0;
+/// Longest vibration of `APICA::VibrateGamepad`.
+const MAX_VIBRATION_SECONDS: f64 = 60.0;
+/// Longest fade of `APICA::FadeMusic`.
+const MAX_FADE_SECONDS: f64 = 3600.0;
+
+/// Error of a number that is not a member of the builtin enumeration `APICA::{enum_name}`.
+fn not_a_member(what: &str, value: u64, enum_name: &str, func_name: &str) -> Signal {
+    Signal::error(
+        errors::ARGUMENT_ERROR,
+        format!("Invalid {what} `{value}` in `APICA::{func_name}`: expected a member of `APICA::{enum_name}`"),
+    )
+}
+
 /// Most decimals of `APICA::FormatFloat`.
 const MAX_DECIMALS: u64 = 20;
 
@@ -1670,15 +1965,51 @@ fn gamepad_args(args: &[Element], func_name: &str, is_axis: bool) -> Result<(u64
     Ok((pad, member))
 }
 
+/// Items of the list argument `what` of `APICA::{func_name}`.
+fn list_items<'a>(el: &'a Element, what: &str, func_name: &str) -> Result<&'a [Value], Signal> {
+    let reason = match &el.value {
+        Value::List(list) => match &list.items {
+            Some(items) => return Ok(items),
+            None => "the list is null",
+        },
+        _ => "expected a list of numbers",
+    };
+    Err(Signal::error(errors::ARGUMENT_ERROR, format!("Invalid {what} in `APICA::{func_name}`: {reason}")))
+}
+
+/// The rectangles of the list argument `what`: `[x, y, width, height, x…]`, finite
+/// numbers.
+fn rectangles(el: &Element, what: &str, func_name: &str) -> Result<Vec<[f64; 4]>, Signal> {
+    let invalid = |reason: &str| {
+        Signal::error(errors::ARGUMENT_ERROR, format!("Invalid {what} in `APICA::{func_name}`: {reason}"))
+    };
+    let items = list_items(el, what, func_name)?;
+    if items.len() % 4 != 0 {
+        return Err(invalid("expected an x, a y, a width and a height for each rectangle"));
+    }
+    let mut rectangles = Vec::with_capacity(items.len() / 4);
+    for chunk in items.chunks(4) {
+        let mut rectangle = [0.0; 4];
+        for (value, item) in rectangle.iter_mut().zip(chunk) {
+            *value = extract_f64(&Element::init(item.clone()), func_name)?;
+        }
+        if !rectangle.iter().all(|v| v.is_finite()) {
+            return Err(invalid("expected finite numbers"));
+        }
+        if rectangle[2] < 0.0 || rectangle[3] < 0.0 {
+            return Err(invalid("expected positive widths and heights"));
+        }
+        rectangles.push(rectangle);
+    }
+    Ok(rectangles)
+}
+
 /// Corners of a polygon: the list `[x1, y1, x2, y2…]` of finite numbers.
 fn polygon_points(el: &Element, func_name: &str) -> Result<Vec<[f32; 2]>, Signal> {
     let invalid = |reason: &str| {
         Signal::error(errors::ARGUMENT_ERROR, format!("Invalid points in `APICA::{func_name}`: {reason}"))
     };
-    let items = match &el.value {
-        Value::List(list) => list.items.as_ref().ok_or_else(|| invalid("the list is null"))?,
-        _ => return Err(invalid("expected a list of numbers")),
-    };
+    let items = list_items(el, "points", func_name)?;
     if items.len() % 2 != 0 {
         return Err(invalid("expected an x and a y for each corner"));
     }
@@ -2358,6 +2689,11 @@ fn eval_receiver_method(receiver: &Element, method: BuiltinMethodBytecode) -> Op
             errors::METHOD_ERROR,
             format!("Method `{}` modifies its receiver: call it on a variable", method.source_name()),
         )),
+        // Run by the virtual machine, which calls the function they take.
+        M::Map | M::Filter | M::Find | M::Any | M::All | M::SortBy => Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Method `{}` takes a function", method.source_name()),
+        )),
         // Handled by `eval_pure_method` and `eval_builtin_method`.
         M::Contains | M::StartsWith | M::EndsWith | M::ToUpper | M::ToLower | M::Trim | M::Split
         | M::Replace | M::Substring | M::IndexOf | M::RandomChoice | M::Keys | M::Values
@@ -2388,7 +2724,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::host::HeadlessHost;
     use crate::vm::discovery::apb_with_specs;
-    use crate::host::types::{BUILTIN_SHADER_ID, Camera, NO_TINT, RenderCommand, Shape, ShapeKind};
+    use crate::host::types::{AudioCommand, BUILTIN_SHADER_ID, Camera, NO_TINT, RenderCommand, Shape, ShapeKind};
     use std::path::PathBuf;
 
     fn s(text: &str) -> Element {
@@ -3308,6 +3644,502 @@ pub(crate) mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.resize(wav.len() + data_len as usize, 0);
         wav
+    }
+
+    #[test]
+    fn shader_parameters() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = app_dir_with(&[("a.wgsl", "")]);
+        let Value::UnsignedInteger(Some(shader)) = run(&mut host, B::LoadShader, &[Element::init(Value::Null), s("a.wgsl")]) else {
+            panic!("expected a shader");
+        };
+        host.render_commands.clear();
+        run(&mut host, B::SetShaderFloat, &[u(shader), u(15), f(0.5)]);
+        run(&mut host, B::SetShaderColor, &[u(shader), u(7), u(0x80FF_0000)]);
+        assert_eq!(
+            host.render_commands,
+            [
+                RenderCommand::SetShaderFloat { shader, index: 15, value: 0.5 },
+                RenderCommand::SetShaderColor { shader, index: 7, color: (255, 0, 0, 128) },
+            ]
+        );
+        for (bytecode, args) in [
+            (B::SetShaderFloat, [u(shader), u(16), f(0.5)]),
+            (B::SetShaderFloat, [u(shader), u(0), f(f64::NAN)]),
+            (B::SetShaderFloat, [u(shader), u(0), f(1e300)]),
+            (B::SetShaderFloat, [u(BUILTIN_SHADER_ID), u(0), f(0.5)]),
+            (B::SetShaderFloat, [u(shader + 1), u(0), f(0.5)]),
+            (B::SetShaderColor, [u(shader), u(8), u(0)]),
+            (B::SetShaderColor, [u(shader), u(0), u(0x1_0000_0000)]),
+        ] {
+            assert_eq!(error_name(call(&mut host, bytecode, &args)), errors::ARGUMENT_ERROR, "{args:?}");
+        }
+        // A paused application keeps its shaders and gives them parameters again later.
+        let state = host.take_app_state();
+        assert_eq!(error_name(call(&mut host, B::SetShaderFloat, &[u(shader), u(0), f(1.0)])), errors::ARGUMENT_ERROR);
+        host.restore_app_state(state);
+        run(&mut host, B::SetShaderFloat, &[u(shader), u(0), f(1.0)]);
+    }
+
+    #[test]
+    fn tilemaps_regions_and_gradients() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let ints = |values: &[i64]| {
+            Element::init(Value::List(Box::new(ListValue {
+                items: Some(values.iter().map(|v| Value::Integer(Some(*v))).collect()),
+                r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, false),
+            })))
+        };
+        let map = |tiles: Element, columns: u64, size: f64| [u(3), tiles, u(columns), f(8.0), f(-4.0), f(size), f(16.0)];
+        run(&mut host, B::DrawTilemapAt, &map(ints(&[0, 1, -1, i64::MAX, 4, 5]), 3, 16.0));
+        assert_eq!(
+            host.render_commands,
+            [RenderCommand::DrawTilemap {
+                spritesheet: 3,
+                tiles: vec![0, 1, -1, -1, 4, 5],
+                columns: 3,
+                x: 8.0,
+                y: -4.0,
+                tile_width: 16.0,
+                tile_height: 16.0,
+            }]
+        );
+        assert!(!host.render_commands[0].is_state_command());
+        host.render_commands.clear();
+        run(&mut host, B::DrawTilemapAt, &map(ints(&[]), u64::MAX, 16.0));
+        assert!(host.render_commands.is_empty(), "an empty map draws nothing");
+        let null_list = Element::init(Value::List(Box::new(ListValue {
+            items: None,
+            r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Int, false),
+        })));
+        for args in [
+            map(ints(&[0, 1, 2]), 2, 16.0),
+            map(ints(&[0, 1]), 0, 16.0),
+            map(ints(&[0, 1]), 2, -1.0),
+            map(floats(&[0.0]), 1, 16.0),
+            map(null_list, 1, 16.0),
+            map(u(1), 1, 16.0),
+        ] {
+            assert_eq!(error_name(call(&mut host, B::DrawTilemapAt, &args)), errors::ARGUMENT_ERROR, "{args:?}");
+        }
+
+        let region = |width: f64| [u(3), f(8.0), f(0.0), f(width), f(10.0), f(1.0), f(2.0), f(40.0), f(20.0)];
+        run(&mut host, B::DrawSprite2DRegionAt, &region(20.0));
+        assert_eq!(
+            host.render_commands,
+            [RenderCommand::DrawSpriteRegion {
+                spritesheet: 3,
+                source: [8.0, 0.0, 20.0, 10.0],
+                x: 1.0,
+                y: 2.0,
+                size: (40.0, 20.0),
+            }]
+        );
+        assert_eq!(error_name(call(&mut host, B::DrawSprite2DRegionAt, &region(-20.0))), errors::ARGUMENT_ERROR);
+
+        let vertical = Element::init(Value::Boolean(Some(true)));
+        run(&mut host, B::DrawGradientRectangleAt, &[f(1.0), f(2.0), f(30.0), f(40.0), u(0xFF00_00FF), u(0), vertical]);
+        let gradient = Gradient { to: (0, 0, 0, 0), vertical: true };
+        assert_eq!(drawn_shapes(&host), [Shape::shaded(1.0, 2.0, 30.0, 40.0, (0, 0, 255, 255), gradient)]);
+    }
+
+    #[test]
+    fn screenshots() {
+        use BuiltinFunctionBytecode as B;
+        let root = app_dir_with(&[]);
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = root.join("GAME");
+        std::fs::create_dir_all(host.current_app_dir.join("folder.png")).unwrap();
+        host.app_icon = Some("icon.png".to_string());
+        run(&mut host, B::SaveScreenshot, &[s("shots/first.PNG")]);
+        let full_path = host.current_app_dir.join("shots/first.PNG");
+        assert!(full_path.parent().unwrap().is_dir(), "the missing directories are created");
+        assert_eq!(host.render_commands, [RenderCommand::Screenshot { full_path }]);
+        for bad in ["../out.png", "/tmp/out.png", "shot.jpg", "png", "", "GAME.apb", "icon.png", "folder.png", "folder.png/../../x.png"] {
+            assert_eq!(error_name(call(&mut host, B::SaveScreenshot, &[s(bad)])), errors::FILE_ERROR, "{bad}");
+        }
+        assert_eq!(host.render_commands.len(), 1);
+        // The next application is not the one to photograph.
+        host.reset_for_app_switch(root, None);
+        assert!(host.render_commands.is_empty());
+    }
+
+    #[test]
+    fn last_key_and_key_names() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let (q, digit, shift) = (ApicaKey::Q as u64, ApicaKey::Digit1 as u64, ApicaKey::LeftShift as u64);
+        let last = |host: &mut HeadlessHost| match run(host, B::GetLastKeyPressed, &[]) {
+            Value::UnsignedInteger(key) => key,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(last(&mut host), None);
+        host.push_key_event(shift, true);
+        host.push_key_event(q, true);
+        host.push_key_event(shift, false);
+        assert_eq!((last(&mut host), last(&mut host)), (Some(q), Some(q)), "the last press, as long as the frame");
+        host.end_frame_inputs();
+        host.push_key_event(q, true);
+        assert_eq!(last(&mut host), None, "a key held down is not pressed again");
+        host.push_key_event(q, false);
+        host.push_key_event(q, true);
+        assert_eq!(last(&mut host), Some(q));
+        let state = host.take_app_state();
+        assert_eq!(last(&mut host), None, "the key was for the other application");
+        host.restore_app_state(state);
+
+        let name = |host: &mut HeadlessHost, key: u64| text_of(call(host, B::GetKeyName, &[u(key)]));
+        assert_eq!((name(&mut host, q), name(&mut host, digit), name(&mut host, shift)), ("Q".into(), "1".into(), "Left Shift".into()));
+        // An AZERTY keyboard: the letters change, the digits keep their name.
+        host.learn_key_label(q, "a");
+        host.learn_key_label(digit, "&");
+        host.learn_key_label(ApicaKey::M as u64, ",");
+        host.learn_key_label(ApicaKey::E as u64, "é");
+        assert_eq!((name(&mut host, q), name(&mut host, digit)), ("A".into(), "1".into()));
+        assert_eq!((name(&mut host, ApicaKey::M as u64), name(&mut host, ApicaKey::E as u64)), (",".into(), "E".into()));
+        for bad in [0, 64] {
+            assert_eq!(error_name(call(&mut host, B::GetKeyName, &[u(bad)])), errors::ARGUMENT_ERROR);
+        }
+    }
+
+    #[test]
+    fn moving_rectangles() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let args = |dx: f64, obstacles: &[f64]| [f(0.0), f(0.0), f(8.0), f(8.0), f(dx), f(2.0), floats(obstacles)];
+        let Value::Struct(result) = run(&mut host, B::MoveRect, &args(100.0, &[20.0, 0.0, 4.0, 30.0])) else {
+            panic!("expected a structure");
+        };
+        assert_eq!(result.name.as_ref(), "APICA::MoveResult");
+        let fields: Vec<String> =
+            result.fields.unwrap().into_iter().map(|(name, value)| format!("{name}={}", repr(&Element::init(value)))).collect();
+        assert_eq!(fields, ["x=12.0", "y=2.0", "hit_left=false", "hit_right=true", "hit_top=false", "hit_bottom=false"]);
+        for bad in [
+            args(f64::NAN, &[]),
+            args(1.0, &[0.0, 0.0, 1.0]),
+            args(1.0, &[0.0, 0.0, -1.0, 1.0]),
+            args(1.0, &[0.0, f64::INFINITY, 1.0, 1.0]),
+        ] {
+            assert_eq!(error_name(call(&mut host, B::MoveRect, &bad)), errors::ARGUMENT_ERROR, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sound_pan_music_fade_and_length() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = app_dir_with(&[]);
+        std::fs::write(host.current_app_dir.join("a.wav"), wav_bytes(12_000)).unwrap();
+        let Value::UnsignedInteger(Some(id)) = run(&mut host, B::LoadSound, &[s("a.wav")]) else {
+            panic!("expected a sound");
+        };
+        host.audio_commands.clear();
+        run(&mut host, B::SetSoundPan, &[u(id), f(-0.5)]);
+        run(&mut host, B::FadeMusic, &[f(0.25), f(2.0)]);
+        assert_eq!(
+            host.audio_commands,
+            [AudioCommand::SetSoundPan { id, pan: -0.5 }, AudioCommand::FadeMusic { volume: 0.25, seconds: 2.0 }]
+        );
+        for (bytecode, args) in [
+            (B::SetSoundPan, [u(id), f(1.5)]),
+            (B::SetSoundPan, [u(id), f(f64::NAN)]),
+            (B::SetSoundPan, [u(id + 1), f(0.0)]),
+            (B::FadeMusic, [f(1.5), f(1.0)]),
+            (B::FadeMusic, [f(1.0), f(-1.0)]),
+            (B::FadeMusic, [f(1.0), f(f64::INFINITY)]),
+        ] {
+            assert_eq!(error_name(call(&mut host, bytecode, &args)), errors::ARGUMENT_ERROR, "{args:?}");
+        }
+
+        // The length is known with audio support only, and while there is a music.
+        let expected = if cfg!(feature = "gui") { Some(1.5) } else { None };
+        let length = |host: &mut HeadlessHost| match run(host, B::GetMusicLength, &[]) {
+            Value::Float(length) => length,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(length(&mut host), None);
+        run(&mut host, B::PlayMusic, &[u(id), Element::init(Value::Boolean(Some(false))), f(1.0)]);
+        assert_eq!(length(&mut host), expected);
+        let status = host.audio_status.clone();
+        let state = host.take_app_state();
+        assert_eq!(length(&mut host), None);
+        host.restore_app_state(state);
+        host.audio_status = status;
+        assert_eq!(length(&mut host), expected, "a resumed application gets its music back");
+        run(&mut host, B::StopMusic, &[]);
+        assert_eq!(length(&mut host), None);
+    }
+
+    #[test]
+    fn renaming_and_copying_files() {
+        use BuiltinFunctionBytecode as B;
+        let root = app_dir_with(&[("secret.txt", "outside")]);
+        let app = root.join("GAME");
+        std::fs::create_dir_all(app.join("assets/ui")).unwrap();
+        std::fs::create_dir_all(app.join("old")).unwrap();
+        for (name, content) in [("GAME.apb", "code"), ("assets/ui/icon.png", "icon"), ("old/a.apb", "x"), ("save.txt", "héros")] {
+            std::fs::write(app.join(name), content).unwrap();
+        }
+        let mut host = HeadlessHost::new();
+        host.current_app_dir = app.clone();
+        host.app_icon = Some("assets/ui/icon.png".to_string());
+        let host = &mut host;
+        let call = |host: &mut HeadlessHost, f, args: &[&str]| {
+            let args: Vec<Element> = args.iter().map(|a| s(a)).collect();
+            eval_builtin_function(f, &args, VmRights::App, host)
+        };
+        let read = |name: &str| std::fs::read_to_string(app.join(name)).ok();
+
+        // Bytes, not characters.
+        assert_eq!(call(host, B::GetFileSize, &["save.txt"]).unwrap().value, Value::UnsignedInteger(Some(6)));
+        call(host, B::CopyFile, &["save.txt", "backups/1.txt"]).unwrap();
+        assert_eq!((read("save.txt").as_deref(), read("backups/1.txt").as_deref()), (Some("héros"), Some("héros")));
+        // Both replace an existing file.
+        std::fs::write(app.join("new.txt"), "new").unwrap();
+        call(host, B::CopyFile, &["new.txt", "backups/1.txt"]).unwrap();
+        call(host, B::RenameFile, &["new.txt", "save.txt"]).unwrap();
+        assert_eq!((read("save.txt").as_deref(), read("backups/1.txt").as_deref(), read("new.txt")), (Some("new"), Some("new"), None));
+        // The protected files can be read, so copied.
+        call(host, B::CopyFile, &["GAME.apb", "code.txt"]).unwrap();
+        // Directories move too.
+        call(host, B::RenameFile, &["backups", "deep/archive"]).unwrap();
+        assert_eq!(read("deep/archive/1.txt").as_deref(), Some("new"));
+        for (path, expected) in [("deep", true), ("", true), ("save.txt", false), ("backups", false)] {
+            assert_eq!(call(host, B::DirectoryExists, &[path]).unwrap().value, Value::Boolean(Some(expected)), "{path}");
+        }
+
+        let mut refused: Vec<(B, Vec<&str>)> = vec![
+            (B::GetFileSize, vec!["deep"]),
+            (B::GetFileSize, vec!["missing"]),
+            (B::GetFileSize, vec!["../secret.txt"]),
+            (B::DirectoryExists, vec![".."]),
+            // Out of the application, from or to.
+            (B::CopyFile, vec!["../secret.txt", "in.txt"]),
+            (B::CopyFile, vec!["save.txt", "../out.txt"]),
+            (B::CopyFile, vec!["/etc/hostname", "in.txt"]),
+            (B::RenameFile, vec!["../secret.txt", "in.txt"]),
+            (B::RenameFile, vec!["save.txt", "../out.txt"]),
+            (B::RenameFile, vec!["save.txt", "deep/../../out.txt"]),
+            // Protected files, or directories holding some.
+            (B::RenameFile, vec!["GAME.apb", "x.txt"]),
+            (B::RenameFile, vec!["save.txt", "GAME.apb"]),
+            (B::RenameFile, vec!["save.txt", "GAME.APB."]),
+            (B::CopyFile, vec!["save.txt", "other.apd"]),
+            (B::CopyFile, vec!["save.txt", "assets/ui/icon.png"]),
+            (B::RenameFile, vec!["assets/ui/icon.png", "x.png"]),
+            (B::RenameFile, vec!["assets", "x"]),
+            (B::RenameFile, vec!["old", "x"]),
+            (B::RenameFile, vec![".", "x"]),
+            // What cannot be done.
+            (B::CopyFile, vec!["save.txt", "save.txt"]),
+            (B::CopyFile, vec!["save.txt", "./save.txt"]),
+            (B::CopyFile, vec!["deep", "x"]),
+            (B::CopyFile, vec!["save.txt", "deep"]),
+            (B::RenameFile, vec!["save.txt", "deep"]),
+            (B::RenameFile, vec!["deep", "save.txt"]),
+            (B::RenameFile, vec!["deep", "deep/inside"]),
+            (B::RenameFile, vec!["missing", "x"]),
+        ];
+        // A link to the outside does not help.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, app.join("link")).unwrap();
+            refused.push((B::CopyFile, vec!["link/secret.txt", "in.txt"]));
+            refused.push((B::RenameFile, vec!["save.txt", "link/out.txt"]));
+            refused.push((B::DirectoryExists, vec!["link"]));
+        }
+        for (f, args) in refused {
+            assert_eq!(error_name(call(host, f, &args)), errors::FILE_ERROR, "{f:?} {args:?}");
+        }
+        assert_eq!((read("save.txt").as_deref(), read("GAME.apb").as_deref()), (Some("new"), Some("code")));
+        assert!(app.join("assets/ui/icon.png").is_file() && app.join("old/a.apb").is_file() && app.join("deep").is_dir());
+        assert_eq!(std::fs::read_to_string(root.join("secret.txt")).unwrap(), "outside");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "nothing was written outside");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uninstalling_applications() {
+        use BuiltinFunctionBytecode as B;
+        let apps = app_dir_with(&[]);
+        for name in ["GAME", "PAUSED", DEFAULT_MENU_APP] {
+            std::fs::create_dir_all(apps.join(name)).unwrap();
+            std::fs::write(apps.join(name).join(format!("{name}.apb")), "").unwrap();
+        }
+        let mut host = HeadlessHost::new();
+        host.apps_dir = apps.clone();
+        host.app_name = DEFAULT_MENU_APP.to_string();
+        host.paused_apps = vec!["PAUSED".to_string()];
+        let call = |host: &mut HeadlessHost, name: &str, rights| eval_builtin_function(B::UninstallApp, &[s(name)], rights, host);
+        for rights in [VmRights::Mod, VmRights::App] {
+            assert_eq!(error_name(call(&mut host, "GAME", rights)), errors::PERMISSION_DENIED_ERROR);
+        }
+        for refused in [DEFAULT_MENU_APP, "PAUSED", "NOWHERE", "../apps", ""] {
+            assert_eq!(error_name(call(&mut host, refused, VmRights::Menu)), errors::APP_UNINSTALL_ERROR, "{refused}");
+        }
+        assert!(apps.join("GAME").is_dir() && apps.join("PAUSED").is_dir() && apps.join(DEFAULT_MENU_APP).is_dir());
+        call(&mut host, "GAME", VmRights::Menu).unwrap();
+        assert!(!apps.join("GAME").exists() && apps.join("PAUSED").is_dir());
+        std::fs::remove_dir_all(apps).unwrap();
+    }
+
+    #[test]
+    fn application_name_and_version() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        host.app_name = "GAME".to_string();
+        host.app_version = "1.2".to_string();
+        let name = |host: &mut HeadlessHost| eval_builtin_function(B::GetAppName, &[], VmRights::Mod, host).unwrap().value;
+        let version = |host: &mut HeadlessHost| eval_builtin_function(B::GetOwnVersion, &[], VmRights::Mod, host).unwrap().value;
+        assert_eq!((name(&mut host), version(&mut host)), (Value::string("GAME"), Value::string("1.2")));
+        // Each application has its own, back with it.
+        let state = host.take_app_state();
+        host.app_name = "OTHER".to_string();
+        assert_eq!((name(&mut host), version(&mut host)), (Value::string("OTHER"), Value::string("")));
+        host.release_app_resources();
+        host.restore_app_state(state);
+        assert_eq!((name(&mut host), version(&mut host)), (Value::string("GAME"), Value::string("1.2")));
+    }
+
+    #[test]
+    fn aligned_and_wrapped_text() {
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let host = &mut host;
+        let call = |host: &mut HeadlessHost, f, args: &[Element]| eval_builtin_function(f, args, VmRights::Mod, host);
+        let drawn = |host: &mut HeadlessHost| -> Vec<(String, f32, f32)> {
+            std::mem::take(&mut host.render_commands)
+                .into_iter()
+                .map(|c| match c {
+                    RenderCommand::DisplayText { text, x, y, .. } => (text, x, y),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+        let white = u(0xFFFF_FFFF);
+        let aligned = |align| [u(0), s("abcd\nab"), u(100), u(10), u(10), u(align), white.clone()];
+        call(host, B::DisplayTextAlignedAt, &aligned(2)).unwrap();
+        assert_eq!(drawn(host), [("abcd".to_string(), 80.0, 10.0), ("ab".to_string(), 90.0, 22.0)]);
+        call(host, B::DisplayTextAlignedAt, &aligned(3)).unwrap();
+        assert_eq!(drawn(host), [("abcd".to_string(), 60.0, 10.0), ("ab".to_string(), 80.0, 22.0)]);
+        assert_eq!(error_name(call(host, B::DisplayTextAlignedAt, &aligned(4))), errors::ARGUMENT_ERROR);
+
+        call(host, B::DisplayTextWrappedAt, &[u(0), s("one two three"), u(5), u(6), u(70), u(10), white.clone()]).unwrap();
+        assert_eq!(drawn(host), [("one two\nthree".to_string(), 5.0, 6.0)]);
+        let height = call(host, B::MeasureWrappedTextHeight, &[u(0), s("one two three"), u(70), u(10)]).unwrap();
+        assert_eq!(height.value, Value::Float(Some(22.0)));
+        let negative = [u(0), s("a"), Element::init(Value::Integer(Some(-1))), u(10)];
+        assert_eq!(error_name(call(host, B::MeasureWrappedTextHeight, &negative)), errors::ARGUMENT_ERROR);
+        assert!(host.render_commands.is_empty());
+    }
+
+    #[test]
+    fn clips_and_blend_modes() {
+        use crate::host::types::Clip;
+        use BuiltinFunctionBytecode as B;
+        use apica_common::constants::blend_mode::ApicaBlendMode;
+        let mut host = HeadlessHost::new();
+        host.set_logical_size(100, 100);
+        let host = &mut host;
+        let call = |host: &mut HeadlessHost, f, args: &[Element]| eval_builtin_function(f, args, VmRights::Mod, host);
+        let sent = |host: &mut HeadlessHost| std::mem::take(&mut host.render_commands);
+        let clip = |x, y, width, height| RenderCommand::SetClip(Some(Clip { x, y, width, height }));
+        let rect = |v: [u64; 4]| v.map(u);
+
+        // A clip in a clip keeps their common part; each `EndClip` removes one.
+        call(host, B::BeginClip, &rect([10, 10, 50, 50])).unwrap();
+        call(host, B::BeginClip, &rect([40, 0, 50, 30])).unwrap();
+        call(host, B::BeginClip, &rect([0, 0, 5, 5])).unwrap();
+        for _ in 0..4 {
+            call(host, B::EndClip, &[]).unwrap();
+        }
+        assert_eq!(sent(host), [
+            clip(10.0, 10.0, 50.0, 50.0),
+            clip(40.0, 10.0, 20.0, 20.0),
+            clip(40.0, 10.0, 0.0, 0.0),
+            clip(40.0, 10.0, 20.0, 20.0),
+            clip(10.0, 10.0, 50.0, 50.0),
+            RenderCommand::SetClip(None),
+        ]);
+        let negative = [u(0), u(0), Element::init(Value::Integer(Some(-1))), u(0)];
+        assert_eq!(error_name(call(host, B::BeginClip, &negative)), errors::ARGUMENT_ERROR);
+
+        // Through the camera, like the draws.
+        host.set_camera(Camera::centred_on(0.0, 0.0, 2.0, (100, 100)));
+        call(host, B::BeginClip, &rect([0, 0, 10, 10])).unwrap();
+        assert_eq!(sent(host).last(), Some(&clip(50.0, 50.0, 20.0, 20.0)));
+        host.set_camera(Camera::IDENTITY);
+
+        // A canvas starts without a clip; the one of the screen comes back after it.
+        let canvas = host.create_canvas(8, 8).unwrap();
+        sent(host);
+        host.begin_canvas(canvas).unwrap();
+        host.begin_clip(0.0, 0.0, 4.0, 4.0);
+        host.end_canvas();
+        assert_eq!(sent(host), [
+            RenderCommand::SetTarget(Some(canvas)),
+            clip(0.0, 0.0, 4.0, 4.0),
+            RenderCommand::SetTarget(None),
+            clip(50.0, 50.0, 20.0, 20.0),
+        ]);
+        // A frame starts without one.
+        host.begin_frame(0.016);
+        call(host, B::EndClip, &[]).unwrap();
+        assert!(sent(host).is_empty());
+
+        // The blend mode belongs to the application and lasts.
+        call(host, B::SetBlendMode, &[u(2)]).unwrap();
+        assert_eq!(sent(host), [RenderCommand::SetBlendMode(ApicaBlendMode::Additive)]);
+        assert_eq!(error_name(call(host, B::SetBlendMode, &[u(9)])), errors::ARGUMENT_ERROR);
+        host.begin_frame(0.016);
+        let state = host.take_app_state();
+        assert_eq!(host.blend_mode, ApicaBlendMode::Alpha);
+        host.restore_app_state(state);
+        assert_eq!(host.blend_mode, ApicaBlendMode::Additive);
+        host.release_app_resources();
+        assert_eq!(host.blend_mode, ApicaBlendMode::Alpha);
+    }
+
+    #[test]
+    fn mouse_movement_focus_and_vibrations() {
+        use crate::host::types::Vibration;
+        use BuiltinFunctionBytecode as B;
+        let mut host = HeadlessHost::new();
+        let host = &mut host;
+        let call = |host: &mut HeadlessHost, f, args: &[Element]| eval_builtin_function(f, args, VmRights::Mod, host);
+        let delta = |host: &mut HeadlessHost| {
+            (call(host, B::GetMouseDeltaX, &[]).unwrap().value, call(host, B::GetMouseDeltaY, &[]).unwrap().value)
+        };
+        let moved = |x, y| (Value::Float(Some(x)), Value::Float(Some(y)));
+        host.mouse_position = (10.0, 20.0);
+        host.reset_mouse_delta();
+        assert_eq!(delta(host), moved(0.0, 0.0), "the cursor entered the window");
+        host.mouse_position = (13.0, 18.0);
+        assert_eq!(delta(host), moved(3.0, -2.0));
+        host.end_frame_inputs();
+        assert_eq!(delta(host), moved(0.0, 0.0));
+
+        host.focused = false;
+        assert_eq!(call(host, B::IsWindowFocused, &[]).unwrap().value, Value::Boolean(Some(false)));
+
+        let vibrate = [u(0), Element::init(Value::Float(Some(0.5))), u(2)];
+        call(host, B::VibrateGamepad, &vibrate).unwrap();
+        assert!(host.vibrations.is_empty(), "no such gamepad");
+        host.gamepad_mut(0).connected = true;
+        call(host, B::VibrateGamepad, &vibrate).unwrap();
+        assert_eq!(std::mem::take(&mut host.vibrations), [Vibration { pad: 0, strength: 0.5, seconds: 2.0 }]);
+        for (strength, seconds) in [(1.5, 1.0), (-0.1, 1.0), (0.5, -1.0), (0.5, 61.0), (0.5, f64::NAN)] {
+            let args = [u(0), Element::init(Value::Float(Some(strength))), Element::init(Value::Float(Some(seconds)))];
+            assert_eq!(error_name(call(host, B::VibrateGamepad, &args)), errors::ARGUMENT_ERROR);
+        }
+        // The gamepads stop with the application, once.
+        host.release_app_resources();
+        assert!(host.vibrations.len() == 4 && host.vibrations.iter().all(|v| v.strength == 0.0));
+        host.vibrations.clear();
+        host.release_app_resources();
+        assert!(host.vibrations.is_empty());
     }
 
     #[test]

@@ -53,6 +53,32 @@ enum CallResult {
     Value,
     /// `CallValue` used as a statement: nothing, a returned value is dropped.
     Nothing,
+    /// A call made by a list method (`Iteration`), which takes the returned value.
+    Iteration,
+}
+
+/// A list method calling its function on each element (`map`, `filter`, `sort_by`…).
+/// Each call is an ordinary call frame, so that fuel, exceptions and the call depth work
+/// as everywhere else; its return goes on with the next element.
+struct Iteration {
+    method: BuiltinMethodBytecode,
+    items: Vec<Value>,
+    /// Type of the elements of the list.
+    element_type: TypeValue,
+    /// Index of the element the function is called on.
+    index: usize,
+    /// Elements of the new list (`map`, `filter`) or keys (`sort_by`).
+    output: Vec<Value>,
+    /// First instruction of the function, its parameter and return types.
+    address: usize,
+    parameter_type: TypeValue,
+    result_type: TypeValue,
+    /// Instruction after the method call.
+    return_pc: usize,
+    /// Number of call frames under the calls to the function.
+    call_depth: usize,
+    /// The list `sort_by` modifies.
+    target: Option<ReferenceValue>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +103,8 @@ pub struct VirtualMachine {
     pub locals: Vec<Element>,
     call_frames: Vec<CallFrame>,
     try_frames: Vec<TryFrame>,
+    /// List methods waiting for the function they called, the innermost last.
+    iterations: Vec<Iteration>,
 
     pub fuel_budget: u64,
     pub abort_flag: Arc<AtomicBool>,
@@ -108,6 +136,7 @@ impl VirtualMachine {
             locals: vec![Element::init(Value::Null); LOCAL_SLOTS_PER_FRAME],
             call_frames: Vec::with_capacity(64),
             try_frames: Vec::with_capacity(16),
+            iterations: Vec::new(),
             fuel_budget: DEFAULT_FRAME_FUEL,
             abort_flag,
         };
@@ -127,6 +156,7 @@ impl VirtualMachine {
         self.stack.clear();
         self.call_frames.clear();
         self.try_frames.clear();
+        self.iterations.clear();
         self.locals
             .resize(LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
         for slot in &mut self.locals[..LOCAL_SLOTS_PER_FRAME] {
@@ -199,6 +229,10 @@ impl VirtualMachine {
                 self.locals.truncate(frame.locals_base);
             }
             self.call_frames.truncate(handler.call_depth);
+            // The methods whose function was left by the exception are over.
+            while self.iterations.last().is_some_and(|i| i.call_depth >= handler.call_depth) {
+                self.iterations.pop();
+            }
             self.push(Element::init(err_val))?;
             *pc = handler.catch_pc;
             Ok(())
@@ -271,6 +305,219 @@ impl VirtualMachine {
             self.try_frames.pop();
         }
         Some((frame.return_pc, frame.result))
+    }
+
+    /// Enters the function at `target_pc`, its `argc` arguments on the stack.
+    fn enter_function(
+        &mut self,
+        pc: &mut usize,
+        target_pc: usize,
+        argc: usize,
+        result: CallResult,
+    ) -> Result<(), VmError> {
+        if self.call_frames.len() >= MAX_CALL_DEPTH {
+            return Err(VmError::StackOverflow);
+        }
+        // The callee frame starts after every slot used by the caller, so a caller with
+        // more than `LOCAL_SLOTS_PER_FRAME` locals is not clobbered.
+        let caller_end = self.locals_base() + LOCAL_SLOTS_PER_FRAME;
+        let new_base = self.locals.len().max(caller_end);
+        self.locals
+            .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
+        self.call_frames.push(CallFrame {
+            return_pc: *pc,
+            locals_base: new_base,
+            stack_base: self.stack.len().saturating_sub(argc),
+            result,
+        });
+        *pc = target_pc;
+        Ok(())
+    }
+
+    /// Starts `method` on `receiver` (the list itself, or a reference to it for the
+    /// methods that modify it), which calls the function `args[0]` on each element.
+    fn start_iteration(
+        &mut self,
+        method: BuiltinMethodBytecode,
+        receiver: Element,
+        args: &[Element],
+        pc: &mut usize,
+    ) -> Result<(), VmError> {
+        match self.prepare_iteration(method, receiver, args, *pc) {
+            Ok(iteration) => {
+                self.iterations.push(iteration);
+                self.advance_iteration(pc)
+            }
+            Err(signal) => self.dispatch_signal(signal, pc),
+        }
+    }
+
+    fn prepare_iteration(
+        &mut self,
+        method: BuiltinMethodBytecode,
+        receiver: Element,
+        args: &[Element],
+        return_pc: usize,
+    ) -> Result<Iteration, Signal> {
+        let name = method.source_name();
+        let (list, target) = match receiver.value {
+            Value::Reference(reference) if method.modifies_receiver() => {
+                (self.resolve_ref_target(&reference)?.clone(), Some(*reference))
+            }
+            value => (value, None),
+        };
+        let (items, element_type) = match list {
+            Value::List(list) => (list.items.ok_or_else(|| Signal::null_method_error(name))?, list.r#type),
+            Value::Null => return Err(Signal::null_method_error(name)),
+            _ => {
+                return Err(Signal::error(
+                    errors::METHOD_ERROR,
+                    format!("Method `{name}` is only available on {}", ops::methods::receivers(method)),
+                ));
+            }
+        };
+        let [Element { value: Value::Function(function), .. }] = args else {
+            if matches!(args, [only] if only.value.is_null()) {
+                return Err(null_function_call_error());
+            }
+            return Err(Signal::error(errors::ARGUMENT_ERROR, format!("Method `{name}` takes a function")));
+        };
+        let Some(address) = function.address else {
+            return Err(null_function_call_error());
+        };
+        if function.arity() != 1 {
+            return Err(Signal::error(
+                errors::ARGUMENT_ERROR,
+                format!(
+                    "Method `{name}` takes a function of 1 argument, got {}",
+                    ops::repr_type(&function.r#type)
+                ),
+            ));
+        }
+        // A function that returns nothing gives `null`.
+        let result_type = match function.return_type() {
+            Some(ty) if ty.kind != TypeBytecode::Null => ty.clone(),
+            _ => TypeValue::new(TypeBytecode::Any, true),
+        };
+        Ok(Iteration {
+            method,
+            items,
+            element_type,
+            index: 0,
+            output: Vec::new(),
+            address: address as usize,
+            parameter_type: function.r#type.contained[1].clone(),
+            result_type,
+            return_pc,
+            call_depth: self.call_frames.len(),
+            target,
+        })
+    }
+
+    /// Calls the function of the innermost iteration on its current element, or ends the
+    /// iteration with its result after the last one.
+    fn advance_iteration(&mut self, pc: &mut usize) -> Result<(), VmError> {
+        let Some(iteration) = self.iterations.last() else {
+            return Err(VmError::CorruptedBytecode("Return to a list method that is over"));
+        };
+        *pc = iteration.return_pc;
+        if let Some(item) = iteration.items.get(iteration.index) {
+            let address = iteration.address;
+            return match ops::convert(&Element::init(item.clone()), &iteration.parameter_type, true) {
+                Ok(argument) => {
+                    self.push(Element::init(argument.value))?;
+                    self.enter_function(pc, address, 1, CallResult::Iteration)
+                }
+                Err(signal) => {
+                    self.iterations.pop();
+                    self.dispatch_signal(signal, pc)
+                }
+            };
+        }
+
+        let Some(Iteration { method, element_type, output, result_type, target, .. }) = self.iterations.pop() else {
+            return Ok(());
+        };
+        use BuiltinMethodBytecode as M;
+        let list = |items, r#type| Value::List(Box::new(ListValue { items: Some(items), r#type }));
+        let result = match method {
+            M::Map => Ok(list(output, result_type)),
+            M::Filter => Ok(list(output, element_type)),
+            M::Any => Ok(Value::Boolean(Some(false))),
+            M::All => Ok(Value::Boolean(Some(true))),
+            M::SortBy => match target {
+                Some(reference) => self
+                    .resolve_ref_target(&reference)
+                    .and_then(|list| ops::methods::sort_by_keys(list, output))
+                    .map(|done| done.value),
+                None => Err(Signal::error(errors::METHOD_ERROR, "Method `sort_by` needs a variable to modify")),
+            },
+            // `find`: no element matched, `null` of the element type.
+            _ => {
+                let nullable = TypeValue { is_nullable: true, ..element_type };
+                ops::convert(&Element::init(Value::Null), &nullable, true).map(|e| e.value)
+            }
+        };
+        match result {
+            Ok(value) => self.push(Element::init(value)),
+            Err(signal) => self.dispatch_signal(signal, pc),
+        }
+    }
+
+    /// Takes what the function of the innermost iteration returned for its current
+    /// element, then goes on.
+    fn resume_iteration(&mut self, returned: Element, pc: &mut usize) -> Result<(), VmError> {
+        use BuiltinMethodBytecode as M;
+        let Some(iteration) = self.iterations.last_mut() else {
+            return Err(VmError::CorruptedBytecode("Return to a list method that is over"));
+        };
+        *pc = iteration.return_pc;
+        let method = iteration.method;
+        // `Some`: the result is known before the last element.
+        let outcome = match method {
+            M::Map => ops::convert(&returned, &iteration.result_type, true).map(|value| {
+                iteration.output.push(value.value);
+                None
+            }),
+            M::SortBy => {
+                iteration.output.push(returned.value);
+                Ok(None)
+            }
+            _ => match returned.value {
+                Value::Boolean(Some(accepted)) => Ok(match method {
+                    M::Filter if accepted => {
+                        iteration.output.push(iteration.items[iteration.index].clone());
+                        None
+                    }
+                    M::Find if accepted => Some(iteration.items[iteration.index].clone()),
+                    M::Any if accepted => Some(Value::Boolean(Some(true))),
+                    M::All if !accepted => Some(Value::Boolean(Some(false))),
+                    _ => None,
+                }),
+                _ => Err(Signal::error(
+                    errors::TYPE_ERROR,
+                    format!(
+                        "The function given to `{}` must return a <bool!>, got {}",
+                        method.source_name(),
+                        ops::repr(&returned)
+                    ),
+                )),
+            },
+        };
+        match outcome {
+            Ok(None) => {
+                iteration.index += 1;
+                self.advance_iteration(pc)
+            }
+            Ok(Some(result)) => {
+                self.iterations.pop();
+                self.push(Element::init(result))
+            }
+            Err(signal) => {
+                self.iterations.pop();
+                self.dispatch_signal(signal, pc)
+            }
+        }
     }
 
     fn execute_range(
@@ -486,30 +733,13 @@ impl VirtualMachine {
                     let func_idx = r.read_u16()?;
                     let arg_count = r.read_u8()? as usize;
                     pc = r.pc;
-                    let stack_base = self.stack.len().saturating_sub(arg_count);
 
                     let target_pc = *self
                         .functions
                         .get(&func_idx)
                         .ok_or(VmError::UndefinedFunction(func_idx))?;
 
-                    if self.call_frames.len() >= MAX_CALL_DEPTH {
-                        return Err(VmError::StackOverflow);
-                    }
-
-                    // The callee frame starts after every slot used by the caller, so a
-                    // caller with more than `LOCAL_SLOTS_PER_FRAME` locals is not clobbered.
-                    let caller_end = self.locals_base() + LOCAL_SLOTS_PER_FRAME;
-                    let new_base = self.locals.len().max(caller_end);
-                    self.locals
-                        .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
-                    self.call_frames.push(CallFrame {
-                        return_pc: pc,
-                        locals_base: new_base,
-                        stack_base,
-                        result: CallResult::AsReturned,
-                    });
-                    pc = target_pc;
+                    self.enter_function(&mut pc, target_pc, arg_count, CallResult::AsReturned)?;
                 }
 
                 ApicaBytecode::LoadFunction => {
@@ -586,34 +816,18 @@ impl VirtualMachine {
                         }
                     };
 
-                    if self.call_frames.len() >= MAX_CALL_DEPTH {
-                        return Err(VmError::StackOverflow);
-                    }
-
-                    let caller_end = self.locals_base() + LOCAL_SLOTS_PER_FRAME;
-                    let new_base = self.locals.len().max(caller_end);
-                    self.locals
-                        .resize(new_base + LOCAL_SLOTS_PER_FRAME, Element::init(Value::Null));
-                    let stack_base = self.stack.len().saturating_sub(argc);
-                    self.call_frames.push(CallFrame {
-                        return_pc: pc,
-                        locals_base: new_base,
-                        stack_base,
-                        result: if wants_value {
-                            CallResult::Value
-                        } else {
-                            CallResult::Nothing
-                        },
-                    });
-                    pc = target_pc;
+                    let result = if wants_value { CallResult::Value } else { CallResult::Nothing };
+                    self.enter_function(&mut pc, target_pc, argc, result)?;
                 }
 
                 ApicaBytecode::BlankReturn => {
                     if let Some((return_pc, result)) = self.return_from_call() {
-                        if result == CallResult::Value {
-                            self.push(Element::init(Value::Null))?;
-                        }
                         pc = return_pc;
+                        match result {
+                            CallResult::Value => self.push(Element::init(Value::Null))?,
+                            CallResult::Iteration => self.resume_iteration(Element::init(Value::Null), &mut pc)?,
+                            CallResult::AsReturned | CallResult::Nothing => {}
+                        }
                     } else {
                         break;
                     }
@@ -621,10 +835,12 @@ impl VirtualMachine {
                 ApicaBytecode::FilledReturn => {
                     let ret_val = self.pop()?;
                     if let Some((return_pc, result)) = self.return_from_call() {
-                        if result != CallResult::Nothing {
-                            self.push(ret_val)?;
-                        }
                         pc = return_pc;
+                        match result {
+                            CallResult::Nothing => {}
+                            CallResult::Iteration => self.resume_iteration(ret_val, &mut pc)?,
+                            CallResult::AsReturned | CallResult::Value => self.push(ret_val)?,
+                        }
                     } else {
                         self.push(ret_val)?;
                         break;
@@ -683,6 +899,10 @@ impl VirtualMachine {
                     let split = self.stack.len() - argc;
                     let args: Vec<Element> = self.stack.drain(split..).collect();
                     let receiver = self.pop()?;
+                    if method.takes_function() {
+                        self.start_iteration(method, receiver, &args, &mut pc)?;
+                        continue;
+                    }
                     match eval_builtin_method(&receiver, method, &args, host) {
                         Ok(result) => self.push(result)?,
                         Err(signal) => self.dispatch_signal(signal, &mut pc)?,
@@ -703,6 +923,10 @@ impl VirtualMachine {
                     let split = self.stack.len() - argc;
                     let args: Vec<Element> = self.stack.drain(split..).collect();
                     let receiver = self.pop()?;
+                    if method.takes_function() {
+                        self.start_iteration(method, receiver, &args, &mut pc)?;
+                        continue;
+                    }
                     let result = match &receiver.value {
                         Value::Reference(reference) => {
                             let reference = (**reference).clone();

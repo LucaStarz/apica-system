@@ -1,16 +1,19 @@
 use crate::host::paths::{is_safe_asset_path, is_valid_app_name};
 use crate::host::clipboard::{Clipboard, MemoryClipboard};
 use crate::host::types::{
-    AppHostState, AudioCommand, AudioStatus, GamepadState, BUILTIN_SHADER_ID, Camera, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
-    Shape, SpritesheetMeta,
+    AppHostState, AudioCommand, AudioStatus, GamepadState, BUILTIN_SHADER_ID, Camera, Clip, DEFAULT_CLEAR_COLOR, KeyState, LogLevel, NO_TINT, RenderCommand, Rgba,
+    Shape, SpritesheetMeta, Vibration,
 };
 use crate::host::Host;
 use crate::host::files::{self, AppFiles};
+use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::file_mode::ApicaFileMode;
+use apica_common::constants::gamepad::MAX_GAMEPADS;
+use apica_common::constants::keys::ApicaKey;
 use crate::host::random::Rng;
 use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
-use crate::host::apps::{app_paths, app_specs, launchable_apps};
+use crate::host::apps::{app_paths, app_specs, launchable_apps, uninstall_app};
 use crate::vm::specs::AppSpecs;
 use crate::host::settings::{SystemSettings, format_birthday, is_valid_language, parse_birthday};
 use apica_common::constants::hour_format::ApicaHourFormat;
@@ -35,6 +38,12 @@ pub struct HeadlessHost {
     pub quit_requested: bool,
     pub requested_next_app: Option<String>,
     pub current_app_dir: PathBuf,
+    /// Name of the current application.
+    pub app_name: String,
+    /// `version` spec of the current application.
+    pub app_version: String,
+    /// Applications paused under the current one: they cannot be uninstalled.
+    pub paused_apps: Vec<String>,
     /// Directory holding the applications, where distribuables are installed.
     pub apps_dir: PathBuf,
     /// Asks the user for an `.apd` file (the system file manager by default).
@@ -58,6 +67,8 @@ pub struct HeadlessHost {
     pub mouse_buttons: HashMap<u64, KeyState>,
     /// Cursor position in logical coordinates.
     pub mouse_position: (f64, f64),
+    /// `mouse_position` at the end of the last frame.
+    previous_mouse_position: (f64, f64),
     /// Wheel movement accumulated during the current frame.
     pub mouse_wheel: f64,
     pub rng: Rng,
@@ -70,10 +81,18 @@ pub struct HeadlessHost {
     pub active_shader: u64,
     /// Camera set by `SetCamera`, `Camera::IDENTITY` without one.
     pub camera: Camera,
+    pub blend_mode: ApicaBlendMode,
+    /// Clips in place, each inside the previous one.
+    clips: Vec<Clip>,
+    /// Clips of the screen while the draws go to a canvas.
+    screen_clips: Vec<Clip>,
     pub clear_color: (u8, u8, u8),
     pub render_commands: Vec<RenderCommand>,
-    /// Sounds loaded by the current application (ids from `alloc_id`).
-    pub sounds: HashSet<u64>,
+    /// Sounds loaded by the current application (ids from `alloc_id`), with their length
+    /// in seconds when it is known.
+    pub sounds: HashMap<u64, Option<f64>>,
+    /// Length of the last music played, in seconds.
+    music_length: Option<f64>,
     /// Volume of every sound of the current application, from 0 to 1.
     pub master_volume: f64,
     pub audio_commands: Vec<AudioCommand>,
@@ -85,8 +104,18 @@ pub struct HeadlessHost {
     pub app_icon: Option<String>,
     /// Characters typed during the current frame, not read yet.
     pub typed_chars: VecDeque<char>,
+    /// Key pressed last during the current frame.
+    pub last_key_pressed: Option<u64>,
+    /// What the keys type on the keyboard of the user, learned as they are pressed.
+    pub key_labels: HashMap<u64, char>,
     /// Gamepads, by number (`APICA::MAX_GAMEPADS` at most).
     pub gamepads: Vec<GamepadState>,
+    /// Vibrations asked during the current frame.
+    pub vibrations: Vec<Vibration>,
+    /// Whether the current application made a gamepad vibrate.
+    has_vibrated: bool,
+    /// Whether the window receives the keyboard.
+    pub focused: bool,
     pub fullscreen: bool,
     pub cursor_visible: bool,
     /// The memory of the runtime until the windowed system gives the desktop's.
@@ -123,6 +152,9 @@ impl HeadlessHost {
             quit_requested: false,
             requested_next_app: None,
             current_app_dir: PathBuf::new(),
+            app_name: String::new(),
+            app_version: String::new(),
+            paused_apps: Vec::new(),
             apps_dir: PathBuf::new(),
             distribuable_picker: Box::new(pick_distribuable_file),
             window_title: String::from("Apica"),
@@ -138,6 +170,7 @@ impl HeadlessHost {
             keys: HashMap::new(),
             mouse_buttons: HashMap::new(),
             mouse_position: (0.0, 0.0),
+            previous_mouse_position: (0.0, 0.0),
             mouse_wheel: 0.0,
             rng: Rng::from_entropy(),
             spritesheets: HashMap::new(),
@@ -145,16 +178,25 @@ impl HeadlessHost {
             shaders: HashSet::new(),
             active_shader: BUILTIN_SHADER_ID,
             camera: Camera::IDENTITY,
+            blend_mode: ApicaBlendMode::default(),
+            clips: Vec::new(),
+            screen_clips: Vec::new(),
             clear_color: DEFAULT_CLEAR_COLOR,
             render_commands: Vec::new(),
-            sounds: HashSet::new(),
+            sounds: HashMap::new(),
+            music_length: None,
             master_volume: 1.0,
             audio_commands: Vec::new(),
             shake: None,
             files: AppFiles::default(),
             app_icon: None,
             typed_chars: VecDeque::new(),
+            last_key_pressed: None,
+            key_labels: HashMap::new(),
             gamepads: Vec::new(),
+            vibrations: Vec::new(),
+            has_vibrated: false,
+            focused: true,
             fullscreen: false,
             cursor_visible: true,
             clipboard: Box::new(MemoryClipboard::default()),
@@ -243,7 +285,11 @@ impl HeadlessHost {
             clear_color: self.clear_color,
             elapsed_time: self.elapsed_time,
             camera: self.camera,
+            blend_mode: self.blend_mode,
+            name: std::mem::take(&mut self.app_name),
+            version: std::mem::take(&mut self.app_version),
             sounds: std::mem::take(&mut self.sounds),
+            music_length: self.music_length,
             master_volume: self.master_volume,
             files: std::mem::take(&mut self.files),
             icon: self.app_icon.take(),
@@ -253,6 +299,7 @@ impl HeadlessHost {
         };
         self.audio_commands.push(AudioCommand::SuspendApp);
         self.stop_shake();
+        self.stop_vibrations();
         self.apply_app_state(AppHostState::default());
         state
     }
@@ -271,7 +318,13 @@ impl HeadlessHost {
         self.resizable = state.resizable;
         self.elapsed_time = state.elapsed_time;
         self.set_camera(state.camera);
+        self.set_blend_mode(state.blend_mode);
+        self.clips.clear();
+        self.screen_clips.clear();
+        self.app_name = state.name;
+        self.app_version = state.version;
         self.sounds = state.sounds;
+        self.music_length = state.music_length;
         self.master_volume = state.master_volume;
         self.files = state.files;
         self.app_icon = state.icon;
@@ -280,6 +333,7 @@ impl HeadlessHost {
         self.fullscreen = state.fullscreen;
         self.cursor_visible = state.cursor_visible;
         self.typed_chars.clear();
+        self.last_key_pressed = None;
         self.audio_status = AudioStatus::default();
         self.set_window_clear_color(state.clear_color.0, state.clear_color.1, state.clear_color.2);
     }
@@ -304,10 +358,14 @@ impl HeadlessHost {
         }
         self.select_shader(BUILTIN_SHADER_ID);
         self.set_camera(Camera::IDENTITY);
+        self.set_blend_mode(ApicaBlendMode::default());
+        self.clips.clear();
+        self.screen_clips.clear();
         self.stop_shake();
+        self.stop_vibrations();
 
         self.audio_commands.push(AudioCommand::StopMusic);
-        let mut sounds: Vec<u64> = self.sounds.drain().collect();
+        let mut sounds: Vec<u64> = self.sounds.drain().map(|(id, _)| id).collect();
         sounds.sort_unstable();
         for id in sounds {
             self.audio_commands.push(AudioCommand::UnloadSound { id });
@@ -316,6 +374,8 @@ impl HeadlessHost {
         // Dropping the files closes them.
         self.files.open.clear();
         self.app_icon = None;
+        self.app_name.clear();
+        self.app_version.clear();
         let mut canvases: Vec<u64> = self.canvases.drain().map(|(id, _)| id).collect();
         canvases.sort_unstable();
         for id in canvases {
@@ -353,6 +413,32 @@ impl HeadlessHost {
         if self.shake.take().is_some() {
             self.render_commands.push(RenderCommand::SetShake { x: 0.0, y: 0.0 });
         }
+    }
+
+    /// Stops the gamepads the current application made vibrate.
+    fn stop_vibrations(&mut self) {
+        self.vibrations.clear();
+        if std::mem::take(&mut self.has_vibrated) {
+            self.vibrations
+                .extend((0..MAX_GAMEPADS).map(|pad| Vibration { pad, strength: 0.0, seconds: 0.0 }));
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn take_vibrations(&mut self) -> Vec<Vibration> {
+        std::mem::take(&mut self.vibrations)
+    }
+
+    /// Forgets the last position of the cursor: it did not move to where it is (it
+    /// entered the window, or the logical coordinates changed).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn reset_mouse_delta(&mut self) {
+        self.previous_mouse_position = self.mouse_position;
+    }
+
+    /// Tells the renderer which clip is in place.
+    fn sync_clip(&mut self) {
+        self.render_commands.push(RenderCommand::SetClip(self.clips.last().copied()));
     }
 
     /// Moves the screen for this frame while a shake lasts.
@@ -402,9 +488,28 @@ impl HeadlessHost {
         self.log_writer.is_some()
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn push_key_event(&mut self, key_code: u64, is_pressed: bool) {
-        self.keys.entry(key_code).or_default().update(is_pressed);
+        let state = self.keys.entry(key_code).or_default();
+        // A key held down repeats its press event.
+        if is_pressed && !state.pressed {
+            self.last_key_pressed = Some(key_code);
+        }
+        state.update(is_pressed);
+    }
+
+    /// Remembers what a key types without modifiers (`APICA::GetKeyName`). Only the
+    /// letters of a QWERTY keyboard move from one layout to another in a way worth
+    /// showing: the other keys keep the name of `ApicaKey`.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn learn_key_label(&mut self, key_code: u64, label: &str) {
+        let is_letter = ApicaKey::from_u64(key_code).is_some_and(|key| key.letter().is_some());
+        let mut chars = label.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && is_letter && c.is_ascii_graphic()
+        {
+            self.key_labels.insert(key_code, c.to_ascii_uppercase());
+        }
     }
 
     /// `button` is a member of `APICA::MouseButton`.
@@ -445,8 +550,10 @@ impl HeadlessHost {
             self.fps_window = (0, 0.0);
         }
         self.update_shake(delta_time);
-        // Every frame starts on the screen.
+        // Every frame starts on the whole screen.
         self.canvas_target = None;
+        self.clips.clear();
+        self.screen_clips.clear();
     }
 
     pub fn end_frame_inputs(&mut self) {
@@ -456,7 +563,9 @@ impl HeadlessHost {
             state.just_released = false;
         }
         self.mouse_wheel = 0.0;
+        self.previous_mouse_position = self.mouse_position;
         self.typed_chars.clear();
+        self.last_key_pressed = None;
     }
 
     #[cfg(feature = "gui")]
@@ -529,6 +638,25 @@ impl Host for HeadlessHost {
         install_distribuable(&self.apps_dir, &apd).map(Some)
     }
 
+    fn uninstall_application(&mut self, app_name: &str) -> Result<(), String> {
+        if self.app_name == app_name || self.paused_apps.iter().any(|name| name == app_name) {
+            return Err(format!("`{app_name}` is running: close it first"));
+        }
+        uninstall_app(&self.apps_dir, app_name)
+    }
+
+    fn app_name(&self) -> &str {
+        &self.app_name
+    }
+
+    fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    fn is_window_focused(&self) -> bool {
+        self.focused
+    }
+
     fn set_window_title(&mut self, title: &str) {
         self.window_title = title.to_string();
     }
@@ -569,6 +697,13 @@ impl Host for HeadlessHost {
 
     fn get_mouse_position(&self) -> (f64, f64) {
         self.mouse_position
+    }
+
+    fn get_mouse_delta(&self) -> (f64, f64) {
+        (
+            self.mouse_position.0 - self.previous_mouse_position.0,
+            self.mouse_position.1 - self.previous_mouse_position.1,
+        )
     }
 
     fn get_mouse_wheel(&self) -> f64 {
@@ -679,6 +814,45 @@ impl Host for HeadlessHost {
             flip_y: false,
             tint: NO_TINT,
         });
+    }
+
+    fn draw_tilemap(
+        &mut self,
+        id: u64,
+        tiles: Vec<i32>,
+        columns: u32,
+        position: (f64, f64),
+        tile_size: (f64, f64),
+    ) {
+        self.render_commands.push(RenderCommand::DrawTilemap {
+            spritesheet: id,
+            tiles,
+            columns,
+            x: position.0 as f32,
+            y: position.1 as f32,
+            tile_width: tile_size.0 as f32,
+            tile_height: tile_size.1 as f32,
+        });
+    }
+
+    fn draw_sprite_region(&mut self, id: u64, source: [f64; 4], position: (f64, f64), size: (f64, f64)) {
+        self.render_commands.push(RenderCommand::DrawSpriteRegion {
+            spritesheet: id,
+            source: source.map(|v| v as f32),
+            x: position.0 as f32,
+            y: position.1 as f32,
+            size: (size.0 as f32, size.1 as f32),
+        });
+    }
+
+    fn save_screenshot(&mut self, path: &str) -> Result<(), String> {
+        let full_path = self.writable_app_file(path)?;
+        if !full_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("png")) {
+            return Err(format!("Invalid screenshot path `{path}`: expected a `.png` file"));
+        }
+        files::prepare_destination(&full_path, path)?;
+        self.render_commands.push(RenderCommand::Screenshot { full_path });
+        Ok(())
     }
 
     fn get_spritesheet_2d_columns(&self, id: u64) -> u64 {
@@ -847,6 +1021,24 @@ impl Host for HeadlessHost {
         self.camera
     }
 
+    fn set_blend_mode(&mut self, mode: ApicaBlendMode) {
+        self.blend_mode = mode;
+        self.render_commands.push(RenderCommand::SetBlendMode(mode));
+    }
+
+    fn begin_clip(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        let (x, y) = self.camera.to_screen(x, y);
+        let clip = Clip { x, y, width: width * self.camera.zoom, height: height * self.camera.zoom };
+        self.clips.push(self.clips.last().map_or(clip, |outer| clip.intersect(*outer)));
+        self.sync_clip();
+    }
+
+    fn end_clip(&mut self) {
+        if self.clips.pop().is_some() {
+            self.sync_clip();
+        }
+    }
+
     fn shake_camera(&mut self, intensity: f64, duration: f64) {
         if intensity <= 0.0 || duration <= 0.0 {
             self.stop_shake();
@@ -862,27 +1054,28 @@ impl Host for HeadlessHost {
         let data: Arc<[u8]> = fs::read(self.current_app_dir.join(path))
             .map_err(|e| format!("Failed to read sound `{path}`: {e}"))?
             .into();
-        // Without audio output, any file is accepted.
         #[cfg(feature = "gui")]
-        if let Err(e) = rodio::Decoder::new(std::io::Cursor::new(data.clone())) {
-            return Err(format!("Unsupported sound `{path}`: {e}"));
-        }
+        let length = crate::graphics::audio::sound_length(&data)
+            .map_err(|e| format!("Unsupported sound `{path}`: {e}"))?;
+        // Without audio output, any file is accepted.
+        #[cfg(not(feature = "gui"))]
+        let length = None;
         let id = self.alloc_id();
-        self.sounds.insert(id);
+        self.sounds.insert(id, length);
         self.audio_commands.push(AudioCommand::LoadSound { id, data });
         Ok(id)
     }
 
     fn unload_sound(&mut self, id: u64) {
         // Only the owner of a sound may unload it.
-        if self.sounds.remove(&id) {
+        if self.sounds.remove(&id).is_some() {
             self.audio_status.playing_sounds.remove(&id);
             self.audio_commands.push(AudioCommand::UnloadSound { id });
         }
     }
 
     fn play_sound(&mut self, id: u64, volume: f64) -> bool {
-        if !self.sounds.contains(&id) {
+        if !self.sounds.contains_key(&id) {
             return false;
         }
         self.audio_commands.push(AudioCommand::PlaySound { id, volume: volume as f32 });
@@ -891,9 +1084,10 @@ impl Host for HeadlessHost {
     }
 
     fn play_music(&mut self, id: u64, looping: bool, volume: f64) -> bool {
-        if !self.sounds.contains(&id) {
+        let Some(&length) = self.sounds.get(&id) else {
             return false;
-        }
+        };
+        self.music_length = length;
         self.audio_commands.push(AudioCommand::PlayMusic { id, looping, volume: volume as f32 });
         self.audio_status.has_music = true;
         self.audio_status.music_playing = true;
@@ -971,6 +1165,22 @@ impl Host for HeadlessHost {
         true
     }
 
+    fn set_shader_float(&mut self, id: u64, index: usize, value: f64) -> bool {
+        if !self.shaders.contains(&id) {
+            return false;
+        }
+        self.render_commands.push(RenderCommand::SetShaderFloat { shader: id, index, value: value as f32 });
+        true
+    }
+
+    fn set_shader_color(&mut self, id: u64, index: usize, color: Rgba) -> bool {
+        if !self.shaders.contains(&id) {
+            return false;
+        }
+        self.render_commands.push(RenderCommand::SetShaderColor { shader: id, index, color });
+        true
+    }
+
     fn open_file(&mut self, path: &str, mode: u64) -> Result<u64, String> {
         let mode = ApicaFileMode::from_u64(mode)
             .ok_or_else(|| format!("Invalid file mode `{mode}`: expected a member of `APICA::FileMode`"))?;
@@ -1004,6 +1214,26 @@ impl Host for HeadlessHost {
         Ok(self.app_file(path, false)?.exists())
     }
 
+    fn directory_exists(&self, path: &str) -> Result<bool, String> {
+        Ok(self.app_file(path, true)?.is_dir())
+    }
+
+    fn file_size(&self, path: &str) -> Result<u64, String> {
+        files::size(&self.app_file(path, false)?, path)
+    }
+
+    fn rename_file(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let source = self.writable_app_file(from)?;
+        let destination = self.writable_app_file(to)?;
+        files::rename(&self.current_app_dir, self.app_icon.as_deref(), (&source, from), (&destination, to))
+    }
+
+    fn copy_file(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let source = self.app_file(from, false)?;
+        let destination = self.writable_app_file(to)?;
+        files::copy((&source, from), (&destination, to))
+    }
+
     fn delete_file(&mut self, path: &str) -> Result<(), String> {
         let full = self.writable_app_file(path)?;
         files::delete(&full, path)
@@ -1023,9 +1253,24 @@ impl Host for HeadlessHost {
         self.typed_chars.pop_front()
     }
 
+    fn last_key_pressed(&self) -> Option<u64> {
+        self.last_key_pressed
+    }
+
+    fn key_label(&self, key: u64) -> Option<char> {
+        self.key_labels.get(&key).copied()
+    }
+
     fn gamepad(&self, pad: u64) -> Option<&GamepadState> {
         let pad = usize::try_from(pad).ok()?;
         self.gamepads.get(pad).filter(|state| state.connected)
+    }
+
+    fn vibrate_gamepad(&mut self, pad: u64, strength: f64, seconds: f64) {
+        if self.gamepad(pad).is_some() {
+            self.has_vibrated = true;
+            self.vibrations.push(Vibration { pad, strength, seconds });
+        }
     }
 
     fn set_fullscreen(&mut self, fullscreen: bool) {
@@ -1049,7 +1294,7 @@ impl Host for HeadlessHost {
     }
 
     fn stop_sound(&mut self, id: u64) -> bool {
-        if !self.sounds.contains(&id) {
+        if !self.sounds.contains_key(&id) {
             return false;
         }
         self.audio_status.playing_sounds.remove(&id);
@@ -1058,11 +1303,27 @@ impl Host for HeadlessHost {
     }
 
     fn set_sound_pitch(&mut self, id: u64, pitch: f64) -> bool {
-        if !self.sounds.contains(&id) {
+        if !self.sounds.contains_key(&id) {
             return false;
         }
         self.audio_commands.push(AudioCommand::SetSoundPitch { id, pitch: pitch as f32 });
         true
+    }
+
+    fn set_sound_pan(&mut self, id: u64, pan: f64) -> bool {
+        if !self.sounds.contains_key(&id) {
+            return false;
+        }
+        self.audio_commands.push(AudioCommand::SetSoundPan { id, pan: pan as f32 });
+        true
+    }
+
+    fn fade_music(&mut self, volume: f64, seconds: f64) {
+        self.audio_commands.push(AudioCommand::FadeMusic { volume: volume as f32, seconds: seconds as f32 });
+    }
+
+    fn music_length(&self) -> Option<f64> {
+        self.music_length.filter(|_| self.audio_status.has_music)
     }
 
     fn seek_music(&mut self, seconds: f64) {
@@ -1108,14 +1369,22 @@ impl Host for HeadlessHost {
         if !self.canvases.contains_key(&id) {
             return Err(unknown_canvas(id));
         }
-        self.canvas_target = Some(id);
+        // The clips of the screen wait for its return; a canvas starts without one.
+        if self.canvas_target.replace(id).is_none() {
+            self.screen_clips = std::mem::take(&mut self.clips);
+        }
+        self.clips.clear();
         self.render_commands.push(RenderCommand::SetTarget(Some(id)));
         Ok(())
     }
 
     fn end_canvas(&mut self) {
         if self.canvas_target.take().is_some() {
+            self.clips = std::mem::take(&mut self.screen_clips);
             self.render_commands.push(RenderCommand::SetTarget(None));
+            if !self.clips.is_empty() {
+                self.sync_clip();
+            }
         }
     }
 

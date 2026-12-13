@@ -13,7 +13,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Fullscreen, Window, WindowId};
 
 pub struct ApicaWindowApp {
@@ -28,6 +29,10 @@ pub struct ApicaWindowApp {
     /// Last cursor position in physical window pixels, converted again when the
     /// window or the logical size changes.
     cursor_position: (f64, f64),
+    /// Whether the last cursor event was inside the window.
+    cursor_inside: bool,
+    /// Window and logical sizes `mouse_position` was last computed with.
+    cursor_space: ((u32, u32), (u32, u32)),
     last_frame_instant: Instant,
     applied_title: String,
     applied_size: (u32, u32),
@@ -49,6 +54,8 @@ impl ApicaWindowApp {
             gamepads: None,
             modifiers: ModifiersState::empty(),
             cursor_position: (0.0, 0.0),
+            cursor_inside: false,
+            cursor_space: ((0, 0), (0, 0)),
             last_frame_instant: Instant::now(),
             applied_title,
             applied_size,
@@ -62,11 +69,13 @@ impl ApicaWindowApp {
     fn update_mouse_position(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        self.runtime.host.mouse_position = window_to_logical(
-            self.cursor_position,
-            (size.width, size.height),
-            self.runtime.host.logical_size,
-        );
+        let space = ((size.width, size.height), self.runtime.host.logical_size);
+        self.runtime.host.mouse_position = window_to_logical(self.cursor_position, space.0, space.1);
+        // The coordinates changed, not the mouse (`APICA::GetMouseDeltaX`).
+        if space != self.cursor_space {
+            self.cursor_space = space;
+            self.runtime.host.reset_mouse_delta();
+        }
     }
 
     fn sync_window_props(&mut self) {
@@ -183,6 +192,16 @@ impl ApplicationHandler for ApicaWindowApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = (position.x, position.y);
                 self.update_mouse_position();
+                if !self.cursor_inside {
+                    self.cursor_inside = true;
+                    self.runtime.host.reset_mouse_delta();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_inside = false;
+            }
+            WindowEvent::Focused(focused) => {
+                self.runtime.host.focused = focused;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(apica_button) = map_winit_mouse_button(button) {
@@ -201,9 +220,11 @@ impl ApplicationHandler for ApicaWindowApp {
                 self.modifiers = new_mods.state();
             }
             WindowEvent::KeyboardInput {
-                event: KeyEvent { physical_key, state, text, .. },
+                event,
                 ..
             } => {
+                let label = event.key_without_modifiers();
+                let KeyEvent { physical_key, state, text, .. } = event;
                 let is_pressed = state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = physical_key {
                     if is_pressed && code == KeyCode::Escape && self.modifiers.control_key() {
@@ -211,6 +232,9 @@ impl ApplicationHandler for ApicaWindowApp {
                         return;
                     }
                     if let Some(apica_key) = map_winit_keycode(code) {
+                        if let Key::Character(label) = label {
+                            self.runtime.host.learn_key_label(apica_key, &label);
+                        }
                         self.runtime.host.push_key_event(apica_key, is_pressed);
                     }
                 }
@@ -240,6 +264,10 @@ impl ApplicationHandler for ApicaWindowApp {
                         let mut errors = Vec::new();
                         if let Some(renderer) = &mut self.renderer {
                             errors.extend(renderer.render(&commands));
+                        }
+                        let vibrations = self.runtime.host.take_vibrations();
+                        if let Some(gamepads) = &mut self.gamepads {
+                            gamepads.vibrate(vibrations);
                         }
                         let audio_commands = self.runtime.host.take_audio_commands();
                         if let Some(audio) = &mut self.audio {

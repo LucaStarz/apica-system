@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0]
+
+Requires `apica-common` 0.11.0.
+
+### Changed
+
+- Releases hold a zip per platform (`Apica-linux-x64.zip`…) instead of the binary alone:
+  `Apica` and an `apps/` directory with the menu and the official applications.
+
+### Added
+
+- Text: `DisplayTextAlignedAt` (each line from, around or up to `x`),
+  `DisplayTextWrappedAt` (line breaks between words) and `MeasureWrappedTextHeight`.
+- `BeginClip` and `EndClip` keep the draws inside a rectangle; clips nest, follow the
+  camera, and end with the canvas or the frame.
+- `SetBlendMode`: `Alpha`, `Additive` or `Subtract`, kept by each application, also with
+  its own shaders.
+- List methods `map`, `filter`, `find`, `any`, `all` and `sort_by`. Their function runs
+  as an ordinary call: the instruction budget of a frame, the call depth and exceptions
+  apply to it.
+- `UninstallApp` (`MENU` right) deletes an installed application and its files; not the
+  menu nor a running application (`AppUninstallError`).
+- `GetAppName`, `GetOwnVersion` and `IsWindowFocused`.
+- `CheckLinesCollision`, `CheckLineRectCollision` and `IsPointInPolygon`.
+- `GetMouseDeltaX` / `GetMouseDeltaY`, and `VibrateGamepad`, which stops when the
+  application closes or is paused.
+- Files: `RenameFile`, `CopyFile`, `DirectoryExists` and `GetFileSize`, confined to the
+  directory of the application and refusing its protected files like the others.
+- Shader parameters: `SetShaderFloat` (16 numbers) and `SetShaderColor` (8 colours), read
+  with `shader_float` and `shader_color` of the shader prelude. These two names, and
+  `ShaderParams` and `shader_params`, can no longer be declared by a shader.
+- `DrawTilemapAt` (a map in one call, only its visible cells being drawn),
+  `DrawSprite2DRegionAt` (any part of an image) and `DrawGradientRectangleAt`.
+- `SaveScreenshot`: the screen as a PNG file in the directory of the application.
+- `GetLastKeyPressed` and `GetKeyName`, which follows the keyboard layout for the letters
+  already pressed.
+- `MoveRect` moves a rectangle up to the obstacles on its way.
+- `SetSoundPan`, `FadeMusic` and `GetMusicLength`.
+
+### Fixed
+
+- On Windows, a protected file could be written through a name ending with dots or
+  spaces (`GAME.apb.`).
+
 ## [0.10.0]
 
 Requires `apica-common` 0.10.0 (bytecode version 4).
@@ -333,7 +377,9 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.11.0
+[0.10.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.10.0
 [0.9.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.9.0
 [0.8.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.8.0
 [0.7.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.7.0

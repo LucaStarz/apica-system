@@ -20,6 +20,28 @@ var t_diffuse: texture_2d<f32>;
 @group(1) @binding(1)
 var s_diffuse: sampler;
 
+// What the application gives to the shader with `APICA::SetShaderFloat` and
+// `APICA::SetShaderColor`: zeros until then. Read it with the two functions below.
+struct ShaderParams {
+    floats: array<vec4<f32>, 4>,
+    colors: array<vec4<f32>, 8>,
+};
+
+@group(2) @binding(0)
+var<uniform> shader_params: ShaderParams;
+
+// Number `index` (0 to 15) of `APICA::SetShaderFloat`.
+fn shader_float(index: u32) -> f32 {
+    let i = min(index, 15u);
+    return shader_params.floats[i / 4u][i % 4u];
+}
+
+// Colour `index` (0 to 7) of `APICA::SetShaderColor`: linear like the colours sampled
+// from `t_diffuse`, not multiplied by its alpha.
+fn shader_color(index: u32) -> vec4<f32> {
+    return shader_params.colors[min(index, 7u)];
+}
+
 struct InstanceInput {
     // Logical position (xy, top-left corner before rotation) and size (zw) of the sprite.
     @location(0) pos_size: vec4<f32>,

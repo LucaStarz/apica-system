@@ -10,9 +10,10 @@ with the compiler.
 
 ## Installation
 
-Download the `Apica` binary for your platform from the
+Download the zip for your platform from the
 [latest release](https://github.com/LucaStarz/apica-system/releases/latest)
-(Linux, Windows and macOS, x64 and ARM64).
+(Linux, Windows and macOS, x64 and ARM64) and extract it in a directory of its own: it
+holds the `Apica` binary and, in `apps/`, the menu and the official applications.
 
 Or build it from source:
 
@@ -74,7 +75,7 @@ Unhandled exceptions are written to the application's log file
 
 | Right  | Who has it      | Unlocks                                                    |
 | ------ | --------------- | ---------------------------------------------------------- |
-| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `SetSystem…` (language, birthday, hour format, favorite color) |
+| `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `UninstallApp`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `SetSystem…` (language, birthday, hour format, favorite color) |
 | `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
 | `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
 
@@ -85,25 +86,27 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Area         | `APICA::` functions                                                              |
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
-| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon` |
-| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height`, `SetFullscreen`, `IsFullscreen`, `SetCursorVisible` |
-| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`, `GetCharPressed` |
-| Gamepads     | `IsGamepadConnected`, `IsGamepadButtonPressed`, `IsGamepadButtonJustPressed`, `IsGamepadButtonReleased`, `IsGamepadButtonJustReleased`, `GetGamepadAxis` |
+| Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `UninstallApp`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `GetAppName`, `GetOwnVersion` |
+| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height`, `SetFullscreen`, `IsFullscreen`, `SetCursorVisible`, `IsWindowFocused` |
+| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`, `GetLastKeyPressed`, `GetKeyName`, `GetCharPressed` |
+| Gamepads     | `IsGamepadConnected`, `IsGamepadButtonPressed`, `IsGamepadButtonJustPressed`, `IsGamepadButtonReleased`, `IsGamepadButtonJustReleased`, `GetGamepadAxis`, `VibrateGamepad` |
 | Clipboard    | `GetClipboardText`, `SetClipboardText`                                           |
-| Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
+| Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseDeltaX`, `GetMouseDeltaY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
 | Random       | `RandomInt`, `RandomUint`, `RandomFloat`, `RandomFloatRange`, `RandomBool`, `Chance`, `SetRandomSeed` |
 | Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D`, `SmoothStep`, `Fract`, `Hypot`, `Remap` |
 | Animation    | `EaseIn`, `EaseOut`, `EaseInOut`                                                 |
 | Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language) |
-| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
-| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt` |
+| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `DrawSprite2DRegionAt`, `DrawTilemapAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
+| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt`, `DrawGradientRectangleAt` |
+| Drawing      | `BeginClip`, `EndClip`, `SetBlendMode`, `SaveScreenshot`                         |
 | Canvases     | `CreateCanvas`, `UnloadCanvas`, `BeginCanvas`, `EndCanvas`, `ClearCanvas`, `DrawCanvasAt`, `DrawCanvasExAt` |
 | Colours      | `HexColor`, `RGBColor`, `RGBAColor`, `HSVColor`, `LerpColor`, `ColorWithAlpha`, `GetColorRed` / `Green` / `Blue` / `Alpha`, `LightenColor`, `DarkenColor`, `InvertColor` |
 | Camera       | `SetCamera`, `ResetCamera`, `ShakeCamera`, `GetMouseWorldX`, `GetMouseWorldY`    |
-| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `SeekMusic`, `SetMusicVolume`, `SetMasterVolume`, `GetMasterVolume` |
-| Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `MeasureTextWidth`, `MeasureTextHeight` |
-| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `IsPointInRect`, `IsPointInCircle` |
-| Shaders      | `LoadShader`, `UnloadShader`, `UseShader`                                        |
+| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `SetSoundPan`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `GetMusicLength`, `SeekMusic`, `SetMusicVolume`, `FadeMusic`, `SetMasterVolume`, `GetMasterVolume` |
+| Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `DisplayTextAlignedAt`, `DisplayTextWrappedAt`, `MeasureTextWidth`, `MeasureTextHeight`, `MeasureWrappedTextHeight` |
+| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `CheckLinesCollision`, `CheckLineRectCollision`, `IsPointInRect`, `IsPointInCircle`, `IsPointInPolygon`, `MoveRect` |
+| Files        | `OpenFile`, `CloseFile`, `ReadFile`, `ReadLine`, `WriteFile`, `WriteLine`, `FileExists`, `DirectoryExists`, `GetFileSize`, `ListFiles`, `CreateDirectory`, `RenameFile`, `CopyFile`, `DeleteFile` |
+| Shaders      | `LoadShader`, `UnloadShader`, `UseShader`, `SetShaderFloat`, `SetShaderColor`    |
 | System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
 | Time         | `GetDeltaTime`, `GetElapsedTime`, `GetFPS`, `GetActualTimestamp`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
 
@@ -113,7 +116,9 @@ The mouse position is in logical (renderer) coordinates, like the draw calls: it
 negative or beyond the logical size in the bands around the viewport. Buttons are the
 builtin enumeration `APICA::MouseButton` (`Left`, `Right`, `Middle`, `Back`,
 `Forward`); `GetMouseWheel()` is the wheel movement during the last frame, in lines
-(positive away from the user).
+(positive away from the user). `GetMouseDeltaX()` and `GetMouseDeltaY()` are the
+movement of the cursor since the last frame, in logical pixels; it is 0 when the cursor
+enters the window, and stops at the edges of the desktop.
 
 `RandomInt(min, max)` and `RandomUint(min, max)` include both bounds;
 `RandomFloat()` is in `[0, 1)` and `RandomFloatRange(min, max)` in `[min, max)`;
@@ -151,32 +156,90 @@ in order, with the keyboard layout, dead keys and accents applied (`null` when t
 are none left): use it for text fields, and `IsKeyPressed` for game controls. Control
 characters (Enter, Backspace…) are not given: read them as keys.
 
+`GetLastKeyPressed()` is the key pressed last during the frame (`null` without one), to
+let the player choose the controls; it does not give the keys the system does not know
+(those out of `APICA::Key`). `GetKeyName(key)` is the name to show for a key: `"Space"`,
+`"Left Shift"`, `"F1"`… `APICA::Key` designates places on a QWERTY keyboard: the name of
+a letter key is what it types on the keyboard of the player (`"A"` for `Key.Q` on an
+AZERTY one) once it has been pressed, and its QWERTY letter before.
+
+```apica
+const key: enum<APICA::Key> = APICA::GetLastKeyPressed()
+if (key != null) {
+    jump_key = key as enum<APICA::Key>!
+    APICA::LognInfo("Jump: ", APICA::GetKeyName(jump_key))
+}
+```
+
 Up to four gamepads are numbered 0 to 3 in the order they connect; a number keeps its
 gamepad until it disconnects. Buttons are `APICA::GamepadButton` members, laid out like
 a common controller (`South` is the lower face button); `GetGamepadAxis(pad, axis)`
 gives the sticks from -1 to 1 (up and left negative, like the screen) and the triggers
 from 0 to 1, and 0 for a gamepad that is not connected (a pad number above 3 never
-is). A button or axis that is not a member of its enumeration throws `ArgumentError`.
+is). `VibrateGamepad(pad, strength, seconds)` makes a gamepad vibrate, replacing its
+current vibration: a strength from 0 to 1 and at most 60 seconds, 0 stopping it. Nothing
+happens when it is not connected or has no motor, and the vibration ends when the
+application closes or is paused. A button or axis that is not a member of its enumeration throws `ArgumentError`.
 
 `SetFullscreen(true)` shows the application borderless on the whole screen;
 `IsFullscreen()` follows the user leaving it. `SetCursorVisible(false)` hides the mouse
-cursor over the window. `GetClipboardText()` and `SetClipboardText(text)` share text
+cursor over the window. `IsWindowFocused()` is `false` while another window receives the
+keyboard (to pause a game). `GetClipboardText()` and `SetClipboardText(text)` share text
 with the other programs of the desktop (`null` when the clipboard holds no text; a
-refused write is logged as a warning). These four need the `APP` right; each
+refused write is logged as a warning). Apart from `IsWindowFocused`, these need the `APP` right; each
 application keeps its own fullscreen and cursor state.
 
 ### Collisions, window and time
 
 Rectangles are given by their top-left corner and size, circles by their centre and
 radius, like the shapes. Shapes that only touch do not collide; `IsPointInRect`
-includes the left and top edges, `IsPointInCircle` the circle. A negative size or
+includes the left and top edges, `IsPointInCircle` the circle.
+`CheckLinesCollision(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)` tells whether two segments
+share a point, their ends included; `CheckLineRectCollision(x1, y1, x2, y2, x, y, width,
+height)` whether a segment goes inside a rectangle; `IsPointInPolygon(px, py, points)`
+takes the corners like `DrawPolygonAt`. A negative size or
 radius is an `ArgumentError`.
+
+`MoveRect(x, y, width, height, dx, dy, obstacles)` moves a rectangle by `(dx, dy)` and
+stops it against the obstacles, a list `[x, y, width, height, x, …]` of rectangles. It
+moves horizontally then vertically, slides along what it touches, and never goes through
+an obstacle however fast it is; an obstacle it already overlaps does not hold it. It
+returns a `struct<APICA::MoveResult>!`: the new position `x` and `y`, and the sides that
+were stopped, `hit_left`, `hit_right`, `hit_top` and `hit_bottom`. A side is only hit by a
+move towards it: keep a little gravity to know that a character stands on the ground.
+
+```apica
+const move = APICA::MoveRect(x, y, 16, 16, speed_x * dt, speed_y * dt, walls)
+x = move.x
+y = move.y
+if (move.hit_bottom || move.hit_top) speed_y = 0.0
+```
 
 `GetWindowWidth` / `Height` follow the window when the user resizes it;
 `GetRendererWidth` / `Height` are the logical drawing area. `GetElapsedTime()` counts
 the seconds the application has run, its pauses excluded; `GetFPS()` is measured over
 the last second. `MeasureTextWidth(font, text, size)` is the width of the longest
 line of `text` drawn at `size`, `MeasureTextHeight` the height of all its lines.
+
+### Text layout and clipping
+
+`DisplayTextAlignedAt(font, text, x, y, size, align, color)` draws each line of `text`
+from `x` (`APICA::TextAlign.Left`), centred on it (`Center`) or ending at it (`Right`).
+`DisplayTextWrappedAt(font, text, x, y, max_width, size, color)` breaks the lines between
+words so that none is wider than `max_width` (a longer word is cut), and
+`MeasureWrappedTextHeight(font, text, max_width, size)` is the height it takes.
+
+Between `BeginClip(x, y, width, height)` and `EndClip()`, only what is inside the
+rectangle is drawn: a scrolling list, a text box. The rectangle goes through the camera
+like the draws. A clip inside another one keeps their common part, and its `EndClip`
+goes back to the outer one. Every frame and every canvas starts without a clip, and the
+clip of the screen comes back after `EndCanvas`; `ClearCanvas` ignores clips.
+
+`SetBlendMode(mode)` changes how the following sprites, text and shapes mix with what is
+below: `APICA::BlendMode.Alpha` covers it (the default), `Additive` adds its light (fire,
+lasers, glows) and `Subtract` removes it (smoke, shadows), all three weighted by the
+alpha of the colour. It is kept from one frame to the next, and each application has its
+own.
 
 ### System settings
 
@@ -216,12 +279,21 @@ application (relative to its directory) as a one-frame spritesheet, or returns `
 when it has no icon or the image cannot be read. `APICA::DrawSprite2DScaledAt(sheet,
 frame, x, y, width, height)` draws a frame at a given size, whatever the image's.
 
+`APICA::UninstallApp(name)` (`MENU` right) deletes the directory of an installed
+application, the files it saved included: ask the user first. The menu itself, an
+application waiting under the current one and an unknown name throw `AppUninstallError`.
+
+`APICA::GetAppName()` is the name of the running application (the one of its bytecode
+file) and `APICA::GetOwnVersion()` its `version` spec; they need no right.
+
 The menu shows each application as a card with its icon (a default one otherwise), its
 title and its version (`???` when not declared); Enter launches it.
 
 Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
 `details`, `stack_trace` on errors. Methods that modify their receiver (see the
-compiler's README): `push`, `pop`, `insert`, `remove_at`, `remove` and `clear`.
+compiler's README): `push`, `pop`, `insert`, `remove_at`, `remove` and `clear`. The list
+methods taking a function (`map`, `filter`, `find`, `any`, `all`, `sort_by`) run it as
+ordinary calls, within the instruction budget of the frame.
 
 ### Shapes
 
@@ -251,6 +323,11 @@ Edges are anti-aliased. Angles are in radians, clockwise on the screen from the 
 either order, but at most 256 of them and without crossing itself (`ArgumentError`).
 Shapes are drawn in call order with sprites and text, always with the built-in shape
 shader (`UseShader` does not apply to them).
+
+`DrawGradientRectangleAt(x, y, width, height, from, to, vertical)` fills a rectangle with
+a gradient from the colour `from` to the colour `to`: from the top to the bottom when
+`vertical` is `true`, else from the left to the right. The colours are mixed like
+`LerpColor` does, transparency included.
 
 ### Colours
 
@@ -286,6 +363,30 @@ const RAINBOW = APICA::HSVColor(APICA::GetElapsedTime() * 90, 1, 1)
 tint)` draws a frame in the box at `(x, y)`, turned by `rotation` radians clockwise
 around the centre of the box, mirrored horizontally and/or vertically, and multiplied
 by `tint` (`0xFFFFFFFF` leaves it unchanged; a lower alpha makes it translucent).
+
+`DrawSprite2DRegionAt(spritesheet, source_x, source_y, source_width, source_height, x, y,
+width, height)` draws any rectangle of the image, in pixels and whatever its frames,
+stretched to `width` x `height`. The part out of the image is not drawn.
+
+`DrawTilemapAt(spritesheet, tiles, columns, x, y, tile_width, tile_height)` draws a whole
+map in one call: `tiles` gives the frame of each cell, row by row, in rows of `columns`
+cells, the first one at `(x, y)`. `-1` (or a frame the spritesheet does not have) leaves
+a cell empty. Only the cells on the screen are drawn, so a large map is cheap. An
+incomplete last row throws `ArgumentError`.
+
+```apica
+// Three columns, two rows, a hole in the second one.
+APICA::DrawTilemapAt(tileset, [0, 1, 0, 2, -1, 2], 3, 0, 0, 16, 16)
+```
+
+### Screenshots
+
+`SaveScreenshot(path)` saves what the application shows at the end of the frame, without
+the bands around it, as a PNG file of its directory: `path` ends with `.png` and follows
+the rules of the [files](#files) (missing directories are created, the icon is
+protected, a refused path throws `FileError`). The image has the size of the drawing area
+in the window. A failure to write it is reported in the application's log. Nothing is
+saved with `--headless`, nor when the application leaves the frame to another one.
 
 ### Canvases
 
@@ -345,9 +446,14 @@ the previous music, controlled by `StopMusic`, `PauseMusic`, `ResumeMusic` and
 application (`GetMasterVolume` reads it). `StopSound(sound)` stops every play of a
 sound and `IsSoundPlaying(sound)` tells whether one is still heard;
 `SetSoundPitch(sound, pitch)` sets the speed of its next plays (`1` normal, `2` an
-octave higher, above 0 and at most 16). `IsMusicPlaying()` is `false` when the music is
+octave higher, above 0 and at most 16) and `SetSoundPan(sound, pan)` the side they are
+heard on, from `-1` (left) to `1` (right), `0` being the centre. `FadeMusic(volume,
+seconds)` brings the volume of the music to `volume` little by little (at most an hour),
+until then or the next `SetMusicVolume`; at 0 the music is silent but not stopped.
+`IsMusicPlaying()` is `false` when the music is
 paused, stopped or over; `GetMusicPosition()` is its position in seconds and
-`SeekMusic(seconds)` moves it there. Volumes go from 0 (silent) to 1; another
+`SeekMusic(seconds)` moves it there; `GetMusicLength()` is its length in seconds, `null`
+without a music or when its file does not tell it. Volumes go from 0 (silent) to 1; another
 value, or a sound the application has not loaded, throws `ArgumentError`.
 
 ```apica
@@ -368,11 +474,16 @@ Each application has its files in its own directory, the one holding its `.apb`
 (`Read`, `Overwrite`, `Append`, `CreateNew` or `ReadWrite`; writing modes create the
 missing directories) and returns a `builtin<file>`; `ReadFile`, `ReadLine`, `WriteFile`,
 `WriteLine` and `CloseFile` use it. `FileExists`, `DeleteFile` (a file or an empty
-directory), `ListFiles` and `CreateDirectory` take a path.
+directory), `ListFiles` and `CreateDirectory` take a path. `DirectoryExists(path)` tells
+whether a directory exists and `GetFileSize(path)` gives the size of a file in bytes.
+`CopyFile(from, to)` copies a file and `RenameFile(from, to)` moves a file or a
+directory; both create the missing directories and replace an existing file `to`, never a
+directory. To save safely, write a new file, then rename it over the old one.
 
 Paths are relative, separated by `/`, without `..` or `:`; a symbolic link cannot lead
 out of the directory. The `.apb` and `.apd` files and the icon of the application can
-be read but never written or deleted. An application keeps at most 64 files open; they
+be read (so copied) but never written, renamed or deleted, nor can a directory holding
+one be renamed. An application keeps at most 64 files open; they
 stay open while it is paused by another one and are closed when it ends. Every failure
 throws `FileError`.
 
@@ -404,6 +515,23 @@ applies the tint and transparency of the sprite: a custom `fs_main` that does no
 it ignores them. The camera is applied before the shader, which sees screen
 coordinates. A shader that does not compile is reported
 in the application's log and draws with the built-in shader.
+
+An application gives values to its shaders with `SetShaderFloat(shader, index, value)`
+(16 numbers, `index` from 0 to 15) and `SetShaderColor(shader, index, color)` (8 colours,
+0 to 7). The shader reads them with `shader_float(index)` and `shader_color(index)` of the
+prelude, in both stages; they are zero until they are given. A value applies to the draws
+that follow, and stays until it is changed or the shader is unloaded: the same shader can
+draw two sprites of a frame with different values. An unknown index or shader (the
+built-in one takes none) throws `ArgumentError`.
+
+```wgsl
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = tinted(textureSample(t_diffuse, s_diffuse, in.uv), in);
+    // A hit: the sprite flashes in the colour 0 by the amount 0.
+    return vec4<f32>(mix(color.rgb, shader_color(0).rgb, shader_float(0)), color.a);
+}
+```
 
 ### Dates
 
@@ -453,8 +581,10 @@ files are compiled from `apica-compiler/tests/apc`; a run fails on any unhandled
 exception, any `APICA::LognError` call, or if `update` never calls `QuitApp()`.
 
 Every push to `main` runs the tests. When the version in `Cargo.toml` changes, it also
-builds `Apica` for every platform and publishes a release tagged `vX.Y.Z` with the
-binaries attached. See [CHANGELOG.md](CHANGELOG.md) for the history.
+builds `Apica` for every platform and publishes a release tagged `vX.Y.Z` with a
+zip per platform: the binary and, in `apps/`, the applications of the last push to
+`apica-apps` (its release `latest`; if that repository is private, the secret
+`APICA_APPS_TOKEN` must hold a token that can read it). See [CHANGELOG.md](CHANGELOG.md) for the history.
 
 ## License
 

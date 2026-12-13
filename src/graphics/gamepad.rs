@@ -3,12 +3,16 @@
 
 use crate::host::HeadlessHost;
 use apica_common::constants::gamepad::{ApicaGamepadAxis, ApicaGamepadButton, MAX_GAMEPADS};
+use crate::host::types::Vibration;
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 
 pub struct GamepadInput {
     gilrs: Gilrs,
     /// The gamepad of each number, `None` when the number is free.
     slots: Vec<Option<GamepadId>>,
+    /// Vibration of each number; dropping it stops it.
+    vibrations: Vec<Option<Effect>>,
 }
 
 impl GamepadInput {
@@ -16,7 +20,11 @@ impl GamepadInput {
     /// none.
     pub fn new(host: &mut HeadlessHost) -> Result<Self, String> {
         let gilrs = Gilrs::new().map_err(|e| format!("Gamepads are not available: {e}"))?;
-        let mut input = Self { gilrs, slots: vec![None; MAX_GAMEPADS as usize] };
+        let mut input = Self {
+            gilrs,
+            slots: vec![None; MAX_GAMEPADS as usize],
+            vibrations: vec![None; MAX_GAMEPADS as usize],
+        };
         let connected: Vec<GamepadId> =
             input.gilrs.gamepads().filter(|(_, pad)| pad.is_connected()).map(|(id, _)| id).collect();
         for id in connected {
@@ -39,12 +47,45 @@ impl GamepadInput {
         Some(slot)
     }
 
+    /// Starts and stops the vibrations asked by the application. Gamepads without a motor
+    /// are left alone.
+    pub fn vibrate(&mut self, vibrations: Vec<Vibration>) {
+        for Vibration { pad, strength, seconds } in vibrations {
+            let slot = pad as usize;
+            let Some(Some(id)) = self.slots.get(slot).copied() else {
+                continue;
+            };
+            // The previous vibration stops first.
+            self.vibrations[slot] = None;
+            if strength <= 0.0 || seconds <= 0.0 || !self.gilrs.gamepad(id).is_ff_supported() {
+                continue;
+            }
+            let magnitude = (strength.min(1.0) * f64::from(u16::MAX)).round() as u16;
+            let duration = vibration_ticks(seconds);
+            let scheduling = Replay { play_for: duration, ..Default::default() };
+            let base = |kind| BaseEffect { kind, scheduling, envelope: Default::default() };
+            let effect = EffectBuilder::new()
+                .add_effect(base(BaseEffectType::Strong { magnitude }))
+                .add_effect(base(BaseEffectType::Weak { magnitude }))
+                .repeat(Repeat::For(duration))
+                .gamepads(&[id])
+                .finish(&mut self.gilrs);
+            // A gamepad that refuses to vibrate is not worth an error in the application.
+            if let Ok(effect) = effect
+                && effect.play().is_ok()
+            {
+                self.vibrations[slot] = Some(effect);
+            }
+        }
+    }
+
     /// Gives the host the events of the gamepads since the last call.
     pub fn poll(&mut self, host: &mut HeadlessHost) {
         while let Some(event) = self.gilrs.next_event() {
             if event.event == EventType::Disconnected {
                 if let Some(slot) = self.slots.iter().position(|s| *s == Some(event.id)) {
                     self.slots[slot] = None;
+                    self.vibrations[slot] = None;
                     *host.gamepad_mut(slot) = Default::default();
                 }
                 continue;
@@ -80,6 +121,12 @@ impl GamepadInput {
             }
         }
     }
+}
+
+/// Duration of a vibration, at least the shortest one gilrs plays.
+fn vibration_ticks(seconds: f64) -> Ticks {
+    const SHORTEST_MS: f64 = 50.0;
+    Ticks::from_ms((seconds * 1000.0).max(SHORTEST_MS).round() as u32)
 }
 
 fn map_button(button: Button) -> Option<ApicaGamepadButton> {
@@ -122,6 +169,12 @@ fn map_axis(axis: Axis, value: f32) -> Option<(ApicaGamepadAxis, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vibration_durations() {
+        assert_eq!(vibration_ticks(0.5), Ticks::from_ms(500));
+        assert_eq!(vibration_ticks(0.001), Ticks::from_ms(50));
+    }
 
     #[test]
     fn gamepad_mapping() {

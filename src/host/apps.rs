@@ -52,6 +52,19 @@ pub fn app_specs(apps_dir: &Path, app_name: &str) -> Option<AppSpecs> {
     read_specs(&fs::read(apb).ok()?).ok()
 }
 
+/// Deletes the directory of the installed application `app_name`, with the files it
+/// saved; `Err` holds the reason it cannot be.
+pub fn uninstall_app(apps_dir: &Path, app_name: &str) -> Result<(), String> {
+    if app_name == DEFAULT_MENU_APP {
+        return Err(format!("`{DEFAULT_MENU_APP}` cannot be uninstalled"));
+    }
+    // Only the exact name of an application directory, never a path or a link.
+    if !launchable_apps(apps_dir).iter().any(|name| name == app_name) {
+        return Err(format!("No installed application is named `{app_name}`"));
+    }
+    fs::remove_dir_all(apps_dir.join(app_name)).map_err(|e| format!("Failed to uninstall `{app_name}`: {e}"))
+}
+
 /// The installed application, other than `except`, whose `id` spec is `id`.
 pub fn app_with_id(apps_dir: &Path, id: &str, except: &str) -> Option<String> {
     installed_apps(apps_dir)
@@ -81,6 +94,16 @@ mod tests {
         assert_eq!(app_paths(&apps, "NOT_OTHER"), None);
         assert_eq!(app_paths(&apps, "../GAME"), None);
         assert_eq!(installed_apps(&apps), vec!["GAME".to_string()]);
+
+        fs::create_dir_all(apps.join(DEFAULT_MENU_APP)).unwrap();
+        fs::write(apps.join(DEFAULT_MENU_APP).join("APICA_MENU.apb"), "").unwrap();
+        fs::write(apps.join("GAME/save.txt"), "1").unwrap();
+        for refused in [DEFAULT_MENU_APP, "OTHER", "EMPTY", "FLAT", "", ".", "..", "../apps/GAME", "GAME/", "/"] {
+            assert!(uninstall_app(&apps, refused).is_err(), "{refused}");
+        }
+        uninstall_app(&apps, "GAME").unwrap();
+        assert!(!apps.join("GAME").exists() && apps.join("EMPTY").is_dir());
+        assert_eq!(installed_apps(&apps), vec![DEFAULT_MENU_APP.to_string()]);
         fs::remove_dir_all(apps).unwrap();
     }
 }

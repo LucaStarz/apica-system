@@ -43,6 +43,9 @@ fn run(path: &Path) -> Result<(), String> {
         _ => PathBuf::from("."),
     };
 
+    host.app_name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    host.app_version = crate::runtime::version_of(&bytecode);
+
     let mut vm = VirtualMachine::load(bytecode, VmRights::Menu, &mut host, abort_flag)
         .map_err(|e| format!("Failed to load VM:\n{e:?}"))?;
     host.app_icon = vm.specs.icon.clone();

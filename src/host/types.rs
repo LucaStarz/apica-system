@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use apica_common::constants::blend_mode::ApicaBlendMode;
 
 /// Shader id of the built-in shader, always available to `UseShader`.
 pub const BUILTIN_SHADER_ID: u64 = 0;
@@ -73,6 +74,15 @@ pub enum ShapeKind {
     Arc,
 }
 
+/// Second colour of a rectangle (`APICA::DrawGradientRectangleAt`), `Shape::color` being
+/// the first one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gradient {
+    pub to: Rgba,
+    /// From the top to the bottom rather than from the left to the right.
+    pub vertical: bool,
+}
+
 /// A coloured shape: the rectangle (with corners rounded by `radius`) or the ellipse
 /// inscribed in the box at `(x, y)` of size `width` x `height`, turned by `angle`
 /// radians around the box's centre, or the triangle of `points` inside that box.
@@ -95,6 +105,8 @@ pub struct Shape {
     /// corner to the second, 2: second to third, 4: third to first): the edges inside a
     /// polygon, shared by two of its triangles.
     pub inner_edges: u8,
+    /// Gradient of a filled rectangle without rounded corners.
+    pub gradient: Option<Gradient>,
 }
 
 /// Space left around a triangle in its box, so that its anti-aliased edges are not cut.
@@ -115,12 +127,18 @@ impl Shape {
             points: [[0.0; 2]; 3],
             radius: 0.0,
             inner_edges: 0,
+            gradient: None,
         }
     }
 
     /// Rectangle at `(x, y)` whose corners are rounded by `radius`.
     pub const fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: Rgba) -> Self {
         Self { radius, ..Self::boxed(ShapeKind::Rectangle, x, y, width, height, color) }
+    }
+
+    /// Rectangle at `(x, y)` going from `color` to the colour of `gradient`.
+    pub const fn shaded(x: f32, y: f32, width: f32, height: f32, color: Rgba, gradient: Gradient) -> Self {
+        Self { gradient: Some(gradient), ..Self::boxed(ShapeKind::Rectangle, x, y, width, height, color) }
     }
 
     /// Ellipse of radii `rx` and `ry` centred on `(cx, cy)`.
@@ -222,8 +240,6 @@ impl Camera {
         Self { zoom, offset: (centre.0 - x * zoom, centre.1 - y * zoom) }
     }
 
-    /// Used by the renderer only.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn to_screen(self, x: f64, y: f64) -> (f64, f64) {
         (x * self.zoom + self.offset.0, y * self.zoom + self.offset.1)
     }
@@ -236,6 +252,29 @@ impl Camera {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn shifted(self, shift: (f64, f64)) -> Self {
         Self { offset: (self.offset.0 + shift.0, self.offset.1 + shift.1), ..self }
+    }
+}
+
+/// Rectangle the draws are kept in (`APICA::BeginClip`), in logical pixels on the
+/// screen or canvas (the camera already applied).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Clip {
+    /// The part of `self` inside `other`, empty (no width or height) when there is none.
+    pub fn intersect(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Self {
+            x,
+            y,
+            width: ((self.x + self.width).min(other.x + other.width) - x).max(0.0),
+            height: ((self.y + self.height).min(other.y + other.height) - y).max(0.0),
+        }
     }
 }
 
@@ -269,6 +308,27 @@ pub enum RenderCommand {
         /// Multiplies the colour of the frame (`NO_TINT` keeps it).
         tint: Rgba,
     },
+    /// Frames of a spritesheet laid out in a grid whose top-left corner is at `(x, y)`.
+    DrawTilemap {
+        spritesheet: u64,
+        /// A frame for each cell, row by row; an unknown frame (`-1`) leaves it empty.
+        tiles: Vec<i32>,
+        /// Cells of a row, never zero.
+        columns: u32,
+        x: f32,
+        y: f32,
+        tile_width: f32,
+        tile_height: f32,
+    },
+    /// The part `source` (x, y, width and height in pixels) of a spritesheet's image,
+    /// stretched to `size`.
+    DrawSpriteRegion {
+        spritesheet: u64,
+        source: [f32; 4],
+        x: f32,
+        y: f32,
+        size: (f32, f32),
+    },
     LoadFont {
         id: u64,
         full_path: PathBuf,
@@ -299,10 +359,27 @@ pub enum RenderCommand {
     UseShader {
         shader: u64,
     },
+    /// Gives the shader the number `index`, for the following draws.
+    SetShaderFloat {
+        shader: u64,
+        index: usize,
+        value: f32,
+    },
+    /// Gives the shader the colour `index`, for the following draws.
+    SetShaderColor {
+        shader: u64,
+        index: usize,
+        color: Rgba,
+    },
     /// Shapes are always drawn with the built-in shape shader.
     DrawShape(Shape),
     /// The camera of the following draws, until the next `SetCamera`.
     SetCamera(Camera),
+    /// How the following draws mix with what is below, until the next `SetBlendMode`.
+    SetBlendMode(ApicaBlendMode),
+    /// The rectangle the following draws are kept in, `None` for no limit. Every frame
+    /// and every `SetTarget` starts without one.
+    SetClip(Option<Clip>),
     /// Moves everything drawn from now on by `(x, y)` logical pixels on the screen
     /// (`APICA::ShakeCamera`), until the next `SetShake`.
     SetShake { x: f32, y: f32 },
@@ -315,6 +392,8 @@ pub enum RenderCommand {
     SetTarget(Option<u64>),
     /// Fills the canvas with `color` (`APICA::ClearCanvas`).
     ClearCanvas { id: u64, color: Rgba },
+    /// Saves the screen as a PNG file once the frame is drawn.
+    Screenshot { full_path: PathBuf },
 }
 
 impl RenderCommand {
@@ -324,10 +403,14 @@ impl RenderCommand {
         !matches!(
             self,
             Self::DrawSprite2D { .. }
+                | Self::DrawTilemap { .. }
+                | Self::DrawSpriteRegion { .. }
                 | Self::DisplayText { .. }
                 | Self::DrawShape(_)
                 | Self::SetTarget(_)
+                | Self::SetClip(_)
                 | Self::ClearCanvas { .. }
+                | Self::Screenshot { .. }
         )
     }
 }
@@ -345,8 +428,14 @@ pub struct AppHostState {
     /// Seconds the application has run, its pauses excluded.
     pub elapsed_time: f64,
     pub camera: Camera,
-    /// Sounds loaded by the application.
-    pub sounds: HashSet<u64>,
+    pub blend_mode: ApicaBlendMode,
+    /// Name of the application and its `version` spec.
+    pub name: String,
+    pub version: String,
+    /// Sounds loaded by the application, with their length in seconds when it is known.
+    pub sounds: HashMap<u64, Option<f64>>,
+    /// Length of the music in seconds, `None` when it is not known.
+    pub music_length: Option<f64>,
     /// Volume of every sound of the application (`APICA::SetMasterVolume`).
     pub master_volume: f64,
     /// Files the application opened.
@@ -370,7 +459,11 @@ impl Default for AppHostState {
             clear_color: DEFAULT_CLEAR_COLOR,
             elapsed_time: 0.0,
             camera: Camera::IDENTITY,
-            sounds: HashSet::new(),
+            blend_mode: ApicaBlendMode::default(),
+            name: String::new(),
+            version: String::new(),
+            sounds: HashMap::new(),
+            music_length: None,
             master_volume: 1.0,
             files: crate::host::files::AppFiles::default(),
             icon: None,
@@ -394,6 +487,10 @@ pub enum AudioCommand {
     StopSound { id: u64 },
     /// Speed of the next plays of the sound (1 unchanged, 2 an octave higher).
     SetSoundPitch { id: u64, pitch: f32 },
+    /// Where the next plays of the sound are heard: -1 on the left, 1 on the right.
+    SetSoundPan { id: u64, pan: f32 },
+    /// Brings the volume of the music to `volume` over `seconds`.
+    FadeMusic { volume: f32, seconds: f32 },
     /// Moves the music to `seconds` from its start.
     SeekMusic(f32),
     /// Plays the sound as the music, replacing the previous one.
@@ -429,6 +526,16 @@ pub struct AudioStatus {
     pub music_position: f64,
     /// Sounds being played.
     pub playing_sounds: HashSet<u64>,
+}
+
+/// A vibration asked by `APICA::VibrateGamepad`, replacing the one of the gamepad; a
+/// strength or a duration of zero stops it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vibration {
+    pub pad: u64,
+    /// From 0 to 1.
+    pub strength: f64,
+    pub seconds: f64,
 }
 
 /// Buttons and axes of a gamepad (`APICA::IsGamepadButtonPressed`…).

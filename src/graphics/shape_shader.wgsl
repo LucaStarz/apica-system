@@ -20,6 +20,9 @@ struct ShapeInput {
     // (xy); z: radius of a rectangle's corners (at most half its smaller side); w: the
     // edges of a triangle inside a polygon (bits 1: a to b, 2: b to c, 4: c to a).
     // An arc: start and end angles (xy) and radius (z).
+    // A rectangle with a gradient: its second colour (the four values), then the axis
+    // of the gradient (xy: (1, 0) or (0, 1), zero without gradient); w: 1 when the two
+    // colours are sRGB and the surface expects linear ones.
     @location(3) corners_ab: vec4<f32>,
     @location(4) corner_c: vec4<f32>,
 };
@@ -80,6 +83,13 @@ fn triangle_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> 
         vec2<f32>(dot(q2, q2), s * (v2.x * e2.y - v2.y * e2.x)),
     );
     return -sqrt(d.x) * sign(d.y);
+}
+
+// Linear value of an sRGB colour.
+fn srgb_to_linear(color: vec3<f32>) -> vec3<f32> {
+    let low = color / 12.92;
+    let high = pow((color + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, color <= vec3<f32>(0.04045));
 }
 
 // Coverage (0 to 1) of the pixel by the inside of an edge whose signed distance,
@@ -198,5 +208,14 @@ fn fs_shape(in: ShapeOutput) -> @location(0) vec4<f32> {
     if alpha <= 0.0 {
         discard;
     }
-    return vec4<f32>(in.color.rgb, in.color.a * alpha);
+    var color = in.color;
+    if in.params.x == SHAPE_RECTANGLE && in.corner_c.x + in.corner_c.y > 0.5 {
+        // Mixed as sRGB colours, like `APICA::LerpColor`.
+        let t = clamp(dot(in.local / in.size, in.corner_c.xy), 0.0, 1.0);
+        color = mix(in.color, in.corners_ab, t);
+        if in.corner_c.w > 0.5 {
+            color = vec4<f32>(srgb_to_linear(color.rgb), color.a);
+        }
+    }
+    return vec4<f32>(color.rgb, color.a * alpha);
 }

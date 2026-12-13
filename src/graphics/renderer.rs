@@ -3,11 +3,13 @@ use crate::graphics::font_atlas::{
     FONT_ATLAS_COLS, FONT_ATLAS_HEIGHT, FONT_ATLAS_ROWS, FONT_ATLAS_WIDTH, ascii_to_glyph_frame,
     generate_builtin_font_rgba,
 };
-use crate::host::types::{BUILTIN_SHADER_ID, DEFAULT_CLEAR_COLOR};
+use crate::host::types::{BUILTIN_SHADER_ID, Clip, DEFAULT_CLEAR_COLOR, Gradient};
 use crate::host::{Camera, HeadlessHost, RenderCommand, Rgba, Shape, ShapeKind};
+use apica_common::constants::blend_mode::{ALL_BLEND_MODES, ApicaBlendMode};
+use apica_common::constants::shader_params::{SHADER_COLOR_COUNT, SHADER_FLOAT_COUNT};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::window::Window;
@@ -46,6 +48,129 @@ impl SpriteInstance {
     }
 }
 
+/// Parameters of a shader (`APICA::SetShaderFloat`, `APICA::SetShaderColor`): see
+/// `ShaderParams` in `shader_prelude.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct ShaderParams {
+    floats: [f32; SHADER_FLOAT_COUNT as usize],
+    colors: [[f32; 4]; SHADER_COLOR_COUNT as usize],
+}
+
+/// The parameters of the shaders, and the values the draws of the current frame use.
+struct ParamSnapshots {
+    current: HashMap<u64, ShaderParams>,
+    /// Values read by the draws of the frame; the first one is all zeros.
+    used: Vec<ShaderParams>,
+    /// Index in `used` of the current values of a shader, once a draw used them.
+    indices: HashMap<u64, u32>,
+}
+
+impl ParamSnapshots {
+    fn new() -> Self {
+        Self { current: HashMap::new(), used: vec![ShaderParams::zeroed()], indices: HashMap::new() }
+    }
+
+    fn begin_frame(&mut self) {
+        self.used.truncate(1);
+        self.indices.clear();
+    }
+
+    /// Parameters of `shader`, to change them for the next draws.
+    fn change(&mut self, shader: u64) -> &mut ShaderParams {
+        self.indices.remove(&shader);
+        self.current.entry(shader).or_insert_with(ShaderParams::zeroed)
+    }
+
+    fn forget(&mut self, shader: u64) {
+        self.current.remove(&shader);
+        self.indices.remove(&shader);
+    }
+
+    /// Index in `used` of the parameters a draw with `shader` reads now.
+    fn index_for(&mut self, shader: u64) -> u32 {
+        let Some(params) = self.current.get(&shader) else {
+            return 0;
+        };
+        *self.indices.entry(shader).or_insert_with(|| {
+            self.used.push(*params);
+            self.used.len() as u32 - 1
+        })
+    }
+}
+
+/// Uniform buffer holding `ParamSnapshots::used`, each value at a multiple of `stride`.
+struct ParamBuffer {
+    layout: wgpu::BindGroupLayout,
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    capacity: usize,
+    stride: u32,
+}
+
+impl ParamBuffer {
+    fn new(device: &wgpu::Device) -> Self {
+        let size = std::mem::size_of::<ShaderParams>() as u32;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shader_params_bind_group_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(u64::from(size)),
+                },
+                count: None,
+            }],
+        });
+        let stride = size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
+        let capacity = 16;
+        let (buffer, bind_group) = Self::allocate(device, &layout, stride, capacity);
+        Self { layout, buffer, bind_group, capacity, stride }
+    }
+
+    fn allocate(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        stride: u32,
+        capacity: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shader_params_buffer"),
+            size: u64::from(stride) * capacity as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shader_params_bind_group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<ShaderParams>() as u64),
+                }),
+            }],
+        });
+        (buffer, bind_group)
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, params: &[ShaderParams]) {
+        if params.len() > self.capacity {
+            self.capacity = params.len().next_power_of_two();
+            (self.buffer, self.bind_group) = Self::allocate(device, &self.layout, self.stride, self.capacity);
+        }
+        let mut bytes = vec![0; params.len() * self.stride as usize];
+        for (slot, params) in bytes.chunks_mut(self.stride as usize).zip(params) {
+            let params = bytemuck::bytes_of(params);
+            slot[..params.len()].copy_from_slice(params);
+        }
+        queue.write_buffer(&self.buffer, 0, &bytes);
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ShapeInstance {
@@ -54,16 +179,130 @@ struct ShapeInstance {
     /// Kind, outlined (0 or 1), outline width, angle: see `shape_shader.wgsl`.
     params: [f32; 4],
     /// Corners of a triangle: a and b, then c, then the radius of a rectangle's corners
-    /// and an unused value.
+    /// and the inner edges of a polygon. A rectangle's gradient uses them too.
     corners_ab: [f32; 4],
     corner_c: [f32; 4],
 }
 
-/// One draw call: instances drawn with the same pipeline and texture.
+/// What a draw call draws: instances sharing a pipeline and a texture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Batch {
-    Sprites { shader: u64, sheet: u64, range: std::ops::Range<u32> },
+enum Content {
+    /// `params`: index of the parameters of the shader (see `ParamSnapshots`).
+    Sprites { shader: u64, params: u32, sheet: u64, range: std::ops::Range<u32> },
     Shapes(std::ops::Range<u32>),
+}
+
+/// How a draw call is drawn, set by `SetBlendMode` and `SetClip`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct DrawState {
+    blend: ApicaBlendMode,
+    clip: Option<Clip>,
+}
+
+/// One draw call.
+#[derive(Debug, Clone, PartialEq)]
+struct Batch {
+    content: Content,
+    state: DrawState,
+}
+
+/// A pipeline for each blend mode, in the order of `ALL_BLEND_MODES`.
+struct BlendedPipelines(Vec<wgpu::RenderPipeline>);
+
+impl BlendedPipelines {
+    fn new(create: impl Fn(wgpu::BlendState) -> wgpu::RenderPipeline) -> Self {
+        Self(ALL_BLEND_MODES.iter().map(|mode| create(blend_state(*mode))).collect())
+    }
+
+    fn get(&self, mode: ApicaBlendMode) -> &wgpu::RenderPipeline {
+        &self.0[ALL_BLEND_MODES.iter().position(|m| *m == mode).unwrap_or(0)]
+    }
+}
+
+/// The colours drawn are not multiplied by their alpha: the blending does it.
+fn blend_state(mode: ApicaBlendMode) -> wgpu::BlendState {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation};
+    let light = |operation| BlendComponent {
+        src_factor: BlendFactor::SrcAlpha,
+        dst_factor: BlendFactor::One,
+        operation,
+    };
+    match mode {
+        ApicaBlendMode::Alpha => wgpu::BlendState::ALPHA_BLENDING,
+        // The alpha grows like with `Alpha`, so that a light shows on a transparent canvas.
+        ApicaBlendMode::Additive => {
+            wgpu::BlendState { color: light(BlendOperation::Add), ..wgpu::BlendState::ALPHA_BLENDING }
+        }
+        // The alpha does not change: there is nothing to remove from a transparent canvas.
+        ApicaBlendMode::Subtract => wgpu::BlendState {
+            color: light(BlendOperation::ReverseSubtract),
+            alpha: BlendComponent {
+                src_factor: BlendFactor::Zero,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+        },
+    }
+}
+
+/// How logical pixels map to the pixels of a target: `logical * scale + offset`, inside
+/// `size`.
+#[derive(Clone, Copy)]
+struct TargetSpace {
+    scale: (f32, f32),
+    offset: (f32, f32),
+    size: (u32, u32),
+}
+
+impl TargetSpace {
+    /// `clip` as a scissor rectangle (x, y, width, height), `None` when it lets nothing
+    /// through.
+    fn scissor(&self, clip: Option<Clip>) -> Option<[u32; 4]> {
+        let Some(clip) = clip else {
+            return Some([0, 0, self.size.0, self.size.1]);
+        };
+        let edge = |v: f64, scale: f32, offset: f32, size: u32| {
+            (v * f64::from(scale) + f64::from(offset)).round().clamp(0.0, f64::from(size)) as u32
+        };
+        let left = edge(clip.x, self.scale.0, self.offset.0, self.size.0);
+        let right = edge(clip.x + clip.width, self.scale.0, self.offset.0, self.size.0);
+        let top = edge(clip.y, self.scale.1, self.offset.1, self.size.1);
+        let bottom = edge(clip.y + clip.height, self.scale.1, self.offset.1, self.size.1);
+        (left < right && top < bottom).then(|| [left, top, right - left, bottom - top])
+    }
+}
+
+/// Cells of a tilemap row (or column) to draw: those of `count` cells of size `tile`,
+/// the first one starting at `origin`, that may show between 0 and `visible`, all on the
+/// same axis. One more cell is kept on each side, for the vertex shaders that move
+/// sprites a little.
+fn visible_cells(origin: f64, tile: f64, count: u32, (from, to): (f64, f64)) -> std::ops::Range<u32> {
+    if !(tile > 0.0 && tile.is_finite() && origin.is_finite()) {
+        return 0..0;
+    }
+    // Conversions to integers saturate.
+    let first = (((from - origin) / tile).floor() - 1.0) as u32;
+    let end = (((to - origin) / tile).ceil() + 1.0) as u32;
+    first.min(count)..end.min(count)
+}
+
+/// The part `source` (x, y, width, height in pixels) of an `image` drawn in the box
+/// `dest`, cut to the image: its UV rectangle and its box, `None` when nothing is left.
+fn cut_region(
+    [sx, sy, sw, sh]: [f32; 4],
+    [x, y, w, h]: [f32; 4],
+    (image_w, image_h): (f32, f32),
+) -> Option<([f32; 4], [f32; 4])> {
+    let (left, top) = (sx.max(0.0), sy.max(0.0));
+    let (right, bottom) = ((sx + sw).min(image_w), (sy + sh).min(image_h));
+    if !(left < right && top < bottom && [sx, sy, sw, sh, x, y, w, h].iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let (scale_x, scale_y) = (w / sw, h / sh);
+    Some((
+        [left / image_w, top / image_h, (right - left) / image_w, (bottom - top) / image_h],
+        [x + (left - sx) * scale_x, y + (top - sy) * scale_y, (right - left) * scale_x, (bottom - top) * scale_y],
+    ))
 }
 
 /// Growable GPU vertex buffer of instances of `T`.
@@ -103,6 +342,85 @@ struct Pass {
     batches: Vec<Batch>,
 }
 
+/// Copy of the screen made while the frame is drawn, for `RenderCommand::Screenshot`.
+struct ScreenCopy {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl ScreenCopy {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (width, height): (u32, u32)) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot_texture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
+    }
+
+    /// Reads the pixels of `area` (x, y, width, height) back from the GPU, as rows of
+    /// opaque RGB pixels.
+    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, [x, y, width, height]: [u32; 4]) -> Result<Vec<u8>, String> {
+        use wgpu::TextureFormat as F;
+        let swapped = match self.texture.format() {
+            F::Rgba8Unorm | F::Rgba8UnormSrgb => false,
+            F::Bgra8Unorm | F::Bgra8UnormSrgb => true,
+            other => return Err(format!("the screen format {other:?} is not supported")),
+        };
+        let row_bytes = (4 * width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot_buffer"),
+            size: u64::from(row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("screenshot_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        receiver.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let data = buffer.get_mapped_range(..).map_err(|e| e.to_string())?;
+        Ok(rgb_rows(&data, width as usize, row_bytes as usize, swapped))
+    }
+}
+
+/// The RGB pixels of `data`, rows of `width` pixels of 4 bytes padded to `row_bytes`,
+/// red and blue being `swapped` or not.
+fn rgb_rows(data: &[u8], width: usize, row_bytes: usize, swapped: bool) -> Vec<u8> {
+    data.chunks(row_bytes)
+        .flat_map(|row| row[..4 * width].as_chunks::<4>().0)
+        .flat_map(|&[a, b, c, _]| if swapped { [c, b, a] } else { [a, b, c] })
+        .collect()
+}
+
 /// A canvas: a texture drawn on (`RenderCommand::SetTarget`), then drawn like the
 /// one-frame spritesheet of the same id.
 struct GpuCanvas {
@@ -130,9 +448,9 @@ pub struct GpuRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     builtin_module: wgpu::ShaderModule,
     /// Built-in pipeline (`BUILTIN_SHADER_ID`).
-    pipeline: wgpu::RenderPipeline,
+    pipeline: BlendedPipelines,
     /// Pipelines of the shaders loaded by applications.
-    shader_pipelines: HashMap<u64, wgpu::RenderPipeline>,
+    shader_pipelines: HashMap<u64, BlendedPipelines>,
     active_shader: u64,
     start_instant: Instant,
     screen_buffer: wgpu::Buffer,
@@ -141,8 +459,10 @@ pub struct GpuRenderer {
     canvases: HashMap<u64, GpuCanvas>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    params: ParamSnapshots,
+    param_buffer: ParamBuffer,
     instance_buffer: InstanceBuffer,
-    shape_pipeline: wgpu::RenderPipeline,
+    shape_pipeline: BlendedPipelines,
     shape_buffer: InstanceBuffer,
     spritesheets: HashMap<u64, GpuSpritesheet>,
     fonts: HashMap<u64, u64>,
@@ -152,6 +472,8 @@ pub struct GpuRenderer {
     camera: Camera,
     /// Move of the screen set by `RenderCommand::SetShake`, added to the camera.
     shake: (f64, f64),
+    /// Blend mode of the next draws, set by `RenderCommand::SetBlendMode`.
+    blend_mode: ApicaBlendMode,
 }
 
 impl GpuRenderer {
@@ -261,23 +583,27 @@ impl GpuRenderer {
             ..Default::default()
         });
 
+        let param_buffer = ParamBuffer::new(&device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("apica_pipeline_layout"),
             bind_group_layouts: &[
                 Some(&screen_bind_group_layout),
                 Some(&texture_bind_group_layout),
+                Some(&param_buffer.layout),
             ],
             immediate_size: 0,
         });
 
-        let pipeline = create_pipeline(
-            &device,
-            &pipeline_layout,
-            format,
-            &builtin_module,
-            &builtin_module,
-            "apica_2d_pipeline",
-        );
+        let pipeline = BlendedPipelines::new(|blend| {
+            create_pipeline(
+                &device,
+                &pipeline_layout,
+                (format, blend),
+                &builtin_module,
+                &builtin_module,
+                "apica_2d_pipeline",
+            )
+        });
 
         let instance_buffer =
             InstanceBuffer::new::<SpriteInstance>(&device, "sprite_instance_buffer", 1024);
@@ -291,7 +617,9 @@ impl GpuRenderer {
             bind_group_layouts: &[Some(&screen_bind_group_layout)],
             immediate_size: 0,
         });
-        let shape_pipeline = create_shape_pipeline(&device, &shape_layout, format, &shape_module);
+        let shape_pipeline = BlendedPipelines::new(|blend| {
+            create_shape_pipeline(&device, &shape_layout, (format, blend), &shape_module)
+        });
         let shape_buffer = InstanceBuffer::new::<ShapeInstance>(&device, "shape_instance_buffer", 256);
 
         let mut renderer = Self {
@@ -312,6 +640,8 @@ impl GpuRenderer {
             canvases: HashMap::new(),
             texture_bind_group_layout,
             sampler,
+            params: ParamSnapshots::new(),
+            param_buffer,
             instance_buffer,
             shape_pipeline,
             shape_buffer,
@@ -321,6 +651,7 @@ impl GpuRenderer {
             clear_color: rgb_to_color(DEFAULT_CLEAR_COLOR, format.is_srgb()),
             camera: Camera::IDENTITY,
             shake: (0.0, 0.0),
+            blend_mode: ApicaBlendMode::default(),
         };
 
         let font_rgba = generate_builtin_font_rgba();
@@ -386,14 +717,16 @@ impl GpuRenderer {
         };
         let vertex_module = vertex_source.map(|src| compile("apica_app_vertex_shader", src));
         let fragment_module = fragment_source.map(|src| compile("apica_app_fragment_shader", src));
-        let pipeline = create_pipeline(
-            &self.device,
-            &self.pipeline_layout,
-            self.format,
-            vertex_module.as_ref().unwrap_or(&self.builtin_module),
-            fragment_module.as_ref().unwrap_or(&self.builtin_module),
-            "apica_app_pipeline",
-        );
+        let pipeline = BlendedPipelines::new(|blend| {
+            create_pipeline(
+                &self.device,
+                &self.pipeline_layout,
+                (self.format, blend),
+                vertex_module.as_ref().unwrap_or(&self.builtin_module),
+                fragment_module.as_ref().unwrap_or(&self.builtin_module),
+                "apica_app_pipeline",
+            )
+        });
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(err.to_string());
         }
@@ -401,8 +734,8 @@ impl GpuRenderer {
         Ok(())
     }
 
-    fn pipeline_for(&self, shader: u64) -> &wgpu::RenderPipeline {
-        self.shader_pipelines.get(&shader).unwrap_or(&self.pipeline)
+    fn pipeline_for(&self, shader: u64, blend: ApicaBlendMode) -> &wgpu::RenderPipeline {
+        self.shader_pipelines.get(&shader).unwrap_or(&self.pipeline).get(blend)
     }
 
     fn upload_rgba_sheet(
@@ -557,7 +890,7 @@ impl GpuRenderer {
     }
 
     /// Applies `commands` and draws the frame. Returns the errors to report to the
-    /// current application (shaders that failed to compile).
+    /// current application (shaders that failed to compile, screenshots not saved).
     pub fn render(&mut self, commands: &[RenderCommand]) -> Vec<String> {
         let mut errors = Vec::new();
         let mut instances = Vec::new();
@@ -568,7 +901,10 @@ impl GpuRenderer {
         // Every frame starts on the screen.
         let mut target: Option<u64> = None;
         let mut clear: Option<wgpu::Color> = None;
+        let mut clip: Option<Clip> = None;
         let srgb = self.format.is_srgb();
+        let mut screenshots: Vec<&PathBuf> = Vec::new();
+        self.params.begin_frame();
 
         for cmd in commands {
             match cmd {
@@ -628,7 +964,69 @@ impl GpuRenderer {
                         fade: tint_fade(tint),
                     });
 
-                    push_sprite(&mut batches, self.active_shader, spritesheet, idx);
+                    let state = DrawState { blend: self.blend_mode, clip };
+                    let shader = (self.active_shader, self.params.index_for(self.active_shader));
+                    push_sprite(&mut batches, state, shader, spritesheet, idx);
+                }
+                RenderCommand::DrawTilemap { spritesheet, tiles, columns, x, y, tile_width, tile_height } => {
+                    if target == Some(*spritesheet) {
+                        continue;
+                    }
+                    let Some(sheet) = self.spritesheets.get(spritesheet) else {
+                        continue;
+                    };
+                    let view = self.view_for(target);
+                    let (left, top) = view.to_screen(f64::from(*x), f64::from(*y));
+                    let tile_w = f64::from(*tile_width) * view.zoom;
+                    let tile_h = f64::from(*tile_height) * view.zoom;
+                    let (visible_x, visible_y) = self.visible_area(target);
+                    let rows = (tiles.len() / (*columns).max(1) as usize) as u32;
+                    let (uv_w, uv_h) = (1.0 / sheet.columns as f32, 1.0 / sheet.rows as f32);
+                    let frames = sheet.columns.saturating_mul(sheet.rows);
+                    let state = DrawState { blend: self.blend_mode, clip };
+                    let shader = (self.active_shader, self.params.index_for(self.active_shader));
+                    for row in visible_cells(top, tile_h, rows, visible_y) {
+                        for column in visible_cells(left, tile_w, *columns, visible_x) {
+                            let tile = tiles[row as usize * *columns as usize + column as usize];
+                            let Ok(frame) = u64::try_from(tile) else {
+                                continue;
+                            };
+                            if frame >= frames {
+                                continue;
+                            }
+                            // Both edges of a cell are computed like those of its
+                            // neighbours, so that no gap shows between them.
+                            let edge = |origin: f64, size: f64, i: u32| (origin + size * f64::from(i)) as f32;
+                            let (x0, x1) = (edge(left, tile_w, column), edge(left, tile_w, column + 1));
+                            let (y0, y1) = (edge(top, tile_h, row), edge(top, tile_h, row + 1));
+                            let u = (frame % sheet.columns) as f32 * uv_w;
+                            let v = (frame / sheet.columns) as f32 * uv_h;
+                            let idx = instances.len() as u32;
+                            instances.push(SpriteInstance::plain([x0, y0, x1 - x0, y1 - y0], [u, v, uv_w, uv_h]));
+                            push_sprite(&mut batches, state, shader, *spritesheet, idx);
+                        }
+                    }
+                }
+                &RenderCommand::DrawSpriteRegion { spritesheet, source, x, y, size } => {
+                    if target == Some(spritesheet) {
+                        continue;
+                    }
+                    let Some(sheet) = self.spritesheets.get(&spritesheet) else {
+                        continue;
+                    };
+                    let image = (sheet.frame_width * sheet.columns as f32, sheet.frame_height * sheet.rows as f32);
+                    let Some((uv_rect, [x, y, width, height])) = cut_region(source, [x, y, size.0, size.1], image)
+                    else {
+                        continue;
+                    };
+                    let view = self.view_for(target);
+                    let (sx, sy) = view.to_screen(f64::from(x), f64::from(y));
+                    let zoom = view.zoom as f32;
+                    let idx = instances.len() as u32;
+                    instances.push(SpriteInstance::plain([sx as f32, sy as f32, width * zoom, height * zoom], uv_rect));
+                    let state = DrawState { blend: self.blend_mode, clip };
+                    let shader = (self.active_shader, self.params.index_for(self.active_shader));
+                    push_sprite(&mut batches, state, shader, spritesheet, idx);
                 }
                 RenderCommand::LoadFont { id, full_path } => {
                     let custom_sheet_id = 0x8000_0000_0000_0000 | *id;
@@ -673,7 +1071,9 @@ impl GpuRenderer {
                     let line_height = glyph_size * text::LINE_SPACING as f32;
                     let (start_x, start_y) = view.to_screen(f64::from(*x), f64::from(*y));
                     let fade = tint_fade(*color);
+                    let state = DrawState { blend: self.blend_mode, clip };
                     let start_x = start_x as f32;
+                    let shader = (self.active_shader, self.params.index_for(self.active_shader));
 
                     let mut cursor_x = start_x;
                     let mut cursor_y = start_y as f32;
@@ -695,7 +1095,7 @@ impl GpuRenderer {
                                 )
                             });
 
-                            push_sprite(&mut batches, self.active_shader, sheet_id, idx);
+                            push_sprite(&mut batches, state, shader, sheet_id, idx);
                         }
                         cursor_x += glyph_size;
                     }
@@ -717,12 +1117,31 @@ impl GpuRenderer {
                 }
                 RenderCommand::UnloadShader { id } => {
                     self.shader_pipelines.remove(id);
+                    self.params.forget(*id);
+                }
+                &RenderCommand::SetShaderFloat { shader, index, value } => {
+                    if let Some(float) = self.params.change(shader).floats.get_mut(index) {
+                        *float = value;
+                    }
+                }
+                &RenderCommand::SetShaderColor { shader, index, color } => {
+                    if let Some(slot) = self.params.change(shader).colors.get_mut(index) {
+                        *slot = linear_color(color);
+                    }
                 }
                 &RenderCommand::UseShader { shader } => {
                     self.active_shader = shader;
                 }
                 &RenderCommand::SetCamera(camera) => {
                     self.camera = camera;
+                }
+                &RenderCommand::SetBlendMode(mode) => {
+                    self.blend_mode = mode;
+                }
+                &RenderCommand::SetClip(next) => {
+                    // A clip of the screen shakes with what it holds.
+                    let (dx, dy) = if target.is_some() { (0.0, 0.0) } else { self.shake };
+                    clip = next.map(|c| Clip { x: c.x + dx, y: c.y + dy, ..c });
                 }
                 &RenderCommand::SetShake { x, y } => {
                     self.shake = (f64::from(x), f64::from(y));
@@ -731,7 +1150,7 @@ impl GpuRenderer {
                     if let Some(instance) = shape_instance(&shape.through(&self.view_for(target)), srgb) {
                         let idx = shapes.len() as u32;
                         shapes.push(instance);
-                        push_shape(&mut batches, idx);
+                        push_shape(&mut batches, DrawState { blend: self.blend_mode, clip }, idx);
                     }
                 }
                 &RenderCommand::CreateCanvas { id, width, height } => {
@@ -746,6 +1165,8 @@ impl GpuRenderer {
                         passes.push(Pass { target, clear: clear.take(), batches: std::mem::take(&mut batches) });
                         target = next;
                     }
+                    // The host gives the clip of the screen again after a canvas.
+                    clip = None;
                 }
                 &RenderCommand::ClearCanvas { id, color } => {
                     // What was drawn before is drawn first, then the canvas is cleared.
@@ -756,13 +1177,16 @@ impl GpuRenderer {
                         passes.push(Pass { target: Some(id), clear: Some(rgba_to_color(color, srgb)), batches: Vec::new() });
                     }
                 }
+                RenderCommand::Screenshot { full_path } => screenshots.push(full_path),
             }
         }
         passes.push(Pass { target, clear, batches });
 
         self.instance_buffer.upload(&self.device, &self.queue, &instances);
         self.shape_buffer.upload(&self.device, &self.queue, &shapes);
+        self.param_buffer.upload(&self.device, &self.queue, &self.params.used);
 
+        let screenshot_error = |reason: &str| format!("Failed to save a screenshot: {reason}");
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -771,9 +1195,13 @@ impl GpuRenderer {
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
+                errors.extend(screenshots.iter().map(|_| screenshot_error("the window is not ready")));
                 return errors;
             }
-            _ => return errors,
+            _ => {
+                errors.extend(screenshots.iter().map(|_| screenshot_error("the window is not visible")));
+                return errors;
+            }
         };
         // Keeps `screen.time` up to date for application shaders.
         self.update_screen_uniform();
@@ -793,14 +1221,21 @@ impl GpuRenderer {
                 label: Some("apica_render_encoder"),
             });
 
+        // The texture may not have the size of the configuration while the window resizes.
+        let screen_size = (output.texture.width(), output.texture.height());
+        let (sx, sy, ox, oy) =
+            HeadlessHost::compute_logical_viewport((self.config.width, self.config.height), self.logical_size);
+        let screen_space = TargetSpace { scale: (sx, sy), offset: (ox, oy), size: screen_size };
+        // The texture of the window cannot be read: what goes to it is drawn on a copy too.
+        let copy = (!screenshots.is_empty()).then(|| ScreenCopy::new(&self.device, self.format, screen_size));
         let mut screen_cleared = false;
         for pass in &passes {
-            let (view, screen_group, load) = match pass.target {
+            let (views, screen_group, load, space) = match pass.target {
                 None => {
                     // The first pass on the screen clears it.
                     let load = if screen_cleared { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(self.clear_color) };
                     screen_cleared = true;
-                    (&screen_view, &self.screen_bind_group, load)
+                    ([Some(&screen_view), copy.as_ref().map(|c| &c.view)], &self.screen_bind_group, load, screen_space)
                 }
                 Some(id) => {
                     let Some(canvas) = self.canvases.get(&id) else {
@@ -809,59 +1244,119 @@ impl GpuRenderer {
                     if pass.batches.is_empty() && pass.clear.is_none() {
                         continue;
                     }
-                    (&canvas.view, &canvas.bind_group, pass.clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear))
+                    let load = pass.clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear);
+                    let space = TargetSpace { scale: (1.0, 1.0), offset: (0.0, 0.0), size: canvas.size };
+                    ([Some(&canvas.view), None], &canvas.bind_group, load, space)
                 }
             };
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("apica_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.draw_batches(&mut rpass, screen_group, &pass.batches);
+            for view in views.into_iter().flatten() {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("apica_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.draw_batches(&mut rpass, screen_group, space, &pass.batches);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         drop(screen_view);
         self.queue.present(output);
+        if let Some(copy) = copy {
+            // Without the bars around the logical area.
+            let (width, height) = self.drawn_size();
+            let whole = Clip { x: 0.0, y: 0.0, width, height };
+            for path in screenshots {
+                if let Err(reason) = self.save_screenshot(&copy, screen_space.scissor(Some(whole)), path) {
+                    errors.push(screenshot_error(&reason));
+                }
+            }
+        }
         errors
     }
 
-    /// Draws `batches` in `rpass`, `screen_group` giving the size of its target.
-    fn draw_batches(&self, rpass: &mut wgpu::RenderPass<'_>, screen_group: &wgpu::BindGroup, batches: &[Batch]) {
+    /// Size of the logical area: the window's when the application declares none.
+    fn drawn_size(&self) -> (f64, f64) {
+        let side = |logical: u32, window: u32| f64::from(if logical == 0 { window } else { logical });
+        (side(self.logical_size.0, self.config.width), side(self.logical_size.1, self.config.height))
+    }
+
+    /// Ranges of logical x and y that show on `target`: those of the screen include the
+    /// bars around the logical area.
+    fn visible_area(&self, target: Option<u64>) -> ((f64, f64), (f64, f64)) {
+        if let Some(canvas) = target.and_then(|id| self.canvases.get(&id)) {
+            return ((0.0, f64::from(canvas.size.0)), (0.0, f64::from(canvas.size.1)));
+        }
+        let window = (self.config.width, self.config.height);
+        let (sx, sy, ox, oy) = HeadlessHost::compute_logical_viewport(window, self.logical_size);
+        let range = |scale: f32, offset: f32, size: u32| {
+            let (scale, offset) = (f64::from(scale), f64::from(offset));
+            (-offset / scale, (f64::from(size) - offset) / scale)
+        };
+        (range(sx, ox, window.0), range(sy, oy, window.1))
+    }
+
+    /// Writes the pixels `area` of `copy` as the PNG file `path`.
+    fn save_screenshot(&self, copy: &ScreenCopy, area: Option<[u32; 4]>, path: &Path) -> Result<(), String> {
+        let area = area.ok_or("the window is too small")?;
+        let pixels = copy.read(&self.device, &self.queue, area)?;
+        image::save_buffer_with_format(path, &pixels, area[2], area[3], image::ColorType::Rgb8, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Draws `batches` in `rpass`, `screen_group` and `space` giving the size of its
+    /// target.
+    fn draw_batches(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        screen_group: &wgpu::BindGroup,
+        space: TargetSpace,
+        batches: &[Batch],
+    ) {
         if batches.is_empty() {
             return;
         }
         rpass.set_bind_group(0, screen_group, &[]);
-        // `None`: the shape pipeline is bound.
-        let mut bound_shader = Some(u64::MAX);
-        for batch in batches {
-            match batch {
-                Batch::Sprites { shader, sheet, range } => {
+        // The bound pipeline: its shader (`None` for the shape pipeline) and blend mode.
+        let mut bound: Option<(Option<u64>, ApicaBlendMode)> = None;
+        // A pass starts without a scissor rectangle.
+        let mut scissor = space.scissor(None);
+        for Batch { content, state: DrawState { blend, clip } } in batches {
+            let Some(rect) = space.scissor(*clip) else {
+                continue;
+            };
+            if scissor != Some(rect) {
+                rpass.set_scissor_rect(rect[0], rect[1], rect[2], rect[3]);
+                scissor = Some(rect);
+            }
+            match content {
+                Content::Sprites { shader, params, sheet, range } => {
                     let Some(sheet) = self.spritesheets.get(sheet) else {
                         continue;
                     };
-                    if bound_shader != Some(*shader) {
+                    if bound != Some((Some(*shader), *blend)) {
                         // An unknown (unloaded or failed) shader draws with the built-in one.
-                        rpass.set_pipeline(self.pipeline_for(*shader));
+                        rpass.set_pipeline(self.pipeline_for(*shader, *blend));
                         rpass.set_vertex_buffer(0, self.instance_buffer.buffer.slice(..));
-                        bound_shader = Some(*shader);
+                        bound = Some((Some(*shader), *blend));
                     }
                     rpass.set_bind_group(1, &sheet.bind_group, &[]);
+                    rpass.set_bind_group(2, &self.param_buffer.bind_group, &[params * self.param_buffer.stride]);
                     rpass.draw(0..4, range.clone());
                 }
-                Batch::Shapes(range) => {
-                    if bound_shader.is_some() {
-                        rpass.set_pipeline(&self.shape_pipeline);
+                Content::Shapes(range) => {
+                    if bound != Some((None, *blend)) {
+                        rpass.set_pipeline(self.shape_pipeline.get(*blend));
                         rpass.set_vertex_buffer(0, self.shape_buffer.buffer.slice(..));
-                        bound_shader = None;
+                        bound = Some((None, *blend));
                     }
                     rpass.draw(0..4, range.clone());
                 }
@@ -876,31 +1371,38 @@ fn prelude_line_count() -> usize {
 }
 
 /// Adds sprite instance `idx` to the last draw call when it draws sprites with the
-/// same shader and spritesheet, or starts a new one.
-fn push_sprite(batches: &mut Vec<Batch>, shader: u64, sheet: u64, idx: u32) {
-    if let Some(Batch::Sprites { shader: last_shader, sheet: last_sheet, range }) = batches.last_mut()
-        && *last_shader == shader && *last_sheet == sheet && range.end == idx {
-            range.end += 1;
-            return;
-        }
-    batches.push(Batch::Sprites { shader, sheet, range: idx..idx + 1 });
+/// same shader (with its parameters), spritesheet and state, or starts a new one.
+fn push_sprite(batches: &mut Vec<Batch>, state: DrawState, (shader, params): (u64, u32), sheet: u64, idx: u32) {
+    if let Some(Batch {
+        content: Content::Sprites { shader: last_shader, params: last_params, sheet: last_sheet, range },
+        state: last_state,
+    }) = batches.last_mut()
+        && *last_state == state
+        && (*last_shader, *last_params) == (shader, params)
+        && *last_sheet == sheet
+        && range.end == idx
+    {
+        range.end += 1;
+        return;
+    }
+    batches.push(Batch { content: Content::Sprites { shader, params, sheet, range: idx..idx + 1 }, state });
 }
 
-/// Adds shape instance `idx` to the last draw call when it draws shapes, or starts a
-/// new one.
-fn push_shape(batches: &mut Vec<Batch>, idx: u32) {
-    if let Some(Batch::Shapes(range)) = batches.last_mut()
-        && range.end == idx {
+/// Adds shape instance `idx` to the last draw call when it draws shapes with the same
+/// state, or starts a new one.
+fn push_shape(batches: &mut Vec<Batch>, state: DrawState, idx: u32) {
+    if let Some(Batch { content: Content::Shapes(range), state: last_state }) = batches.last_mut()
+        && *last_state == state && range.end == idx {
             range.end += 1;
             return;
         }
-    batches.push(Batch::Shapes(idx..idx + 1));
+    batches.push(Batch { content: Content::Shapes(idx..idx + 1), state });
 }
 
 /// Instance of `shape`, `None` when it covers nothing (empty or not finite).
 /// `srgb_surface`: the surface expects linear colours, which `color` is converted to.
 fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
-    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b, a), points, radius, inner_edges } = *shape;
+    let Shape { kind, x, y, width, height, angle, outline, color: (r, g, b, a), points, radius, inner_edges, gradient } = *shape;
     let values = [x, y, width, height, angle, outline.unwrap_or(0.0), radius];
     if values.iter().any(|v| !v.is_finite())
         || points.iter().flatten().any(|v| !v.is_finite())
@@ -908,12 +1410,14 @@ fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
         || height <= 0.0
         || outline == Some(0.0)
         || radius < 0.0
-        || a == 0
+        || (a == 0 && gradient.is_none_or(|g| g.to.3 == 0))
         || shape.is_flat()
     {
         return None;
     }
-    let channel = |c| surface_channel(c, srgb_surface);
+    // The two colours of a gradient are mixed as the application wrote them, then
+    // converted by the shader.
+    let channel = |c| surface_channel(c, srgb_surface && gradient.is_none());
     let kind = match kind {
         ShapeKind::Rectangle => 0.0,
         ShapeKind::Ellipse => 1.0,
@@ -921,27 +1425,45 @@ fn shape_instance(shape: &Shape, srgb_surface: bool) -> Option<ShapeInstance> {
         ShapeKind::Arc => 3.0,
     };
     let [p0, p1, p2] = points;
+    let rect = [x, y, width, height];
+    let color = [channel(r), channel(g), channel(b), f32::from(a) / 255.0];
+    let params = [kind, f32::from(u8::from(outline.is_some())), outline.unwrap_or(0.0), angle];
+    if let Some(Gradient { to: (r, g, b, a), vertical }) = gradient {
+        let axis = if vertical { [0.0, 1.0] } else { [1.0, 0.0] };
+        return Some(ShapeInstance {
+            rect,
+            color,
+            params,
+            corners_ab: [channel(r), channel(g), channel(b), f32::from(a) / 255.0],
+            corner_c: [axis[0], axis[1], 0.0, f32::from(u8::from(srgb_surface))],
+        });
+    }
     Some(ShapeInstance {
-        rect: [x, y, width, height],
-        color: [channel(r), channel(g), channel(b), f32::from(a) / 255.0],
-        params: [kind, f32::from(u8::from(outline.is_some())), outline.unwrap_or(0.0), angle],
+        rect,
+        color,
+        params,
         corners_ab: [p0[0], p0[1], p1[0], p1[1]],
         // A rectangle's corners are rounded by at most half its smaller side.
         corner_c: [p2[0], p2[1], radius.min(width.min(height) / 2.0), f32::from(inner_edges)],
     })
 }
 
+/// A colour given to a shader: linear, like the colours it samples.
+fn linear_color((r, g, b, a): Rgba) -> [f32; 4] {
+    let linear = |c| surface_channel(c, true);
+    [linear(r), linear(g), linear(b), f32::from(a) / 255.0]
+}
+
 /// `SpriteInstance::fade` of a tint: the frame is sampled as linear colours, so the
 /// tint (sRGB, as the application wrote it) is made linear too.
-fn tint_fade((r, g, b, a): Rgba) -> [f32; 4] {
-    let linear = |c| surface_channel(c, true);
-    [1.0 - linear(r), 1.0 - linear(g), 1.0 - linear(b), 1.0 - f32::from(a) / 255.0]
+fn tint_fade(tint: Rgba) -> [f32; 4] {
+    linear_color(tint).map(|c| 1.0 - c)
 }
 
 fn create_shape_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    (format, blend): (wgpu::TextureFormat, wgpu::BlendState),
     module: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
     let attribute = |location: u32| wgpu::VertexAttribute {
@@ -967,7 +1489,7 @@ fn create_shape_pipeline(
             entry_point: Some("fs_shape"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -986,7 +1508,7 @@ fn create_shape_pipeline(
 fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    (format, blend): (wgpu::TextureFormat, wgpu::BlendState),
     vertex_module: &wgpu::ShaderModule,
     fragment_module: &wgpu::ShaderModule,
     label: &str,
@@ -1030,7 +1552,7 @@ fn create_pipeline(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1091,6 +1613,90 @@ mod tests {
     fn builtin_shaders_are_valid() {
         validate(BUILTIN_SHADER);
         validate(SHAPE_SHADER);
+        // An application shader reading its parameters.
+        validate(
+            "@fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+                return mix(textureSample(t_diffuse, s_diffuse, in.uv), shader_color(1), shader_float(0));
+            }",
+        );
+    }
+
+    #[test]
+    fn shader_parameters() {
+        // The layout of `ShaderParams` in the prelude: four then eight `vec4<f32>`.
+        assert_eq!(std::mem::size_of::<ShaderParams>(), (4 + 8) * 16);
+        let mut params = ParamSnapshots::new();
+        assert_eq!(params.index_for(7), 0, "zeros until a parameter is given");
+        params.change(7).floats[2] = 1.5;
+        assert_eq!((params.index_for(7), params.index_for(7), params.index_for(8)), (1, 1, 0));
+        params.change(7).colors[0] = [1.0; 4];
+        assert_eq!(params.index_for(7), 2, "the draws before the change keep the old values");
+        assert_eq!(params.used[1].colors[0], [0.0; 4]);
+        assert_eq!((params.used[2].floats[2], params.used[2].colors[0]), (1.5, [1.0; 4]));
+        // The values stay from one frame to the next, until the shader is unloaded.
+        params.begin_frame();
+        assert_eq!(params.index_for(7), 1);
+        assert_eq!(params.used[1].floats[2], 1.5);
+        params.forget(7);
+        assert_eq!(params.index_for(7), 0);
+    }
+
+    #[test]
+    fn tilemap_cells_on_the_screen() {
+        // 100 cells of 16 pixels on a screen of 320.
+        let cells = |origin| visible_cells(origin, 16.0, 100, (0.0, 320.0));
+        assert_eq!(cells(0.0), 0..21, "the visible cells and one more");
+        assert_eq!(cells(-160.0), 9..31);
+        assert_eq!(cells(-8.0), 0..22);
+        assert_eq!(cells(5000.0), 0..0);
+        assert_eq!(cells(-5000.0).len(), 0);
+        assert_eq!(visible_cells(0.0, 16.0, 5, (-40.0, 360.0)), 0..5);
+        // Sizes that draw nothing.
+        for tile in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(visible_cells(0.0, tile, 5, (0.0, 320.0)), 0..0);
+        }
+        assert_eq!(visible_cells(f64::NAN, 16.0, 5, (0.0, 320.0)), 0..0);
+    }
+
+    #[test]
+    fn regions_of_an_image() {
+        let image = (64.0, 32.0);
+        let cut = |source, dest| cut_region(source, dest, image);
+        assert_eq!(
+            cut([16.0, 8.0, 32.0, 16.0], [10.0, 20.0, 64.0, 32.0]),
+            Some(([0.25, 0.25, 0.5, 0.5], [10.0, 20.0, 64.0, 32.0]))
+        );
+        // What sticks out of the image is not drawn, the rest stays in place.
+        assert_eq!(
+            cut([-16.0, 0.0, 32.0, 32.0], [0.0, 0.0, 64.0, 32.0]),
+            Some(([0.0, 0.0, 0.25, 1.0], [32.0, 0.0, 32.0, 32.0]))
+        );
+        assert_eq!(cut([48.0, 0.0, 32.0, 32.0], [0.0, 0.0, 32.0, 32.0]), Some(([0.75, 0.0, 0.25, 1.0], [0.0, 0.0, 16.0, 32.0])));
+        for source in [[64.0, 0.0, 8.0, 8.0], [0.0, 0.0, 0.0, 8.0], [-8.0, 0.0, 8.0, 8.0], [f32::NAN, 0.0, f32::NAN, 8.0]] {
+            assert_eq!(cut(source, [0.0, 0.0, 8.0, 8.0]), None, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn gradient_instances() {
+        let shade = |from, to, vertical| Shape::shaded(1.0, 2.0, 30.0, 40.0, from, Gradient { to, vertical });
+        let (red, clear) = ((255, 0, 0, 255), (0, 128, 255, 0));
+        let down = shape_instance(&shade(red, clear, true), true).unwrap();
+        assert_eq!(down.color, [1.0, 0.0, 0.0, 1.0]);
+        // Kept in sRGB, the shader converts the mix.
+        assert_eq!(down.corners_ab, [0.0, 128.0 / 255.0, 1.0, 0.0]);
+        assert_eq!(down.corner_c, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(shape_instance(&shade(red, clear, false), false).unwrap().corner_c, [1.0, 0.0, 0.0, 0.0]);
+        assert!(shape_instance(&shade(clear, red, true), false).is_some(), "from nothing to a colour");
+        assert!(shape_instance(&shade(clear, clear, true), false).is_none());
+    }
+
+    #[test]
+    fn screenshot_pixels() {
+        // Two rows of one pixel, padded to 8 bytes.
+        let data = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0];
+        assert_eq!(rgb_rows(&data, 1, 8, false), [1, 2, 3, 5, 6, 7]);
+        assert_eq!(rgb_rows(&data, 1, 8, true), [3, 2, 1, 7, 6, 5]);
     }
 
     #[test]
@@ -1175,6 +1781,49 @@ mod tests {
         // The camera scales the corners too.
         let camera = Camera { zoom: 2.0, offset: (0.0, 0.0) };
         assert_eq!(Shape::rounded(0.0, 0.0, 40.0, 20.0, 6.0, white).through(&camera).radius, 12.0);
+    }
+
+    #[test]
+    fn clips_as_scissors() {
+        // A 320x180 application in a 1000x360 window: twice as big, centred.
+        let space = TargetSpace { scale: (2.0, 2.0), offset: (180.0, 0.0), size: (1000, 360) };
+        let clip = |x, y, width, height| Some(Clip { x, y, width, height });
+        assert_eq!(space.scissor(None), Some([0, 0, 1000, 360]));
+        assert_eq!(space.scissor(clip(10.0, 20.0, 30.0, 40.0)), Some([200, 40, 60, 80]));
+        // Cut to the target; nothing is left of an empty clip or one out of it.
+        assert_eq!(space.scissor(clip(-500.0, 170.0, 5000.0, 50.0)), Some([0, 340, 1000, 20]));
+        assert_eq!(space.scissor(clip(0.0, 0.0, 0.0, 10.0)), None);
+        assert_eq!(space.scissor(clip(0.0, 400.0, 10.0, 10.0)), None);
+        assert_eq!(space.scissor(clip(f64::NAN, 0.0, 10.0, 10.0)), None);
+        assert_eq!(space.scissor(clip(f64::NEG_INFINITY, 0.0, f64::INFINITY, 10.0)), None);
+    }
+
+    #[test]
+    fn draw_calls_share_their_state() {
+        let plain = DrawState::default();
+        let glow = DrawState { blend: ApicaBlendMode::Additive, ..plain };
+        let mut batches = Vec::new();
+        push_shape(&mut batches, plain, 0);
+        push_shape(&mut batches, plain, 1);
+        push_shape(&mut batches, glow, 2);
+        push_sprite(&mut batches, glow, (0, 0), 1, 0);
+        push_sprite(&mut batches, glow, (0, 0), 1, 1);
+        push_sprite(&mut batches, plain, (0, 0), 1, 2);
+        // The same shader with other parameters.
+        push_sprite(&mut batches, plain, (4, 1), 1, 3);
+        push_sprite(&mut batches, plain, (4, 2), 1, 4);
+        let contents: Vec<_> = batches.iter().map(|b| (b.content.clone(), b.state.blend)).collect();
+        assert_eq!(
+            contents,
+            [
+                (Content::Shapes(0..2), ApicaBlendMode::Alpha),
+                (Content::Shapes(2..3), ApicaBlendMode::Additive),
+                (Content::Sprites { shader: 0, params: 0, sheet: 1, range: 0..2 }, ApicaBlendMode::Additive),
+                (Content::Sprites { shader: 0, params: 0, sheet: 1, range: 2..3 }, ApicaBlendMode::Alpha),
+                (Content::Sprites { shader: 4, params: 1, sheet: 1, range: 3..4 }, ApicaBlendMode::Alpha),
+                (Content::Sprites { shader: 4, params: 2, sheet: 1, range: 4..5 }, ApicaBlendMode::Alpha),
+            ]
+        );
     }
 
     #[test]

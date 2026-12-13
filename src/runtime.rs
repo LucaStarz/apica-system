@@ -6,6 +6,7 @@ use crate::host::{HeadlessHost, Host, LogLevel, is_valid_app_name};
 use crate::vm::builtins::{DEFAULT_MENU_APP, VmRights, clamp_dimension};
 use crate::vm::machine::VirtualMachine;
 use crate::vm::reader::VmError;
+use crate::vm::discovery::read_specs;
 use apica_common::bytecodes::EntrypointBytecode;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,11 @@ pub struct SystemRuntime {
     pub current_app: Option<ActiveApp>,
     pub host: HeadlessHost,
     pub abort_flag: Arc<AtomicBool>,
+}
+
+/// The `version` spec of a bytecode, empty when it cannot be read.
+pub fn version_of(bytecode: &[u8]) -> String {
+    read_specs(bytecode).map(|specs| specs.version).unwrap_or_default()
 }
 
 /// Current UTC date as `YYYY-MM-DD`.
@@ -139,6 +145,7 @@ impl SystemRuntime {
         self.host.release_app_resources();
 
         if let Some(mut parent) = self.paused_stack.pop() {
+            self.sync_paused_apps();
             let log_file = if parent.vm.specs.logger_enabled {
                 Some(self.logs_dir.join(format!("{}.log", parent.name)))
             } else {
@@ -161,6 +168,11 @@ impl SystemRuntime {
         } else {
             self.current_app = None;
         }
+    }
+
+    /// Tells the host which applications wait under the current one.
+    fn sync_paused_apps(&mut self) {
+        self.host.paused_apps = self.paused_stack.iter().map(|app| app.name.clone()).collect();
     }
 
     pub fn step_frame(&mut self) -> Result<bool, RuntimeError> {
@@ -204,6 +216,7 @@ impl SystemRuntime {
             if let Some(mut current) = self.current_app.take() {
                 current.host_state = self.host.take_app_state();
                 self.paused_stack.push(current);
+                self.sync_paused_apps();
             }
             self.launch_app(&next_app);
             return Ok(true);
@@ -263,6 +276,9 @@ impl SystemRuntime {
 
         let rights = VmRights::for_app_name(app_name);
         self.host.reset_for_app_switch(app_dir.clone(), None);
+        // Known before the globals are initialized, which may read them.
+        self.host.app_name = app_name.to_string();
+        self.host.app_version = version_of(&bytecode);
 
         let mut vm =
             match VirtualMachine::load(bytecode, rights, &mut self.host, self.abort_flag.clone()) {
