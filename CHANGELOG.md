@@ -37,6 +37,7 @@ Requires `apica-common` 0.12.0.
 ### Fixed
 
 - A `null` variable that was assigned a constant could not be assigned again.
+- `numbers as list<float!>!` converts the numbers of the collection (in `apica-common`).
 
 ## [0.11.0]
 
