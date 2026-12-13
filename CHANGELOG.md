@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0]
+
+Requires `apica-common` 0.13.0.
+
+### Added
+
+- `After`, `Every`, `CancelTimer` and `IsTimerActive`: functions called later, or regularly.
+- `Tween`: a number that goes to a value by itself, with an `APICA::Easing`.
+- `ParticleConfig`, `EmitParticles`, `DrawParticles`, `ClearParticles` and `GetParticleCount`.
+- `FindPath`: the shortest way between two cells of a map.
+- `BindAction`, `IsActionPressed`, `IsActionJustPressed`, `IsActionReleased` and
+  `IsActionJustReleased`: named actions, whatever the key or the gamepad button.
+- List methods `reduce`, `zip`, `groupBy` and `distinct`.
+- The instructions of the bytecode version 5: the table of the texts, and the instructions that
+  do the work of several others. The applications compiled for the previous versions still run.
+
+### Changed
+
+- Texts are shared rather than copied, and the operations on numbers are faster.
+- The error messages name the builtin methods in camelCase, like `apic` 0.13.0 (`toUpper`,
+  `isEmpty`, `removeAt`…). The applications already compiled still run.
+
 ## [0.12.0]
 
 Requires `apica-common` 0.12.0.
@@ -409,7 +431,8 @@ on the same thread as the window instead of talking to it through channels.
 - The `bitflags`, `chrono`, `serde`, `serde_json` and `glyphon` dependencies.
 - The previous `ci-cd.yml` workflow (replaced by `release.yml`).
 
-[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/LucaStarz/apica-system/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.13.0
 [0.12.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.12.0
 [0.11.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.11.0
 [0.10.0]: https://github.com/LucaStarz/apica-system/releases/tag/v0.10.0

@@ -1,6 +1,8 @@
 //! Collisions of segments and polygons (`APICA::CheckLinesCollision`…) and moves stopped
 //! by rectangles (`APICA::MoveRect`).
 
+use std::collections::VecDeque;
+
 type Point = (f64, f64);
 
 /// Whether two segments share a point, their ends included.
@@ -123,6 +125,50 @@ impl TileGrid {
     }
 }
 
+/// Shortest path between two cells of a map of `columns` columns, from cell to cell of the same
+/// row or column, outside those that `is_solid`: the index of every cell, both ends included.
+/// `None` when there is none.
+pub fn find_path(
+    columns: usize,
+    cells: usize,
+    (start, end): (usize, usize),
+    is_solid: impl Fn(usize) -> bool,
+) -> Option<Vec<usize>> {
+    if is_solid(end) {
+        return None;
+    }
+    // The cell after each one on the way to the end: the search goes backwards.
+    let mut next: Vec<Option<usize>> = vec![None; cells];
+    next[end] = Some(end);
+    let mut waiting = VecDeque::from([end]);
+    while let Some(cell) = waiting.pop_front() {
+        if cell == start {
+            let mut path = vec![start];
+            let mut at = start;
+            while at != end {
+                at = next[at]?;
+                path.push(at);
+            }
+            return Some(path);
+        }
+        let column = cell % columns;
+        let around = [
+            (column + 1 < columns).then(|| cell + 1),
+            column.checked_sub(1).map(|_| cell - 1),
+            Some(cell + columns),
+            cell.checked_sub(columns),
+        ];
+        for neighbour in around.into_iter().flatten().filter(|&neighbour| neighbour < cells) {
+            // What moves may already be against a wall, or inside.
+            if next[neighbour].is_none() && (neighbour == start || !is_solid(neighbour)) {
+                next[neighbour] = Some(cell);
+                waiting.push_back(neighbour);
+            }
+        }
+    }
+    None
+}
+
 /// Whether two ranges (start and length) share more than a contact.
 fn overlap(a: (f64, f64), b: (f64, f64)) -> bool {
     a.0 + a.1 > b.0 + CONTACT && b.0 + b.1 > a.0 + CONTACT
@@ -154,6 +200,22 @@ fn slide(start: f64, length: f64, delta: f64, obstacles: impl Iterator<Item = (f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_go_around_the_walls() {
+        // 0 1 2
+        // # # 5
+        // 6 7 8
+        let walls = [3, 4];
+        let path = |ends| find_path(3, 9, ends, |cell| walls.contains(&cell));
+        assert_eq!(path((0, 6)), Some(vec![0, 1, 2, 5, 8, 7, 6]));
+        assert_eq!(path((1, 1)), Some(vec![1]));
+        assert_eq!(path((0, 4)), None);
+        assert_eq!(path((4, 7)), Some(vec![4, 7]), "a start inside a wall gets out");
+        assert_eq!(find_path(3, 9, (0, 8), |cell| cell / 3 == 1), None);
+        // The end of a row is not next to the start of the following one.
+        assert_eq!(find_path(2, 4, (1, 2), |_| false).map(|path| path.len()), Some(3));
+    }
 
     #[test]
     fn moves_stopped_by_obstacles() {

@@ -11,6 +11,8 @@ use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::file_mode::ApicaFileMode;
 use apica_common::constants::gamepad::MAX_GAMEPADS;
 use apica_common::constants::keys::ApicaKey;
+use crate::host::actions::Actions;
+use crate::host::particles::{ParticleSettings, Particles};
 use crate::host::random::Rng;
 use crate::host::distribuable::{install_distribuable, pick_distribuable_file};
 use crate::host::datetime::format_datetime;
@@ -128,6 +130,8 @@ pub struct HeadlessHost {
     pub canvases: HashMap<u64, (u32, u32)>,
     /// Canvas the draws go to, `None` for the screen.
     canvas_target: Option<u64>,
+    pub particles: Particles,
+    pub actions: Actions,
     next_resource_id: u64,
     start_instant: Instant,
     log_writer: Option<BufWriter<File>>,
@@ -207,6 +211,8 @@ impl HeadlessHost {
             audio_status: AudioStatus::default(),
             canvases: HashMap::new(),
             canvas_target: None,
+            particles: Particles::default(),
+            actions: Actions::default(),
             next_resource_id: 1,
             start_instant: Instant::now(),
             log_writer: None,
@@ -301,6 +307,8 @@ impl HeadlessHost {
             canvases: std::mem::take(&mut self.canvases),
             fullscreen: self.fullscreen,
             cursor_visible: self.cursor_visible,
+            particles: std::mem::take(&mut self.particles),
+            actions: std::mem::take(&mut self.actions),
         };
         self.audio_commands.push(AudioCommand::SuspendApp);
         self.stop_shake();
@@ -338,6 +346,8 @@ impl HeadlessHost {
         self.canvas_target = None;
         self.fullscreen = state.fullscreen;
         self.cursor_visible = state.cursor_visible;
+        self.particles = state.particles;
+        self.actions = state.actions;
         self.typed_chars.clear();
         self.last_key_pressed = None;
         self.audio_status = AudioStatus::default();
@@ -391,6 +401,8 @@ impl HeadlessHost {
         self.canvas_target = None;
         self.fullscreen = false;
         self.cursor_visible = true;
+        self.particles = Particles::default();
+        self.actions = Actions::default();
         self.audio_status = AudioStatus::default();
     }
 
@@ -557,6 +569,7 @@ impl HeadlessHost {
             self.fps_window = (0, 0.0);
         }
         self.update_shake(delta_time);
+        self.particles.advance(delta_time);
         // Every frame starts on the whole screen.
         self.canvas_target = None;
         self.clips.clear();
@@ -700,6 +713,14 @@ impl Host for HeadlessHost {
 
     fn is_key_pressed(&self, key: u64) -> bool {
         self.keys.get(&key).is_some_and(|k| k.pressed)
+    }
+
+    fn bind_action(&mut self, name: &str, keys: Vec<u64>, buttons: Vec<u64>) {
+        self.actions.bind(name, keys, buttons);
+    }
+
+    fn action_state(&self, name: &str) -> Option<KeyState> {
+        self.actions.state(name, &self.keys, &self.gamepads)
     }
 
     fn get_mouse_position(&self) -> (f64, f64) {
@@ -1028,6 +1049,25 @@ impl Host for HeadlessHost {
 
     fn draw_shape(&mut self, shape: Shape) {
         self.render_commands.push(RenderCommand::DrawShape(shape));
+    }
+
+    fn emit_particles(&mut self, position: (f64, f64), settings: &ParticleSettings) {
+        self.particles.emit(position, settings);
+    }
+
+    fn draw_particles(&mut self) {
+        self.render_commands.extend(self.particles.drawn().map(|((x, y), size, color)| {
+            let radius = (size / 2.0) as f32;
+            RenderCommand::DrawShape(Shape::ellipse(x as f32, y as f32, radius, radius, color))
+        }));
+    }
+
+    fn clear_particles(&mut self) {
+        self.particles.clear();
+    }
+
+    fn particle_count(&self) -> usize {
+        self.particles.len()
     }
 
     fn set_camera(&mut self, camera: Camera) {

@@ -3,21 +3,24 @@ pub use crate::vm::specs::AppSpecs;
 use crate::host::Host;
 use crate::vm::builtins::{
     VmRights, clamp_dimension, eval_builtin_function, eval_builtin_method, eval_member_access,
-    dict_key_order, iterator_items,
+    iterator_items,
 };
+use crate::vm::timers::{self, Due, Timers, is_timer_function};
 use crate::vm::discovery::{discover_functions, read_spec_value};
 use crate::vm::reader::{BytecodeReader, HIDDEN_CALLS_MARK, VmError, VmFailure};
 use apica_common::bytecodes::debug::DebugInfo;
 use apica_common::bytecodes::{
-    ApicaBytecode, BuiltinFunctionBytecode, BuiltinMethodBytecode, EntrypointBytecode,
+    ApicaBytecode, BuiltinFunctionBytecode, BuiltinMethodBytecode, EntrypointBytecode, OperandKind,
     SpecificationBytecode, TypeBytecode,
 };
 use apica_common::operations as ops;
-use apica_common::results::{Element, ElementModifier, Signal};
+use apica_common::operations::numbers::{Number, NumberResult, calculate};
+use apica_common::operations::read_methods::{dict_key_order, group_by_keys};
+use apica_common::results::{Element, ElementModifier, OperationResult, Signal};
 use apica_common::utils::boolean_state;
 use apica_common::values::dict_value::{DictKey, DictValue};
 use apica_common::values::{
-    ErrorValue, FunctionValue, ListValue, ReferenceStep, ReferenceValue, StructValue, TypeValue, Value,
+    ErrorValue, FunctionValue, ListValue, ReferenceStep, ReferenceValue, StructValue, Text, TypeValue, Value,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,27 +65,40 @@ enum CallResult {
     Iteration,
 }
 
-/// A list method calling its function on each element (`map`, `filter`, `sort_by`…).
+/// An operand of a fused instruction: a variable, read where it is, or a value.
+enum Operand {
+    Local(usize),
+    Global(usize),
+    Value(Element),
+}
+
+const UNKNOWN_OPERATOR: VmError = VmError::CorruptedBytecode("Unknown operator in a fused instruction");
+
+/// A list method calling its function on each element (`map`, `filter`, `sortBy`…).
 /// Each call is an ordinary call frame, so that fuel, exceptions and the call depth work
 /// as everywhere else; its return goes on with the next element.
 struct Iteration {
     method: BuiltinMethodBytecode,
     items: Vec<Value>,
+    /// Elements of the other list (`zip`).
+    others: Vec<Value>,
+    /// Result so far (`reduce`).
+    accumulator: Value,
     /// Type of the elements of the list.
     element_type: TypeValue,
     /// Index of the element the function is called on.
     index: usize,
-    /// Elements of the new list (`map`, `filter`) or keys (`sort_by`).
+    /// Elements of the new list (`map`, `filter`, `zip`) or keys (`sortBy`, `groupBy`).
     output: Vec<Value>,
     /// First instruction of the function, its parameter and return types.
     address: usize,
-    parameter_type: TypeValue,
+    parameter_types: Vec<TypeValue>,
     result_type: TypeValue,
     /// Instruction after the method call.
     return_pc: usize,
     /// Number of call frames under the calls to the function.
     call_depth: usize,
-    /// The list `sort_by` modifies.
+    /// The list `sortBy` modifies.
     target: Option<ReferenceValue>,
 }
 
@@ -110,6 +126,9 @@ pub struct VirtualMachine {
     pub locals: Vec<Element>,
     call_frames: Vec<CallFrame>,
     try_frames: Vec<TryFrame>,
+    /// Texts of the program (`TextTable`).
+    texts: Vec<Text>,
+    timers: Timers,
     /// List methods waiting for the function they called, the innermost last.
     iterations: Vec<Iteration>,
 
@@ -147,6 +166,8 @@ impl VirtualMachine {
             locals: vec![Element::init(Value::Null); LOCAL_SLOTS_PER_FRAME],
             call_frames: Vec::with_capacity(64),
             try_frames: Vec::with_capacity(16),
+            texts: Vec::new(),
+            timers: Timers::default(),
             iterations: Vec::new(),
             fuel_budget: DEFAULT_FRAME_FUEL,
             abort_flag,
@@ -161,9 +182,76 @@ impl VirtualMachine {
         entry: EntrypointBytecode,
         host: &mut dyn Host,
     ) -> Result<(), VmFailure> {
+        if entry == EntrypointBytecode::Update {
+            self.advance_timers(host)?;
+        }
         let Some((start_pc, end_pc)) = self.entrypoints[entry as usize] else {
             return Ok(());
         };
+        self.clear_execution();
+        self.execute_range(start_pc, end_pc, host)
+    }
+
+    /// Runs what the timers have to do in this frame, in the order of their creation.
+    fn advance_timers(&mut self, host: &mut dyn Host) -> Result<(), VmFailure> {
+        let delta_time = host.get_delta_time();
+        for id in self.timers.ids() {
+            // `None`: not due yet, or cancelled by a function called before.
+            match self.timers.advance(id, delta_time) {
+                Some(Due::Call { address, times }) => {
+                    for _ in 0..times {
+                        self.call_function(address, host)?;
+                    }
+                }
+                // The element of a collection that was removed: nothing is left to animate.
+                Some(Due::Store { target, value }) if self.store_number(&target, value).is_err() => {
+                    self.timers.cancel(id);
+                }
+                Some(Due::Store { .. }) | None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls a function that takes nothing, outside any other code.
+    fn call_function(&mut self, address: usize, host: &mut dyn Host) -> Result<(), VmFailure> {
+        self.clear_execution();
+        // It returns after the code, which ends the execution.
+        let mut pc = self.code.len();
+        self.enter_function(&mut pc, address, 0, CallResult::Nothing)?;
+        self.execute_at_depth(pc, 0, 0, host)
+    }
+
+    /// Stores a number in the global variable (or what it holds) that `target` designates.
+    fn store_number(&mut self, target: &ReferenceValue, value: f64) -> OperationResult {
+        if target.path.is_empty() {
+            let element = target.index.and_then(|index| self.resolve_ref_mut(index));
+            return timers::store(element.ok_or_else(dangling_reference_error)?, value);
+        }
+        let place = self.resolve_mutable_target(target)?;
+        let mut element = Element::init(std::mem::replace(place, Value::Null));
+        let result = timers::store(&mut element, value);
+        *place = element.value;
+        result
+    }
+
+    /// `APICA::After`, `APICA::Every`…
+    fn call_timer_function(&mut self, builtin: BuiltinFunctionBytecode, args: &[Element]) -> OperationResult {
+        let mut timers = std::mem::take(&mut self.timers);
+        let result = timers.call(builtin, args, |target| {
+            if target.index.is_none_or(|index| index & GLOBAL_REF_TAG == 0) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid target in `APICA::{builtin:?}`: the variables of a function end with it, expected a global variable, or an attribute or an element of one"),
+                ));
+            }
+            self.resolve_mutable_target(target).map(|value| value.clone())
+        });
+        self.timers = timers;
+        result
+    }
+
+    fn clear_execution(&mut self) {
         self.stack.clear();
         self.call_frames.clear();
         self.try_frames.clear();
@@ -173,7 +261,152 @@ impl VirtualMachine {
         for slot in &mut self.locals[..LOCAL_SLOTS_PER_FRAME] {
             *slot = Element::init(Value::Null);
         }
-        self.execute_range(start_pc, end_pc, host)
+    }
+
+    /// A text of the table, shared.
+    #[inline(always)]
+    fn text(&self, index: u16) -> Result<Text, VmError> {
+        self.texts.get(index as usize).cloned().ok_or(VmError::CorruptedBytecode("Unknown text"))
+    }
+
+    /// Pops one value per name and pushes an instance of the structure `name`.
+    fn build_struct(&mut self, name: Text, names: Vec<Text>) -> Result<(), VmError> {
+        let Some(split) = self.stack.len().checked_sub(names.len()) else {
+            return Err(VmError::StackUnderflow);
+        };
+        let fields = names.into_iter().zip(self.stack.drain(split..).map(|el| el.value)).collect();
+        self.push(Element::init(Value::Struct(Box::new(StructValue { name, fields: Some(fields) }))))
+    }
+
+    /// Reads the operands of a fused instruction: `pc` is the byte before their kinds, then the
+    /// one after them.
+    #[inline]
+    fn read_operands(&mut self, pc: &mut usize) -> Result<(Operand, Operand), VmError> {
+        let mut r = BytecodeReader::new(&self.code, *pc + 1);
+        let (left, right) = r.read_operand_kinds()?;
+        let after_kinds = r.pc;
+        *pc = after_kinds + left.size() + right.size();
+        // The right operand is on top of the stack.
+        let right = self.read_operand(right, after_kinds + left.size())?;
+        let left = self.read_operand(left, after_kinds)?;
+        Ok((left, right))
+    }
+
+    /// Result of a fused operation on two numbers, the most common one, read without copying them.
+    /// `None`, leaving the stack as it is, for the others. `pc` is the byte before the kinds of the
+    /// operands, then the one after them.
+    #[inline(always)]
+    fn fused_number(&mut self, operator: u8, pc: &mut usize) -> Option<NumberResult> {
+        let (left_kind, right_kind) = BytecodeReader::new(&self.code, *pc + 1).read_operand_kinds().ok()?;
+        let at = *pc + 2;
+        let right_at = at + left_kind.size();
+        let is_stacked = |kind| usize::from(matches!(kind, OperandKind::Stack));
+        let right = self.number_operand(right_kind, right_at, 0)?;
+        let left = self.number_operand(left_kind, at, is_stacked(right_kind))?;
+        let result = calculate(ApicaBytecode::from_u8(operator)?, left, right)?;
+        self.stack.truncate(self.stack.len() - is_stacked(left_kind) - is_stacked(right_kind));
+        *pc = right_at + right_kind.size();
+        Some(result)
+    }
+
+    /// The operand `kind` if it is a number; one on the stack has `above` others on it.
+    #[inline(always)]
+    fn number_operand(&self, kind: OperandKind, at: usize, above: usize) -> Option<Number> {
+        let mut r = BytecodeReader::new(&self.code, at);
+        let element = match kind {
+            OperandKind::Stack => self.stack.get(self.stack.len().checked_sub(above + 1)?),
+            OperandKind::Local => self.locals.get(self.locals_base() + r.read_u16().ok()? as usize),
+            OperandKind::Global => self.globals.get(r.read_u16().ok()? as usize),
+            OperandKind::SmallUint => return Some(Number::Uint(r.read_u16().ok()?.into())),
+            OperandKind::Uint => return r.read_u64().ok().map(Number::Uint),
+            OperandKind::Int => return r.read_u64().ok().map(|v| Number::Int(v as i64)),
+            OperandKind::Float => return r.read_f64().ok().map(Number::Float),
+            OperandKind::Text => return None,
+        };
+        Number::from_value(&element?.value)
+    }
+
+    /// `variable = variable operator operand` on numbers. `false`, doing nothing, otherwise.
+    #[inline(always)]
+    fn update_number(&mut self, operator: u8, is_global: bool, slot: u16, operand: (OperandKind, usize)) -> bool {
+        let base = self.locals_base();
+        let Some(right) = self.number_operand(operand.0, operand.1, 0) else {
+            return false;
+        };
+        let target = if is_global {
+            self.globals.get_mut(slot as usize)
+        } else {
+            self.locals.get_mut(base + slot as usize)
+        };
+        let Some(target) = target.filter(|target| !target.modifier.constant) else {
+            return false;
+        };
+        let result = Number::from_value(&target.value)
+            .zip(ApicaBytecode::from_u8(operator))
+            .and_then(|(left, operator)| calculate(operator, left, right));
+        match (&mut target.value, result) {
+            (Value::Integer(Some(value)), Some(NumberResult::Number(Number::Int(result)))) => *value = result,
+            (Value::UnsignedInteger(Some(value)), Some(NumberResult::Number(Number::Uint(result)))) => *value = result,
+            (Value::Float(Some(value)), Some(NumberResult::Number(Number::Float(result)))) => *value = result,
+            _ => return false,
+        }
+        if matches!(operand.0, OperandKind::Stack) {
+            self.stack.pop();
+        }
+        true
+    }
+
+    #[inline]
+    fn read_operand(&mut self, kind: OperandKind, at: usize) -> Result<Operand, VmError> {
+        let mut r = BytecodeReader::new(&self.code, at);
+        let value = match kind {
+            OperandKind::Stack => return self.pop().map(Operand::Value),
+            OperandKind::Local => {
+                let slot = r.read_u16()?;
+                self.get_local_mut(slot)?;
+                return Ok(Operand::Local(self.locals_base() + slot as usize));
+            }
+            OperandKind::Global => {
+                let slot = r.read_u16()?;
+                self.get_global_mut(slot)?;
+                return Ok(Operand::Global(slot as usize));
+            }
+            OperandKind::SmallUint => Value::UnsignedInteger(Some(r.read_u16()?.into())),
+            OperandKind::Uint => Value::UnsignedInteger(Some(r.read_u64()?)),
+            OperandKind::Int => Value::Integer(Some(r.read_u64()? as i64)),
+            OperandKind::Float => Value::Float(Some(r.read_f64()?)),
+            OperandKind::Text => Value::String(Some(self.text(r.read_u16()?)?)),
+        };
+        Ok(Operand::Value(Element::init(value)))
+    }
+
+    /// Result of the operator whose opcode is `operator`.
+    #[inline]
+    fn operate(&self, operator: u8, (left, right): &(Operand, Operand)) -> Result<OperationResult, VmError> {
+        let element = |operand| match operand {
+            &Operand::Local(index) => &self.locals[index],
+            &Operand::Global(index) => &self.globals[index],
+            Operand::Value(element) => element,
+        };
+        ApicaBytecode::from_u8(operator)
+            .and_then(|operator| ops::binary(operator, element(left), element(right)))
+            .ok_or(UNKNOWN_OPERATOR)
+    }
+
+    /// Runs `read` on the value that `target`, a reference, designates, without copying it.
+    fn through_reference(
+        &mut self,
+        target: &Element,
+        read: impl FnOnce(&Element) -> OperationResult,
+    ) -> OperationResult {
+        let Value::Reference(reference) = &target.value else {
+            return Err(Signal::error(errors::DEREFERENCE_ERROR, "Cannot dereference non-reference"));
+        };
+        let place = self.resolve_ref_target(reference)?;
+        let element = Element::init(std::mem::replace(place, Value::Null));
+        let result = read(&element);
+        *place = element.value;
+        result
     }
 
     fn push(&mut self, elem: Element) -> Result<(), VmError> {
@@ -217,7 +450,13 @@ impl VirtualMachine {
             return Vec::new();
         };
         // A caller is inside its call, which ends where the callee returns.
-        let calls = self.call_frames.iter().rev().map(|frame| frame.return_pc.saturating_sub(1));
+        // The function of a timer is called by nothing.
+        let calls = self
+            .call_frames
+            .iter()
+            .rev()
+            .filter(|frame| frame.return_pc < self.code.len())
+            .map(|frame| frame.return_pc.saturating_sub(1));
         let offsets: Vec<usize> = std::iter::once(at).chain(calls).collect();
         let describe = |offsets: &[usize]| -> Vec<String> {
             offsets.iter().filter_map(|&offset| debug.describe(offset as u32)).collect()
@@ -421,7 +660,7 @@ impl VirtualMachine {
     }
 
     /// Starts `method` on `receiver` (the list itself, or a reference to it for the
-    /// methods that modify it), which calls the function `args[0]` on each element.
+    /// methods that modify it), which calls its last argument on each element.
     fn start_iteration(
         &mut self,
         method: BuiltinMethodBytecode,
@@ -462,20 +701,22 @@ impl VirtualMachine {
                 ));
             }
         };
-        let [Element { value: Value::Function(function), .. }] = args else {
-            if matches!(args, [only] if only.value.is_null()) {
-                return Err(null_function_call_error());
-            }
-            return Err(Signal::error(errors::ARGUMENT_ERROR, format!("Method `{name}` takes a function")));
+        use BuiltinMethodBytecode as M;
+        // `reduce` also takes its first value, and `zip` the other list.
+        let expected = if matches!(method, M::Reduce | M::Zip) { 2 } else { 1 };
+        let function = match args.last() {
+            Some(Element { value: Value::Function(function), .. }) if args.len() == expected => function,
+            Some(last) if args.len() == expected && last.value.is_null() => return Err(null_function_call_error()),
+            _ => return Err(Signal::error(errors::ARGUMENT_ERROR, format!("Method `{name}` takes a function"))),
         };
         let Some(address) = function.address else {
             return Err(null_function_call_error());
         };
-        if function.arity() != 1 {
+        if function.arity() != expected {
             return Err(Signal::error(
                 errors::ARGUMENT_ERROR,
                 format!(
-                    "Method `{name}` takes a function of 1 argument, got {}",
+                    "Method `{name}` takes a function of {expected} argument(s), got {}",
                     ops::repr_type(&function.r#type)
                 ),
             ));
@@ -485,14 +726,31 @@ impl VirtualMachine {
             Some(ty) if ty.kind != TypeBytecode::Null => ty.clone(),
             _ => TypeValue::new(TypeBytecode::Any, true),
         };
+        let parameter_types = function.r#type.contained[1..].to_vec();
+        let accumulator = match method {
+            M::Reduce => ops::convert(&args[0], &result_type, true)?.value,
+            _ => Value::Null,
+        };
+        let others = match (method, &args[0].value) {
+            (M::Zip, Value::List(other)) => other.items.clone().ok_or_else(|| Signal::null_method_error(name))?,
+            (M::Zip, _) => return Err(Signal::error(errors::TYPE_ERROR, "Method `zip` takes a list")),
+            _ => Vec::new(),
+        };
+        let mut items = items;
+        if method == M::Zip {
+            // Stops at the end of the shorter list.
+            items.truncate(others.len());
+        }
         Ok(Iteration {
             method,
             items,
+            others,
+            accumulator,
             element_type,
             index: 0,
             output: Vec::new(),
             address: address as usize,
-            parameter_type: function.r#type.contained[1].clone(),
+            parameter_types,
             result_type,
             return_pc,
             call_depth: self.call_frames.len(),
@@ -509,10 +767,24 @@ impl VirtualMachine {
         *pc = iteration.return_pc;
         if let Some(item) = iteration.items.get(iteration.index) {
             let address = iteration.address;
-            return match ops::convert(&Element::init(item.clone()), &iteration.parameter_type, true) {
-                Ok(argument) => {
-                    self.push(Element::init(argument.value))?;
-                    self.enter_function(pc, address, 1, CallResult::Iteration)
+            use BuiltinMethodBytecode as M;
+            let arguments = match iteration.method {
+                M::Reduce => vec![iteration.accumulator.clone(), item.clone()],
+                M::Zip => vec![item.clone(), iteration.others[iteration.index].clone()],
+                _ => vec![item.clone()],
+            };
+            let count = arguments.len();
+            let converted: Result<Vec<Element>, Signal> = arguments
+                .into_iter()
+                .zip(&iteration.parameter_types)
+                .map(|(value, ty)| ops::convert(&Element::init(value), ty, true))
+                .collect();
+            return match converted {
+                Ok(arguments) => {
+                    for argument in arguments {
+                        self.push(Element::init(argument.value))?;
+                    }
+                    self.enter_function(pc, address, count, CallResult::Iteration)
                 }
                 Err(signal) => {
                     self.iterations.pop();
@@ -521,13 +793,17 @@ impl VirtualMachine {
             };
         }
 
-        let Some(Iteration { method, element_type, output, result_type, target, .. }) = self.iterations.pop() else {
+        let Some(Iteration { method, items, accumulator, element_type, output, result_type, target, .. }) =
+            self.iterations.pop()
+        else {
             return Ok(());
         };
         use BuiltinMethodBytecode as M;
         let list = |items, r#type| Value::List(Box::new(ListValue { items: Some(items), r#type }));
         let result = match method {
-            M::Map => Ok(list(output, result_type)),
+            M::Map | M::Zip => Ok(list(output, result_type)),
+            M::Reduce => Ok(accumulator),
+            M::GroupBy => group_by_keys(items, output, element_type, result_type),
             M::Filter => Ok(list(output, element_type)),
             M::Any => Ok(Value::Boolean(Some(false))),
             M::All => Ok(Value::Boolean(Some(true))),
@@ -536,7 +812,7 @@ impl VirtualMachine {
                     .resolve_ref_target(&reference)
                     .and_then(|list| ops::methods::sort_by_keys(list, output))
                     .map(|done| done.value),
-                None => Err(Signal::error(errors::METHOD_ERROR, "Method `sort_by` needs a variable to modify")),
+                None => Err(Signal::error(errors::METHOD_ERROR, "Method `sortBy` needs a variable to modify")),
             },
             // `find`: no element matched, `null` of the element type.
             _ => {
@@ -561,8 +837,12 @@ impl VirtualMachine {
         let method = iteration.method;
         // `Some`: the result is known before the last element.
         let outcome = match method {
-            M::Map => ops::convert(&returned, &iteration.result_type, true).map(|value| {
+            M::Map | M::Zip | M::GroupBy => ops::convert(&returned, &iteration.result_type, true).map(|value| {
                 iteration.output.push(value.value);
+                None
+            }),
+            M::Reduce => ops::convert(&returned, &iteration.result_type, true).map(|value| {
+                iteration.accumulator = value.value;
                 None
             }),
             M::SortBy => {
@@ -612,26 +892,36 @@ impl VirtualMachine {
         end_pc: usize,
         host: &mut dyn Host,
     ) -> Result<(), VmFailure> {
+        self.execute_at_depth(start_pc, end_pc, self.call_frames.len(), host)
+    }
+
+    fn execute_at_depth(
+        &mut self,
+        start_pc: usize,
+        end_pc: usize,
+        base_depth: usize,
+        host: &mut dyn Host,
+    ) -> Result<(), VmFailure> {
         let mut instruction = start_pc;
-        self.execute(start_pc, end_pc, &mut instruction, host).map_err(|error| match error {
+        self.execute(start_pc, end_pc, base_depth, &mut instruction, host).map_err(|error| match error {
             VmError::UnhandledException { .. } => error.into(),
             _ => VmFailure { error, stack_trace: self.stack_trace(instruction) },
         })
     }
 
-    /// Runs `execute_range`; `instruction` follows the offset of the one being run.
+    /// Runs the code from `start_pc` to `end_pc`; `instruction` follows the offset of the one being
+    /// run. `end_pc` bounds the code being run, not the functions it calls: a function (or a lambda)
+    /// can be emitted after it, so the range only ends at `base_depth`, its own number of calls.
     fn execute(
         &mut self,
         start_pc: usize,
         end_pc: usize,
+        base_depth: usize,
         instruction: &mut usize,
         host: &mut dyn Host,
     ) -> Result<(), VmError> {
         let mut pc = start_pc;
         let mut fuel = self.fuel_budget;
-        // `end_pc` bounds the code being run, not the functions it calls: a function
-        // (or a lambda) can be emitted after it, so the range only ends at its own depth.
-        let base_depth = self.call_frames.len();
 
         while pc < end_pc || self.call_frames.len() > base_depth {
             *instruction = pc;
@@ -718,6 +1008,124 @@ impl VirtualMachine {
                     };
                     pc = r.pc;
                     self.push(Element::init(val))?;
+                }
+
+                ApicaBytecode::TextTable => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let count = r.read_u16()?;
+                    self.texts.clear();
+                    for _ in 0..count {
+                        self.texts.push(r.read_str()?.into());
+                    }
+                    pc = r.pc;
+                }
+                ApicaBytecode::LoadText => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let index = r.read_u16()?;
+                    pc = r.pc;
+                    let text = self.text(index)?;
+                    self.push(Element::init(Value::String(Some(text))))?;
+                }
+
+                ApicaBytecode::Operation => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let operator = r.read_u8()?;
+                    if let Some(result) = self.fused_number(operator, &mut pc) {
+                        self.push(Element::init(result.into()))?;
+                        continue;
+                    }
+                    let operands = self.read_operands(&mut pc)?;
+                    match self.operate(operator, &operands)? {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::JumpOnOperation => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let operator = r.read_u8()?;
+                    let expected = r.read_bool()?;
+                    pc += 1;
+                    if let Some(result) = self.fused_number(operator, &mut pc) {
+                        let distance = BytecodeReader::new(&self.code, pc).read_u32()? as usize;
+                        let truth = match result {
+                            NumberResult::Truth(truth) => truth,
+                            NumberResult::Number(number) => boolean_state(&number.into()),
+                        };
+                        pc += size_of::<u32>() + if truth == expected { distance } else { 0 };
+                        continue;
+                    }
+                    let operands = self.read_operands(&mut pc)?;
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let distance = r.read_u32()? as usize;
+                    pc = r.pc;
+                    match self.operate(operator, &operands)? {
+                        Ok(result) if boolean_state(&result.value) == expected => pc += distance,
+                        Ok(_) => {}
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::UpdateVariable => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let operator = r.read_u8()?;
+                    let is_global = r.read_bool()?;
+                    let slot = r.read_u16()?;
+                    let kind = OperandKind::from_u8(r.read_u8()?)
+                        .ok_or(VmError::CorruptedBytecode("Unknown OperandKind"))?;
+                    pc = r.pc + kind.size();
+                    if self.update_number(operator, is_global, slot, (kind, pc - kind.size())) {
+                        continue;
+                    }
+                    let right = self.read_operand(kind, pc - kind.size())?;
+                    let place = if is_global {
+                        self.get_global_mut(slot)?;
+                        Operand::Global(slot as usize)
+                    } else {
+                        self.get_local_mut(slot)?;
+                        Operand::Local(self.locals_base() + slot as usize)
+                    };
+                    let operands = (place, right);
+                    let result = self.operate(operator, &operands)?.and_then(|result| {
+                        let target = match operands.0 {
+                            Operand::Global(index) => &mut self.globals[index],
+                            Operand::Local(index) => &mut self.locals[index],
+                            Operand::Value(_) => return Ok(()),
+                        };
+                        ops::assign(target, &result).map(|_| ())
+                    });
+                    if let Err(signal) = result {
+                        self.dispatch_signal(signal, &mut pc)?;
+                    }
+                }
+
+                ApicaBytecode::ElementGet => {
+                    let index = self.pop()?;
+                    let target = self.pop()?;
+                    let result = self.through_reference(&target, |collection| ops::index(collection, &index));
+                    match result {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
+                }
+                ApicaBytecode::BuiltinMethodCallThrough => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let id_raw = r.read_u32()?;
+                    let argc = r.read_u8()? as usize;
+                    pc = r.pc;
+
+                    let method = BuiltinMethodBytecode::from_u32(id_raw)
+                        .ok_or(VmError::CorruptedBytecode("Unknown BuiltinMethodBytecode"))?;
+                    if argc + 1 > self.stack.len() {
+                        return Err(VmError::StackUnderflow);
+                    }
+                    let split = self.stack.len() - argc;
+                    let args: Vec<Element> = self.stack.drain(split..).collect();
+                    let target = self.pop()?;
+                    let result =
+                        self.through_reference(&target, |receiver| eval_builtin_method(receiver, method, &args, host));
+                    match result {
+                        Ok(result) => self.push(result)?,
+                        Err(signal) => self.dispatch_signal(signal, &mut pc)?,
+                    }
                 }
 
                 ApicaBytecode::BuildType => {
@@ -965,7 +1373,12 @@ impl VirtualMachine {
                     let split = self.stack.len() - argc;
                     let args: Vec<Element> = self.stack.drain(split..).collect();
 
-                    match eval_builtin_function(builtin, &args, self.rights, host) {
+                    let result = if is_timer_function(builtin) {
+                        self.call_timer_function(builtin, &args)
+                    } else {
+                        eval_builtin_function(builtin, &args, self.rights, host)
+                    };
+                    match result {
                         Ok(result) => {
                             if !matches!(result.value, Value::Null) {
                                 self.push(result)?;
@@ -1213,26 +1626,13 @@ impl VirtualMachine {
                 | ApicaBytecode::GreaterOrEquals => {
                     let right = self.pop()?;
                     let left = self.pop()?;
-                    let result = match op {
-                        ApicaBytecode::Add => ops::add(&left, &right),
-                        ApicaBytecode::Subtract => ops::subtract(&left, &right),
-                        ApicaBytecode::Multiply => ops::multiply(&left, &right),
-                        ApicaBytecode::Divide => ops::divide(&left, &right),
-                        ApicaBytecode::Modulo => ops::modulo(&left, &right),
-                        ApicaBytecode::LeftShift => ops::left_shift(&left, &right),
-                        ApicaBytecode::RightShift => ops::right_shift(&left, &right),
-                        ApicaBytecode::BitwiseAnd => ops::bitwise_and(&left, &right),
-                        ApicaBytecode::BitwiseOr => ops::bitwise_or(&left, &right),
-                        ApicaBytecode::BitwiseXor => ops::bitwise_xor(&left, &right),
-                        ApicaBytecode::Equals => ops::equals(&left, &right),
-                        ApicaBytecode::NotEquals => ops::not_equals(&left, &right),
-                        ApicaBytecode::LessThan => ops::less_than(&left, &right),
-                        ApicaBytecode::LessOrEquals => ops::less_or_equals(&left, &right),
-                        ApicaBytecode::GreaterThan => ops::greater_than(&left, &right),
-                        ApicaBytecode::GreaterOrEquals => ops::greater_or_equals(&left, &right),
-                        _ => unreachable!(),
-                    };
-                    match result {
+                    if let Some((left, right)) = Number::from_value(&left.value).zip(Number::from_value(&right.value))
+                        && let Some(result) = calculate(op, left, right)
+                    {
+                        self.push(Element::init(result.into()))?;
+                        continue;
+                    }
+                    match ops::binary(op, &left, &right).ok_or(UNKNOWN_OPERATOR)? {
                         Ok(el) => self.push(el)?,
                         Err(signal) => self.dispatch_signal(signal, &mut pc)?,
                     }
@@ -1423,11 +1823,11 @@ impl VirtualMachine {
                     let details = self.pop()?;
                     let name = self.pop()?;
                     let name = match name.value {
-                        Value::String(Some(s)) => s.into_string(),
+                        Value::String(Some(s)) => s.to_string(),
                         other => ops::repr_value(&other),
                     };
                     let details = match details.value {
-                        Value::String(s) => s.map(str::into_string),
+                        Value::String(s) => s.map(|s| s.to_string()),
                         Value::Null => None,
                         other => Some(ops::repr_value(&other)),
                     };
@@ -1440,26 +1840,25 @@ impl VirtualMachine {
 
                 ApicaBytecode::BuildStruct => {
                     let mut r = BytecodeReader::new(&self.code, pc);
-                    let name: Box<str> = r.read_str()?.into();
+                    let name: Text = r.read_str()?.into();
                     let count = r.read_u16()? as usize;
                     let mut names = Vec::with_capacity(count);
                     for _ in 0..count {
-                        names.push(Box::<str>::from(r.read_str()?));
+                        names.push(Text::from(r.read_str()?));
                     }
                     pc = r.pc;
-
-                    if count > self.stack.len() {
-                        return Err(VmError::StackUnderflow);
+                    self.build_struct(name, names)?;
+                }
+                ApicaBytecode::BuildNamedStruct => {
+                    let mut r = BytecodeReader::new(&self.code, pc);
+                    let name = self.text(r.read_u16()?)?;
+                    let count = r.read_u16()? as usize;
+                    let mut names = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        names.push(self.text(r.read_u16()?)?);
                     }
-                    let split = self.stack.len() - count;
-                    let fields = names
-                        .into_iter()
-                        .zip(self.stack.drain(split..).map(|el| el.value))
-                        .collect();
-                    self.push(Element::init(Value::Struct(Box::new(StructValue {
-                        name,
-                        fields: Some(fields),
-                    }))))?;
+                    pc = r.pc;
+                    self.build_struct(name, names)?;
                 }
 
                 ApicaBytecode::FieldGet => {
@@ -1773,5 +2172,32 @@ mod tests {
         let invalid = failure_of(&[ApicaBytecode::Pop as u8], true);
         assert_eq!(invalid.error, VmError::StackUnderflow);
         assert_eq!(invalid.stack_trace, ["entry update (src/main.apc:7)"]);
+    }
+
+    /// Runs the entrypoints of `code`; what matters is that nothing panics.
+    fn run_whatever(code: Vec<u8>) {
+        let mut host = HeadlessHost::new();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let Ok(mut vm) = VirtualMachine::load(code, VmRights::App, &mut host, interrupted) else {
+            return;
+        };
+        if vm.run_entrypoint(EntrypointBytecode::Init, &mut host).is_ok() {
+            let _ = vm.run_entrypoint(EntrypointBytecode::Update, &mut host);
+        }
+    }
+
+    #[test]
+    fn altered_bytecode_never_panics() {
+        for script in ["optimizations/fused.apb", "optimizations/loops.apb", "declarations/statics.apb"] {
+            let path = format!("{}/tests/apb/{script}", env!("CARGO_MANIFEST_DIR"));
+            let code = std::fs::read(path).unwrap();
+            run_whatever(code.clone());
+            // A sample: an altered loop can run until its fuel is exhausted.
+            for index in (BYTECODE_VERSION.to_le_bytes().len()..code.len()).step_by(23) {
+                let mut code = code.clone();
+                code[index] = [code[index].wrapping_add(1), code[index] ^ 0x80, 0xFF][index % 3];
+                run_whatever(code);
+            }
+        }
     }
 }

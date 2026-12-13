@@ -2,63 +2,29 @@ use std::collections::HashSet;
 pub use crate::vm::rights::{DEFAULT_MENU_APP, VmRights, check_rights, required_rights};
 
 use crate::host::random::noise_2d;
+use crate::host::particles::ParticleSettings;
 use crate::host::{geometry, text};
-use crate::host::types::{Gradient, NO_TINT, argb_channels};
+use crate::host::types::{Gradient, NO_TINT};
 use crate::host::{CameraSetup, Host, LogLevel, Rgba, Shape, ShapeKind};
-use apica_common::bytecodes::{BuiltinFunctionBytecode, BuiltinMethodBytecode};
+use apica_common::bytecodes::{BuiltinFunctionBytecode, BuiltinMethodBytecode, TypeBytecode};
 use apica_common::constants::blend_mode::ApicaBlendMode;
 use apica_common::constants::errors;
 use apica_common::constants::keys::ApicaKey;
+use apica_common::constants::particles::{PARTICLE_CONFIG_FIELDS, PARTICLE_CONFIG_STRUCT_NAME};
 use apica_common::constants::move_result::{MOVE_RESULT_FIELDS, MOVE_RESULT_STRUCT_NAME};
 use apica_common::constants::shader_params::{SHADER_COLOR_COUNT, SHADER_FLOAT_COUNT};
 use apica_common::constants::text_align::ApicaTextAlign;
+use apica_common::operations::functions::{
+    self, OPAQUE, arg, extract_color, extract_f64, extract_str, extract_u64, float_args, float_value, min_greater_than_max,
+    uint_value, unit_arg,
+};
+use apica_common::operations::read_methods::{call_method, dict_key_order, eval_receiver_method, receiver_list, string_list};
 use apica_common::operations::repr;
 use apica_common::results::{Element, OperationResult, Signal};
 use apica_common::constants::app_info::{APP_INFO_FIELDS, APP_INFO_STRUCT_NAME};
-use apica_common::values::{ListValue, StructValue, TypeValue, Value};
+use apica_common::values::{ListValue, StructValue, Text, TypeValue, Value};
 use apica_common::values::dict_value::DictKey;
 use crate::vm::specs::AppSpecs;
-
-/// Argument `index` of `APICA::{func_name}`, as an `ArgumentError` when it is missing
-/// (malformed bytecode) instead of a panic.
-#[inline]
-fn arg<'a>(args: &'a [Element], index: usize, func_name: &str) -> Result<&'a Element, Signal> {
-    args.get(index).ok_or_else(|| {
-        Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Missing argument #{} in `APICA::{func_name}`", index + 1),
-        )
-    })
-}
-
-#[inline]
-fn extract_u64(el: &Element, func_name: &str) -> Result<u64, Signal> {
-    match &el.value {
-        Value::UnsignedInteger(Some(v)) => Ok(*v),
-        Value::Integer(Some(v)) if *v >= 0 => Ok(*v as u64),
-        Value::Boolean(Some(b)) => Ok(u64::from(*b)),
-        Value::Character(Some(c)) => Ok(u64::from(*c)),
-        _ => Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid unsigned integer argument in `APICA::{func_name}`"),
-        )),
-    }
-}
-
-#[inline]
-fn extract_f64(el: &Element, func_name: &str) -> Result<f64, Signal> {
-    match &el.value {
-        Value::Float(Some(v)) => Ok(*v),
-        Value::Integer(Some(v)) => Ok(*v as f64),
-        Value::UnsignedInteger(Some(v)) => Ok(*v as f64),
-        Value::Boolean(Some(b)) => Ok(f64::from(u8::from(*b))),
-        Value::Character(Some(c)) => Ok(f64::from(*c)),
-        _ => Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid float argument in `APICA::{func_name}`"),
-        )),
-    }
-}
 
 #[inline]
 fn extract_bool(el: &Element, func_name: &str) -> Result<bool, Signal> {
@@ -71,44 +37,6 @@ fn extract_bool(el: &Element, func_name: &str) -> Result<bool, Signal> {
             format!("Invalid boolean argument in `APICA::{func_name}`"),
         )),
     }
-}
-
-#[inline]
-fn extract_str<'a>(el: &'a Element, func_name: &str) -> Result<&'a str, Signal> {
-    match &el.value {
-        Value::String(Some(s)) => Ok(s),
-        _ => Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Expected non-null string argument in `APICA::{func_name}`"),
-        )),
-    }
-}
-
-/// `0xAARRGGBB` colour argument of a drawing builtin.
-fn extract_color(el: &Element, func_name: &str) -> Result<Rgba, Signal> {
-    let color = extract_u64(el, func_name)?;
-    let color = u32::try_from(color).map_err(|_| {
-        Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid color `{color:#X}` in `APICA::{func_name}`: expected 0xAARRGGBB"),
-        )
-    })?;
-    Ok(argb_channels(color))
-}
-
-/// Opaque alpha of an `0xAARRGGBB` colour.
-const OPAQUE: u64 = 0xFF00_0000;
-
-/// A colour channel (`0` to `255`) of `APICA::RGBColor` / `RGBAColor`.
-fn extract_channel(args: &[Element], index: usize, name: &str, func_name: &str) -> Result<u64, Signal> {
-    let value = extract_u64(arg(args, index, func_name)?, func_name)?;
-    if value > 0xFF {
-        return Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid {name} `{value}` in `APICA::{func_name}`: expected 0 to 255"),
-        ));
-    }
-    Ok(value)
 }
 
 /// Arguments of a shape builtin: the coordinates `args[..coords]` (any float), then the
@@ -170,7 +98,7 @@ fn app_info_value(name: &str, specs: Option<&AppSpecs>) -> Value {
                     S::LoggerActivation => Value::Boolean(declared(spec).map(|s| s.logger_enabled)),
                 },
             };
-            (Box::<str>::from(field.name), value)
+            (Text::from(field.name), value)
         })
         .collect();
     Value::Struct(Box::new(StructValue {
@@ -189,7 +117,7 @@ fn move_result_value(moved: geometry::Moved) -> Value {
         Value::Boolean(Some(moved.hit_top)),
         Value::Boolean(Some(moved.hit_bottom)),
     ];
-    let fields = MOVE_RESULT_FIELDS.iter().zip(values).map(|(&(name, _), value)| (Box::<str>::from(name), value)).collect();
+    let fields = MOVE_RESULT_FIELDS.iter().zip(values).map(|(&(name, _), value)| (Text::from(name), value)).collect();
     Value::Struct(Box::new(StructValue { name: MOVE_RESULT_STRUCT_NAME.into(), fields: Some(fields) }))
 }
 
@@ -221,92 +149,6 @@ fn extract_i64(el: &Element, func_name: &str) -> Result<i64, Signal> {
     }
 }
 
-/// A number given to a numeric builtin (`APICA::Abs`, `APICA::Min`…).
-#[derive(Debug, Clone, Copy)]
-enum Num {
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-}
-
-/// Kind of the result of a numeric builtin: `float` if an argument is a float, else
-/// `int` if one is an int, else `uint` (the rule the compiler types them with).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NumKind {
-    Int,
-    Uint,
-    Float,
-}
-
-impl Num {
-    fn from_element(el: &Element, func_name: &str) -> Result<Self, Signal> {
-        match &el.value {
-            Value::Integer(Some(v)) => Ok(Self::Int(*v)),
-            Value::UnsignedInteger(Some(v)) => Ok(Self::Uint(*v)),
-            Value::Float(Some(v)) => Ok(Self::Float(*v)),
-            Value::Boolean(Some(b)) => Ok(Self::Uint(u64::from(*b))),
-            Value::Character(Some(c)) => Ok(Self::Uint(u64::from(*c))),
-            _ => Err(Signal::error(
-                errors::ARGUMENT_ERROR,
-                format!("Expected a non-null number in `APICA::{func_name}`"),
-            )),
-        }
-    }
-
-    fn kind_of(nums: &[Self]) -> NumKind {
-        if nums.iter().any(|n| matches!(n, Self::Float(_))) {
-            NumKind::Float
-        } else if nums.iter().any(|n| matches!(n, Self::Int(_))) {
-            NumKind::Int
-        } else {
-            NumKind::Uint
-        }
-    }
-
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::Int(v) => v as f64,
-            Self::Uint(v) => v as f64,
-            Self::Float(v) => v,
-        }
-    }
-
-    /// Wraps like the arithmetic operators for a `uint` above `i64::MAX`.
-    fn as_i64(self) -> i64 {
-        match self {
-            Self::Int(v) => v,
-            Self::Uint(v) => v as i64,
-            Self::Float(v) => v as i64,
-        }
-    }
-
-    fn as_u64(self) -> u64 {
-        match self {
-            Self::Int(v) => v as u64,
-            Self::Uint(v) => v,
-            Self::Float(v) => v as u64,
-        }
-    }
-}
-
-/// The arguments of a numeric builtin and the kind of its result.
-fn numeric_args<const N: usize>(args: &[Element], func_name: &str) -> Result<([Num; N], NumKind), Signal> {
-    let mut nums = [Num::Uint(0); N];
-    for (i, num) in nums.iter_mut().enumerate() {
-        *num = Num::from_element(arg(args, i, func_name)?, func_name)?;
-    }
-    let kind = Num::kind_of(&nums);
-    Ok((nums, kind))
-}
-
-fn float_value(v: f64) -> OperationResult {
-    Ok(Element::init(Value::Float(Some(v))))
-}
-
-fn uint_value(v: u64) -> OperationResult {
-    Ok(Element::init(Value::UnsignedInteger(Some(v))))
-}
-
 fn bool_value(v: bool) -> OperationResult {
     Ok(Element::init(Value::Boolean(Some(v))))
 }
@@ -334,182 +176,9 @@ fn collision_args<const N: usize>(
     Ok(values)
 }
 
-/// The float arguments `args[..N]` of a math builtin.
-fn float_args<const N: usize>(args: &[Element], func_name: &str) -> Result<[f64; N], Signal> {
-    let mut values = [0.0; N];
-    for (i, value) in values.iter_mut().enumerate() {
-        *value = extract_f64(arg(args, i, func_name)?, func_name)?;
-    }
-    Ok(values)
-}
-
 /// A volume argument, from 0 (silent) to 1.
 fn extract_volume(args: &[Element], index: usize, func_name: &str) -> Result<f64, Signal> {
     unit_arg(args, index, "volume", func_name)
-}
-
-/// A float argument from 0 to 1.
-fn unit_arg(args: &[Element], index: usize, name: &str, func_name: &str) -> Result<f64, Signal> {
-    let v = extract_f64(arg(args, index, func_name)?, func_name)?;
-    if !(0.0..=1.0).contains(&v) {
-        return Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid {name} `{v}` in `APICA::{func_name}`: expected 0 to 1"),
-        ));
-    }
-    Ok(v)
-}
-
-/// `0xAARRGGBB` value of a colour.
-fn argb_value((r, g, b, a): Rgba) -> OperationResult {
-    uint_value(u64::from(a) << 24 | u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b))
-}
-
-/// Opaque colour of `hue` (degrees, any value), `saturation` and `value` (0 to 1).
-fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> Rgba {
-    let h = hue.rem_euclid(360.0) / 60.0;
-    let chroma = value * saturation;
-    let x = chroma * (1.0 - (h % 2.0 - 1.0).abs());
-    let (r, g, b) = match h as u8 {
-        0 => (chroma, x, 0.0),
-        1 => (x, chroma, 0.0),
-        2 => (0.0, chroma, x),
-        3 => (0.0, x, chroma),
-        4 => (x, 0.0, chroma),
-        _ => (chroma, 0.0, x),
-    };
-    let m = value - chroma;
-    let channel = |c: f64| ((c + m) * 255.0).round() as u8;
-    (channel(r), channel(g), channel(b), 255)
-}
-
-/// Easing of `t` (clamped to 0..1), cubic: slow start, slow end or both.
-fn ease(bytecode: BuiltinFunctionBytecode, t: f64) -> f64 {
-    let t = if t.is_nan() { t } else { t.clamp(0.0, 1.0) };
-    match bytecode {
-        BuiltinFunctionBytecode::EaseIn => t * t * t,
-        BuiltinFunctionBytecode::EaseOut => 1.0 - (1.0 - t).powi(3),
-        _ if t < 0.5 => 4.0 * t * t * t,
-        _ => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
-    }
-}
-
-/// `APICA::Wrap(value, min, max)`: `value` brought into `[min, max)`.
-fn wrap(args: &[Element]) -> OperationResult {
-    let ([value, min, max], kind) = numeric_args(args, "Wrap")?;
-    let empty_range = |lo: &dyn std::fmt::Display, hi: &dyn std::fmt::Display| {
-        Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Invalid range in `APICA::Wrap`: min `{lo}` must be less than max `{hi}`"),
-        )
-    };
-    let value = match kind {
-        NumKind::Float => {
-            let (v, lo, hi) = (value.as_f64(), min.as_f64(), max.as_f64());
-            if lo.is_nan() || hi.is_nan() || lo >= hi || !(hi - lo).is_finite() {
-                return Err(empty_range(&lo, &hi));
-            }
-            // `rem_euclid` can round up to the span itself.
-            let wrapped = lo + (v - lo).rem_euclid(hi - lo);
-            Value::Float(Some(if wrapped >= hi { lo } else { wrapped }))
-        }
-        NumKind::Int => {
-            let (v, lo, hi) = (i128::from(value.as_i64()), i128::from(min.as_i64()), i128::from(max.as_i64()));
-            if lo >= hi {
-                return Err(empty_range(&lo, &hi));
-            }
-            Value::Integer(Some((lo + (v - lo).rem_euclid(hi - lo)) as i64))
-        }
-        NumKind::Uint => {
-            let (v, lo, hi) = (i128::from(value.as_u64()), i128::from(min.as_u64()), i128::from(max.as_u64()));
-            if lo >= hi {
-                return Err(empty_range(&lo, &hi));
-            }
-            Value::UnsignedInteger(Some((lo + (v - lo).rem_euclid(hi - lo)) as u64))
-        }
-    };
-    Ok(Element::init(value))
-}
-
-fn min_greater_than_max(min: impl std::fmt::Display, max: impl std::fmt::Display, func_name: &str) -> Signal {
-    Signal::error(
-        errors::ARGUMENT_ERROR,
-        format!("Invalid range in `APICA::{func_name}`: min `{min}` is greater than max `{max}`"),
-    )
-}
-
-/// `APICA::Min` (`want_max` false) or `APICA::Max`.
-fn min_max(args: &[Element], want_max: bool, func_name: &str) -> OperationResult {
-    let ([a, b], kind) = numeric_args(args, func_name)?;
-    let value = match kind {
-        NumKind::Float => {
-            let (a, b) = (a.as_f64(), b.as_f64());
-            Value::Float(Some(if want_max { a.max(b) } else { a.min(b) }))
-        }
-        NumKind::Int => {
-            let (a, b) = (a.as_i64(), b.as_i64());
-            Value::Integer(Some(if want_max { a.max(b) } else { a.min(b) }))
-        }
-        NumKind::Uint => {
-            let (a, b) = (a.as_u64(), b.as_u64());
-            Value::UnsignedInteger(Some(if want_max { a.max(b) } else { a.min(b) }))
-        }
-    };
-    Ok(Element::init(value))
-}
-
-/// Splits an optional `0x`, `0o` or `0b` prefix (any case) off `digits`.
-fn split_radix(digits: &str) -> (u32, &str) {
-    let lower = digits.get(..2).map(str::to_ascii_lowercase);
-    match lower.as_deref() {
-        Some("0x") => (16, &digits[2..]),
-        Some("0o") => (8, &digits[2..]),
-        Some("0b") => (2, &digits[2..]),
-        _ => (10, digits),
-    }
-}
-
-/// Unsigned magnitude of `digits` (prefix allowed, no sign).
-fn parse_magnitude(digits: &str) -> Option<u64> {
-    let (radix, digits) = split_radix(digits);
-    // `from_str_radix` would accept a sign here.
-    if !digits.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    u64::from_str_radix(digits, radix).ok()
-}
-
-/// `APICA::ParseInt`: decimal, or `0x`, `0o`, `0b` prefixed, with an optional sign.
-pub fn parse_int(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let magnitude = parse_magnitude(digits)?;
-    if negative {
-        if magnitude > 1u64 << 63 {
-            return None;
-        }
-        Some((magnitude as i64).wrapping_neg())
-    } else {
-        i64::try_from(magnitude).ok()
-    }
-}
-
-/// `APICA::ParseUint`: like `parse_int`, `-` refused.
-pub fn parse_uint(text: &str) -> Option<u64> {
-    let text = text.trim();
-    parse_magnitude(text.strip_prefix('+').unwrap_or(text))
-}
-
-/// `APICA::ParseFloat`: a finite decimal number (`1.5`, `-2`, `3e8`).
-pub fn parse_float(text: &str) -> Option<f64> {
-    let text = text.trim();
-    if text.is_empty() || text.chars().any(|c| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E')) {
-        return None;
-    }
-    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn join_log_args(args: &[Element]) -> String {
@@ -945,102 +614,57 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
 
-        B::Abs => {
-            let ([x], _) = numeric_args(args, "Abs")?;
-            Ok(Element::init(match x {
-                Num::Int(v) => Value::Integer(Some(v.wrapping_abs())),
-                Num::Uint(v) => Value::UnsignedInteger(Some(v)),
-                Num::Float(v) => Value::Float(Some(v.abs())),
-            }))
-        }
-        B::Sign => {
-            let ([x], _) = numeric_args(args, "Sign")?;
-            Ok(Element::init(match x {
-                Num::Int(v) => Value::Integer(Some(v.signum())),
-                Num::Uint(v) => Value::UnsignedInteger(Some(v.min(1))),
-                Num::Float(v) => Value::Float(Some(if v == 0.0 || v.is_nan() { v } else { v.signum() })),
-            }))
-        }
-        B::Min => min_max(args, false, "Min"),
-        B::Max => min_max(args, true, "Max"),
-        B::Clamp => {
-            let ([value, min, max], kind) = numeric_args(args, "Clamp")?;
-            let value = match kind {
-                NumKind::Float => {
-                    let (v, lo, hi) = (value.as_f64(), min.as_f64(), max.as_f64());
-                    if lo.is_nan() || hi.is_nan() || lo > hi {
-                        return Err(min_greater_than_max(lo, hi, "Clamp"));
-                    }
-                    Value::Float(Some(v.max(lo).min(hi)))
-                }
-                NumKind::Int => {
-                    let (v, lo, hi) = (value.as_i64(), min.as_i64(), max.as_i64());
-                    if lo > hi {
-                        return Err(min_greater_than_max(lo, hi, "Clamp"));
-                    }
-                    Value::Integer(Some(v.clamp(lo, hi)))
-                }
-                NumKind::Uint => {
-                    let (v, lo, hi) = (value.as_u64(), min.as_u64(), max.as_u64());
-                    if lo > hi {
-                        return Err(min_greater_than_max(lo, hi, "Clamp"));
-                    }
-                    Value::UnsignedInteger(Some(v.clamp(lo, hi)))
-                }
-            };
-            Ok(Element::init(value))
-        }
-        B::Sqrt => {
-            let [x] = float_args(args, "Sqrt")?;
-            if x < 0.0 {
-                return Err(Signal::error(
-                    errors::NEGATIVE_OPERAND_ERROR,
-                    format!("Square root of the negative number `{x}` in `APICA::Sqrt`"),
-                ));
-            }
-            float_value(x.sqrt())
-        }
-        B::Pow => {
-            let [base, exponent] = float_args(args, "Pow")?;
-            float_value(base.powf(exponent))
-        }
-        B::Floor => float_value(float_args::<1>(args, "Floor")?[0].floor()),
-        B::Ceil => float_value(float_args::<1>(args, "Ceil")?[0].ceil()),
-        B::Round => float_value(float_args::<1>(args, "Round")?[0].round()),
-        B::Lerp => {
-            let [a, b, t] = float_args(args, "Lerp")?;
-            float_value(a + (b - a) * t)
-        }
-        B::Sin => float_value(float_args::<1>(args, "Sin")?[0].sin()),
-        B::Cos => float_value(float_args::<1>(args, "Cos")?[0].cos()),
-        B::Tan => float_value(float_args::<1>(args, "Tan")?[0].tan()),
-        B::Atan2 => {
-            let [y, x] = float_args(args, "Atan2")?;
-            float_value(y.atan2(x))
-        }
-        B::ToRadians => float_value(float_args::<1>(args, "ToRadians")?[0].to_radians()),
-        B::ToDegrees => float_value(float_args::<1>(args, "ToDegrees")?[0].to_degrees()),
-        B::Distance => {
-            let [x1, y1, x2, y2] = float_args(args, "Distance")?;
-            float_value((x2 - x1).hypot(y2 - y1))
-        }
-        B::Angle => {
-            let [x1, y1, x2, y2] = float_args(args, "Angle")?;
-            float_value((y2 - y1).atan2(x2 - x1))
-        }
-
-        B::ParseInt => {
-            let text = extract_str(arg(args, 0, "ParseInt")?, "ParseInt")?;
-            Ok(Element::init(Value::Integer(parse_int(text))))
-        }
-        B::ParseUint => {
-            let text = extract_str(arg(args, 0, "ParseUint")?, "ParseUint")?;
-            Ok(Element::init(Value::UnsignedInteger(parse_uint(text))))
-        }
-        B::ParseFloat => {
-            let text = extract_str(arg(args, 0, "ParseFloat")?, "ParseFloat")?;
-            Ok(Element::init(Value::Float(parse_float(text))))
-        }
+        // The computations, shared with the compiler.
+        B::Abs
+        | B::Sign
+        | B::Min
+        | B::Max
+        | B::Clamp
+        | B::Sqrt
+        | B::Pow
+        | B::Floor
+        | B::Ceil
+        | B::Round
+        | B::Lerp
+        | B::Sin
+        | B::Cos
+        | B::Tan
+        | B::Atan2
+        | B::ToRadians
+        | B::ToDegrees
+        | B::Distance
+        | B::Angle
+        | B::ParseInt
+        | B::ParseUint
+        | B::ParseFloat
+        | B::RGBColor
+        | B::RGBAColor
+        | B::HSVColor
+        | B::LerpColor
+        | B::ColorWithAlpha
+        | B::EaseIn
+        | B::EaseOut
+        | B::EaseInOut
+        | B::Wrap
+        | B::MoveTowards
+        | B::Asin
+        | B::Acos
+        | B::Log
+        | B::Exp
+        | B::HexColor
+        | B::GetColorRed
+        | B::GetColorGreen
+        | B::GetColorBlue
+        | B::GetColorAlpha
+        | B::LightenColor
+        | B::DarkenColor
+        | B::InvertColor
+        | B::SmoothStep
+        | B::Fract
+        | B::Hypot
+        | B::Remap
+        | B::FormatFloat => functions::call_function(bytecode, args)
+            .unwrap_or_else(|| Err(Signal::error(errors::ARGUMENT_ERROR, format!("`APICA::{bytecode:?}` is not a computation")))),
 
         B::GetMouseX => float_value(host.get_mouse_position().0),
         B::GetMouseY => float_value(host.get_mouse_position().1),
@@ -1148,88 +772,7 @@ pub fn eval_builtin_function(
             let (wx, wy) = host.get_camera().to_world(mx, my);
             float_value(if bytecode == B::GetMouseWorldX { wx } else { wy })
         }
-        B::RGBColor => {
-            let r = extract_channel(args, 0, "red", "RGBColor")?;
-            let g = extract_channel(args, 1, "green", "RGBColor")?;
-            let b = extract_channel(args, 2, "blue", "RGBColor")?;
-            uint_value(OPAQUE | r << 16 | g << 8 | b)
-        }
-        B::RGBAColor => {
-            let r = extract_channel(args, 0, "red", "RGBAColor")?;
-            let g = extract_channel(args, 1, "green", "RGBAColor")?;
-            let b = extract_channel(args, 2, "blue", "RGBAColor")?;
-            let a = extract_channel(args, 3, "alpha", "RGBAColor")?;
-            uint_value(a << 24 | r << 16 | g << 8 | b)
-        }
-        B::HSVColor => {
-            let hue = extract_f64(arg(args, 0, "HSVColor")?, "HSVColor")?;
-            if !hue.is_finite() {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid hue `{hue}` in `APICA::HSVColor`: expected a finite number of degrees"),
-                ));
-            }
-            let saturation = unit_arg(args, 1, "saturation", "HSVColor")?;
-            let value = unit_arg(args, 2, "value", "HSVColor")?;
-            argb_value(hsv_to_rgb(hue, saturation, value))
-        }
-        B::LerpColor => {
-            let from = extract_color(arg(args, 0, "LerpColor")?, "LerpColor")?;
-            let to = extract_color(arg(args, 1, "LerpColor")?, "LerpColor")?;
-            let t = extract_f64(arg(args, 2, "LerpColor")?, "LerpColor")?;
-            let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-            let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
-            argb_value((mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2), mix(from.3, to.3)))
-        }
-        B::ColorWithAlpha => {
-            let (r, g, b, _) = extract_color(arg(args, 0, "ColorWithAlpha")?, "ColorWithAlpha")?;
-            let alpha = extract_channel(args, 1, "alpha", "ColorWithAlpha")?;
-            argb_value((r, g, b, alpha as u8))
-        }
 
-        B::EaseIn | B::EaseOut | B::EaseInOut => {
-            let name = match bytecode {
-                B::EaseIn => "EaseIn",
-                B::EaseOut => "EaseOut",
-                _ => "EaseInOut",
-            };
-            let [t] = float_args(args, name)?;
-            float_value(ease(bytecode, t))
-        }
-        B::Wrap => wrap(args),
-        B::MoveTowards => {
-            let [current, target, step] = float_args(args, "MoveTowards")?;
-            if step.is_nan() || step < 0.0 {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid max_step `{step}` in `APICA::MoveTowards`: expected a positive number"),
-                ));
-            }
-            let distance = target - current;
-            float_value(if distance.abs() <= step { target } else { current + step.copysign(distance) })
-        }
-        B::Asin | B::Acos => {
-            let name = if bytecode == B::Asin { "Asin" } else { "Acos" };
-            let [x] = float_args(args, name)?;
-            if !(-1.0..=1.0).contains(&x) {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid value `{x}` in `APICA::{name}`: expected -1 to 1"),
-                ));
-            }
-            float_value(if bytecode == B::Asin { x.asin() } else { x.acos() })
-        }
-        B::Log => {
-            let [x] = float_args(args, "Log")?;
-            if x.is_nan() || x <= 0.0 {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid value `{x}` in `APICA::Log`: expected a number above 0"),
-                ));
-            }
-            float_value(x.ln())
-        }
-        B::Exp => float_value(float_args::<1>(args, "Exp")?[0].exp()),
         B::Noise2D => {
             let [x, y] = float_args(args, "Noise2D")?;
             let seed = extract_u64(arg(args, 2, "Noise2D")?, "Noise2D")?;
@@ -1364,11 +907,6 @@ pub fn eval_builtin_function(
             let [px, py, cx, cy, r] =
                 collision_args(args, &[(0, 4)], ["px", "py", "cx", "cy", "radius"], "IsPointInCircle")?;
             bool_value((px - cx).hypot(py - cy) <= r)
-        }
-
-        B::HexColor => {
-            let (r, g, b, a) = extract_color(arg(args, 0, "HexColor")?, "HexColor")?;
-            argb_value((r, g, b, a))
         }
 
         B::OpenFile => {
@@ -1513,28 +1051,6 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
 
-        B::GetColorRed | B::GetColorGreen | B::GetColorBlue | B::GetColorAlpha => {
-            let name = match bytecode {
-                B::GetColorRed => "GetColorRed",
-                B::GetColorGreen => "GetColorGreen",
-                B::GetColorBlue => "GetColorBlue",
-                _ => "GetColorAlpha",
-            };
-            let (r, g, b, a) = extract_color(arg(args, 0, name)?, name)?;
-            uint_value(u64::from(match bytecode {
-                B::GetColorRed => r,
-                B::GetColorGreen => g,
-                B::GetColorBlue => b,
-                _ => a,
-            }))
-        }
-        B::LightenColor => mix_towards(args, 255.0, "LightenColor"),
-        B::DarkenColor => mix_towards(args, 0.0, "DarkenColor"),
-        B::InvertColor => {
-            let (r, g, b, a) = extract_color(arg(args, 0, "InvertColor")?, "InvertColor")?;
-            argb_value((255 - r, 255 - g, 255 - b, a))
-        }
-
         B::DrawPixelAt => {
             let ([x, y], color) = shape_args(args, 2, ["x", "y"], "DrawPixelAt")?;
             host.draw_shape(Shape::boxed(ShapeKind::Rectangle, x, y, 1.0, 1.0, color));
@@ -1639,43 +1155,6 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
 
-        B::SmoothStep => {
-            let [edge0, edge1, x] = float_args(args, "SmoothStep")?;
-            if edge0 == edge1 {
-                return float_value(if x < edge0 { 0.0 } else { 1.0 });
-            }
-            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-            float_value(t * t * (3.0 - 2.0 * t))
-        }
-        B::Fract => {
-            let [x] = float_args(args, "Fract")?;
-            float_value(x - x.floor())
-        }
-        B::Hypot => {
-            let [x, y] = float_args(args, "Hypot")?;
-            float_value(x.hypot(y))
-        }
-        B::Remap => {
-            let [value, from_min, from_max, to_min, to_max] = float_args(args, "Remap")?;
-            if from_min == from_max {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid range in `APICA::Remap`: from_min and from_max are both `{from_min}`"),
-                ));
-            }
-            float_value(to_min + (value - from_min) * (to_max - to_min) / (from_max - from_min))
-        }
-        B::FormatFloat => {
-            let [x] = float_args(args, "FormatFloat")?;
-            let decimals = extract_u64(arg(args, 1, "FormatFloat")?, "FormatFloat")?;
-            if decimals > MAX_DECIMALS {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Invalid decimals `{decimals}` in `APICA::FormatFloat`: expected at most {MAX_DECIMALS}"),
-                ));
-            }
-            Ok(Element::init(Value::string(format!("{x:.*}", decimals as usize))))
-        }
         B::GetActualTimestamp => uint_value(host.get_actual_milli_timestamp() / 1000),
 
         B::DisplayTextAlignedAt => {
@@ -1935,12 +1414,7 @@ pub fn eval_builtin_function(
             if !(tiles.len() as u64).is_multiple_of(columns) {
                 return Err(invalid(format!("{} tiles do not fill rows of {columns}", tiles.len())));
             }
-            let tile = |value: &Value| match value {
-                Value::Integer(Some(v)) => Ok(i128::from(*v)),
-                Value::UnsignedInteger(Some(v)) => Ok(i128::from(*v)),
-                _ => Err(invalid("expected tiles that are integers".to_string())),
-            };
-            let solid = solid.iter().map(tile).collect::<Result<HashSet<i128>, Signal>>()?;
+            let solid = solid.iter().map(|v| tile(v, name)).collect::<Result<HashSet<i128>, Signal>>()?;
             let map = geometry::TileGrid {
                 columns: columns as usize,
                 rows: (tiles.len() as u64 / columns) as usize,
@@ -1948,13 +1422,122 @@ pub fn eval_builtin_function(
             };
             let mut obstacles = Vec::new();
             for (index, rectangle) in map.cells_on_the_way((x, y, width, height), (dx, dy)) {
-                if solid.contains(&tile(&tiles[index])?) {
+                if solid.contains(&tile(&tiles[index], name)?) {
                     obstacles.push(rectangle);
                 }
             }
             let moved = geometry::move_rect((x, y, width, height), (dx, dy), &obstacles);
             Ok(Element::init(move_result_value(moved)))
         }
+        B::FindPath => {
+            let name = "FindPath";
+            let tiles = list_items(arg(args, 0, name)?, "tiles", name)?;
+            let columns = extract_u64(arg(args, 1, name)?, name)?;
+            let start = extract_u64(arg(args, 2, name)?, name)?;
+            let end = extract_u64(arg(args, 3, name)?, name)?;
+            let solid = list_items(arg(args, 4, name)?, "solid tiles", name)?;
+            let invalid = |reason: String| {
+                Signal::error(errors::ARGUMENT_ERROR, format!("Invalid path in `APICA::{name}`: {reason}"))
+            };
+            if columns == 0 {
+                return Err(invalid("expected at least one column".to_string()));
+            }
+            if !(tiles.len() as u64).is_multiple_of(columns) {
+                return Err(invalid(format!("{} tiles do not fill rows of {columns}", tiles.len())));
+            }
+            let cell = |index: u64| {
+                usize::try_from(index)
+                    .ok()
+                    .filter(|&i| i < tiles.len())
+                    .ok_or_else(|| invalid(format!("there is no tile `{index}` among the {} tiles", tiles.len())))
+            };
+            let ends = (cell(start)?, cell(end)?);
+            let solid = solid.iter().map(|v| tile(v, name)).collect::<Result<HashSet<i128>, Signal>>()?;
+            let is_solid: Vec<bool> = tiles
+                .iter()
+                .map(|value| Ok(solid.contains(&tile(value, name)?)))
+                .collect::<Result<_, Signal>>()?;
+            let path = geometry::find_path(columns as usize, tiles.len(), ends, |i| is_solid[i]);
+            Ok(Element::init(Value::List(Box::new(ListValue {
+                items: Some(path.unwrap_or_default().into_iter().map(|i| Value::UnsignedInteger(Some(i as u64))).collect()),
+                r#type: TypeValue::new(TypeBytecode::UnsignedInt, false),
+            }))))
+        }
+
+        // Run by the virtual machine, which keeps the timers (see `VirtualMachine::call_timer_function`).
+        B::After | B::Every | B::Tween | B::CancelTimer | B::IsTimerActive => Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("`APICA::{bytecode:?}` needs the virtual machine"),
+        )),
+
+        B::ParticleConfig => Ok(Element::init(Value::Struct(Box::new(StructValue {
+            name: PARTICLE_CONFIG_STRUCT_NAME.into(),
+            fields: Some(PARTICLE_CONFIG_FIELDS.iter().map(|field| (field.name.into(), field.default_value())).collect()),
+        })))),
+        B::EmitParticles => {
+            let name = "EmitParticles";
+            let x = extract_f64(arg(args, 0, name)?, name)?;
+            let y = extract_f64(arg(args, 1, name)?, name)?;
+            if !(x.is_finite() && y.is_finite()) {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Invalid position in `APICA::{name}`: expected finite numbers"),
+                ));
+            }
+            let settings = particle_settings(arg(args, 2, name)?, name)?;
+            host.emit_particles((x, y), &settings);
+            Ok(Element::init(Value::Null))
+        }
+        B::DrawParticles => {
+            host.draw_particles();
+            Ok(Element::init(Value::Null))
+        }
+        B::ClearParticles => {
+            host.clear_particles();
+            Ok(Element::init(Value::Null))
+        }
+        B::GetParticleCount => uint_value(host.particle_count() as u64),
+
+        B::BindAction => {
+            use apica_common::constants::gamepad::ApicaGamepadButton;
+            let name = "BindAction";
+            let action = extract_str(arg(args, 0, name)?, name)?;
+            let members = |index: usize, what: &str, enum_name: &str, is_member: fn(u64) -> bool| {
+                list_items(arg(args, index, name)?, what, name)?
+                    .iter()
+                    .map(|item| {
+                        let value = extract_u64(&Element::init(item.clone()), name)?;
+                        if is_member(value) { Ok(value) } else { Err(not_a_member(what, value, enum_name, name)) }
+                    })
+                    .collect::<Result<Vec<u64>, Signal>>()
+            };
+            let keys = members(1, "key", "Key", |v| ApicaKey::from_u64(v).is_some())?;
+            let buttons = members(2, "button", "GamepadButton", |v| ApicaGamepadButton::from_u64(v).is_some())?;
+            host.bind_action(action, keys, buttons);
+            Ok(Element::init(Value::Null))
+        }
+        B::IsActionPressed | B::IsActionJustPressed | B::IsActionJustReleased | B::IsActionReleased => {
+            let name = match bytecode {
+                B::IsActionPressed => "IsActionPressed",
+                B::IsActionJustPressed => "IsActionJustPressed",
+                B::IsActionJustReleased => "IsActionJustReleased",
+                _ => "IsActionReleased",
+            };
+            let action = extract_str(arg(args, 0, name)?, name)?;
+            let Some(state) = host.action_state(action) else {
+                return Err(Signal::error(
+                    errors::ARGUMENT_ERROR,
+                    format!("Unknown action `{action}` in `APICA::{name}`: bind it with `APICA::BindAction`"),
+                ));
+            };
+            bool_value(match bytecode {
+                B::IsActionPressed => state.pressed,
+                B::IsActionJustPressed => state.just_pressed,
+                B::IsActionJustReleased => state.just_released,
+                _ => !state.pressed,
+            })
+        }
+
         B::GetAnimationFrame => {
             let name = "GetAnimationFrame";
             let first = extract_u64(arg(args, 0, name)?, name)?;
@@ -2023,9 +1606,6 @@ fn not_a_member(what: &str, value: u64, enum_name: &str, func_name: &str) -> Sig
     )
 }
 
-/// Most decimals of `APICA::FormatFloat`.
-const MAX_DECIMALS: u64 = 20;
-
 /// Members of `APICA::GamepadButton` or `APICA::GamepadAxis`: the gamepad number and
 /// the member, checked.
 fn gamepad_args(args: &[Element], func_name: &str, is_axis: bool) -> Result<(u64, u64), Signal> {
@@ -2057,6 +1637,64 @@ fn list_items<'a>(el: &'a Element, what: &str, func_name: &str) -> Result<&'a [V
         _ => "expected a list of numbers",
     };
     Err(Signal::error(errors::ARGUMENT_ERROR, format!("Invalid {what} in `APICA::{func_name}`: {reason}")))
+}
+
+/// A tile of a map: an integer.
+fn tile(value: &Value, func_name: &str) -> Result<i128, Signal> {
+    match value {
+        Value::Integer(Some(v)) => Ok(i128::from(*v)),
+        Value::UnsignedInteger(Some(v)) => Ok(i128::from(*v)),
+        _ => Err(Signal::error(
+            errors::ARGUMENT_ERROR,
+            format!("Invalid tile in `APICA::{func_name}`: expected tiles that are integers"),
+        )),
+    }
+}
+
+/// The settings held by an instance of `APICA::ParticleConfig`, checked.
+fn particle_settings(config: &Element, func_name: &str) -> Result<ParticleSettings, Signal> {
+    let invalid = |reason: String| {
+        Signal::error(errors::ARGUMENT_ERROR, format!("Invalid particles in `APICA::{func_name}`: {reason}"))
+    };
+    let Value::Struct(config) = &config.value else {
+        return Err(invalid("expected a configuration".to_string()));
+    };
+    let Some(fields) = &config.fields else {
+        return Err(invalid("the configuration is null".to_string()));
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(field, _)| **field == *name)
+            .map(|(_, value)| Element::init(value.clone()))
+            .ok_or_else(|| invalid(format!("`{name}` is missing")))
+    };
+    let number = |name: &str| {
+        let value = extract_f64(&field(name)?, func_name)?;
+        if value.is_finite() { Ok(value) } else { Err(invalid(format!("`{name}` must be a finite number"))) }
+    };
+    let length = |name: &str| {
+        let value = number(name)?;
+        if value < 0.0 { Err(invalid(format!("`{name}` cannot be negative, got {value}"))) } else { Ok(value) }
+    };
+    // `min` and `max` in any order.
+    let range = |name: &str| {
+        let (a, b) = (length(&format!("{name}_min"))?, length(&format!("{name}_max"))?);
+        Ok::<_, Signal>((a.min(b), a.max(b)))
+    };
+    Ok(ParticleSettings {
+        count: extract_u64(&field("count")?, func_name)?,
+        life: range("life")?,
+        speed: range("speed")?,
+        angle: number("angle")?,
+        spread: number("spread")?,
+        gravity: number("gravity")?,
+        size: (length("size_start")?, length("size_end")?),
+        color: (
+            extract_color(&field("color_start")?, func_name)?,
+            extract_color(&field("color_end")?, func_name)?,
+        ),
+    })
 }
 
 /// The rectangles of the list argument `what`: `[x, y, width, height, x…]`, finite
@@ -2119,15 +1757,6 @@ fn angle_arg(args: &[Element], index: usize, name: &str, func_name: &str) -> Res
     Ok(v)
 }
 
-/// A `0xAARRGGBB` colour mixed towards `target` (0 or 255 on each channel) by `amount`,
-/// its alpha kept.
-fn mix_towards(args: &[Element], target: f64, func_name: &str) -> OperationResult {
-    let (r, g, b, a) = extract_color(arg(args, 0, func_name)?, func_name)?;
-    let amount = unit_arg(args, 1, "amount", func_name)?;
-    let mix = |c: u8| (f64::from(c) + (target - f64::from(c)) * amount).round() as u8;
-    argb_value((mix(r), mix(g), mix(b), a))
-}
-
 /// An error of a canvas builtin.
 fn canvas_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
     Signal::error(errors::ARGUMENT_ERROR, format!("{reason} in `APICA::{func_name}`"))
@@ -2150,118 +1779,13 @@ pub fn eval_builtin_method(
         if items.is_empty() {
             return Err(Signal::error(
                 errors::INDEX_OUT_OF_BOUNDS_ERROR,
-                "Method `random_choice` called on an empty list",
+                "Method `randomChoice` called on an empty list",
             ));
         }
         let index = host.rng().below(items.len() as u64) as usize;
         return Ok(Element::init(items[index].clone()));
     }
-    eval_pure_method(receiver, method, args)
-}
-
-/// Argument `index` of the method `name`.
-fn method_arg(args: &[Element], index: usize, method: BuiltinMethodBytecode) -> Result<&Element, Signal> {
-    args.get(index).ok_or_else(|| {
-        Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Missing argument #{} of `{}`", index + 1, method.source_name()),
-        )
-    })
-}
-
-/// Error of a method called on a value it does not take.
-fn wrong_receiver(receiver: &Element, method: BuiltinMethodBytecode) -> Signal {
-    let name = method.source_name();
-    if receiver.value.is_null() {
-        return Signal::null_method_error(name);
-    }
-    Signal::error(
-        errors::METHOD_ERROR,
-        format!(
-            "Method `{name}` is only available on {}",
-            apica_common::operations::methods::receivers(method)
-        ),
-    )
-}
-
-fn receiver_str(receiver: &Element, method: BuiltinMethodBytecode) -> Result<&str, Signal> {
-    match &receiver.value {
-        Value::String(Some(s)) => Ok(s),
-        _ => Err(wrong_receiver(receiver, method)),
-    }
-}
-
-/// Items and element type of a list receiver.
-fn receiver_list(receiver: &Element, method: BuiltinMethodBytecode) -> Result<(&Vec<Value>, &TypeValue), Signal> {
-    match &receiver.value {
-        Value::List(list) => match &list.items {
-            Some(items) => Ok((items, &list.r#type)),
-            None => Err(Signal::null_method_error(method.source_name())),
-        },
-        _ => Err(wrong_receiver(receiver, method)),
-    }
-}
-
-fn receiver_dict(receiver: &Element, method: BuiltinMethodBytecode) -> Result<&apica_common::values::dict_value::DictValue, Signal> {
-    match &receiver.value {
-        Value::Dict(dict) if dict.entries.is_some() => Ok(dict),
-        Value::Dict(_) => Err(Signal::null_method_error(method.source_name())),
-        _ => Err(wrong_receiver(receiver, method)),
-    }
-}
-
-/// A `string` or `char` argument of a string method.
-fn text_arg(el: &Element, method: BuiltinMethodBytecode) -> Result<String, Signal> {
-    match &el.value {
-        Value::String(Some(s)) => Ok(s.to_string()),
-        Value::Character(Some(c)) => Ok(char::from_u32(*c).map(String::from).unwrap_or_default()),
-        Value::Null | Value::String(None) | Value::Character(None) => Err(Signal::not_nullable_operation_error()),
-        _ => Err(Signal::error(
-            errors::TYPE_ERROR,
-            format!("Method `{}` expects a <string> or a <char>", method.source_name()),
-        )),
-    }
-}
-
-/// Character index `arg` in a text of `len` characters, from the end when negative;
-/// `len` (the end) included.
-fn char_position(arg: &Element, len: usize, method: BuiltinMethodBytecode) -> Result<usize, Signal> {
-    let raw = match arg.value {
-        Value::Integer(Some(i)) => i128::from(i),
-        Value::UnsignedInteger(Some(u)) => i128::from(u),
-        _ => return Err(Signal::error(errors::INDEX_ERROR, "Index must be an <int> or a <uint>")),
-    };
-    let len = len as i128;
-    let resolved = if raw < 0 { len + raw } else { raw };
-    if !(0..=len).contains(&resolved) {
-        return Err(Signal::error(
-            errors::INDEX_OUT_OF_BOUNDS_ERROR,
-            format!("Index {raw} out of bounds in `{}`", method.source_name()),
-        ));
-    }
-    Ok(resolved as usize)
-}
-
-/// Whether two values are equal for `contains` and `index_of`, like `==`.
-fn values_equal(a: &Value, b: &Element) -> bool {
-    apica_common::operations::equals(&Element::init(a.clone()), b)
-        .is_ok_and(|e| matches!(e.value, Value::Boolean(Some(true))))
-}
-
-/// A total order of dictionary keys, for `keys` and `values`: numbers, then booleans,
-/// characters and strings.
-pub fn dict_key_order(a: &DictKey, b: &DictKey) -> std::cmp::Ordering {
-    let rank = |k: &DictKey| match k {
-        DictKey::Integer(i) => (0, i128::from(*i)),
-        DictKey::UnsignedInteger(u) => (0, i128::from(*u)),
-        DictKey::Boolean(b) => (1, i128::from(*b)),
-        DictKey::Character(c) => (2, i128::from(*c)),
-        DictKey::String(_) => (3, 0),
-    };
-    match (a, b) {
-        (DictKey::String(x), DictKey::String(y)) => x.cmp(y),
-        _ => rank(a).cmp(&rank(b)),
-    }
+    call_method(receiver, method, args)
 }
 
 /// The values a `foreach` goes through, the next one last: the items of a list, the keys
@@ -2303,530 +1827,8 @@ pub fn iterator_items(collection: Value, with_keys: bool) -> Result<Vec<Value>, 
     }
 }
 
-fn string_list(items: Vec<Value>) -> Value {
-    Value::List(Box::new(ListValue {
-        items: Some(items),
-        r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false),
-    }))
-}
-
-/// The methods that need nothing but their receiver and arguments.
-fn eval_pure_method(receiver: &Element, method: BuiltinMethodBytecode, args: &[Element]) -> OperationResult {
-    use BuiltinMethodBytecode as M;
-    let result = match method {
-        M::Contains => match &receiver.value {
-            Value::List(_) => {
-                let needle = method_arg(args, 0, method)?;
-                Value::Boolean(Some(receiver_list(receiver, method)?.0.iter().any(|v| values_equal(v, needle))))
-            }
-            _ => {
-                let text = receiver_str(receiver, method)?;
-                Value::Boolean(Some(text.contains(&text_arg(method_arg(args, 0, method)?, method)?)))
-            }
-        },
-        M::StartsWith => {
-            let text = receiver_str(receiver, method)?;
-            Value::Boolean(Some(text.starts_with(&text_arg(method_arg(args, 0, method)?, method)?)))
-        }
-        M::EndsWith => {
-            let text = receiver_str(receiver, method)?;
-            Value::Boolean(Some(text.ends_with(&text_arg(method_arg(args, 0, method)?, method)?)))
-        }
-        M::ToUpper => Value::string(receiver_str(receiver, method)?.to_uppercase()),
-        M::ToLower => Value::string(receiver_str(receiver, method)?.to_lowercase()),
-        M::Trim => Value::string(receiver_str(receiver, method)?.trim()),
-        M::Split => {
-            let text = receiver_str(receiver, method)?;
-            let separator = text_arg(method_arg(args, 0, method)?, method)?;
-            let parts: Vec<Value> = if separator.is_empty() {
-                text.chars().map(|c| Value::string(c.to_string())).collect()
-            } else {
-                text.split(separator.as_str()).map(Value::string).collect()
-            };
-            string_list(parts)
-        }
-        M::Replace => {
-            let text = receiver_str(receiver, method)?;
-            let from = text_arg(method_arg(args, 0, method)?, method)?;
-            let to = text_arg(method_arg(args, 1, method)?, method)?;
-            if from.is_empty() {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    "Method `replace` cannot replace an empty text",
-                ));
-            }
-            Value::string(text.replace(&from, &to))
-        }
-        M::Substring => {
-            let text = receiver_str(receiver, method)?;
-            let len = text.chars().count();
-            let start = char_position(method_arg(args, 0, method)?, len, method)?;
-            let end = char_position(method_arg(args, 1, method)?, len, method)?;
-            if start > end {
-                return Err(Signal::error(
-                    errors::INDEX_OUT_OF_BOUNDS_ERROR,
-                    format!("Invalid range in `substring`: start {start} is after end {end}"),
-                ));
-            }
-            Value::string(text.chars().skip(start).take(end - start).collect::<String>())
-        }
-        M::IndexOf => match &receiver.value {
-            Value::List(_) => {
-                let needle = method_arg(args, 0, method)?;
-                let items = receiver_list(receiver, method)?.0;
-                Value::UnsignedInteger(items.iter().position(|v| values_equal(v, needle)).map(|i| i as u64))
-            }
-            _ => {
-                let text = receiver_str(receiver, method)?;
-                let needle = text_arg(method_arg(args, 0, method)?, method)?;
-                Value::UnsignedInteger(text.find(&needle).map(|byte| text[..byte].chars().count() as u64))
-            }
-        },
-        M::Keys | M::Values => {
-            let dict = receiver_dict(receiver, method)?;
-            let mut entries: Vec<(&DictKey, &Value)> = dict.entries.iter().flatten().collect();
-            entries.sort_by(|a, b| dict_key_order(a.0, b.0));
-            let (items, r#type) = if method == M::Keys {
-                let mut key_type = dict.key_type.clone();
-                key_type.is_nullable = false;
-                (entries.iter().map(|(k, _)| k.to_value()).collect(), key_type)
-            } else {
-                (entries.iter().map(|(_, v)| (*v).clone()).collect(), dict.value_type.clone())
-            };
-            Value::List(Box::new(ListValue { items: Some(items), r#type }))
-        }
-        M::HasKey => {
-            let dict = receiver_dict(receiver, method)?;
-            let key = method_arg(args, 0, method)?;
-            let found = apica_common::operations::convert(key, &dict.key_type, true)
-                .ok()
-                .and_then(|k| DictKey::from_value(&k.value).ok())
-                .is_some_and(|k| dict.entries.as_ref().is_some_and(|e| e.contains_key(&k)));
-            Value::Boolean(Some(found))
-        }
-        // A null receiver is written `null`, like a null attribute.
-        M::Serialize => Value::string(apica_common::operations::serialize(&receiver.value)?),
-        M::Deserialize => match &receiver.value {
-            Value::String(Some(text)) => apica_common::operations::deserialize(text)?,
-            Value::Null | Value::String(None) => return Err(Signal::null_method_error(method.source_name())),
-            _ => return Err(wrong_receiver(receiver, method)),
-        },
-        M::Join => {
-            let items = receiver_list(receiver, method)?.0;
-            let separator = text_arg(method_arg(args, 0, method)?, method)?;
-            let text_type = TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false);
-            let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                // Like `as string`; a null element is written `null`.
-                let part = match apica_common::operations::convert(&Element::init(item.clone()), &text_type, false) {
-                    Ok(Element { value: Value::String(Some(s)), .. }) => s.to_string(),
-                    _ if item.is_null() => "null".to_string(),
-                    _ => apica_common::operations::repr(&Element::init(item.clone())),
-                };
-                parts.push(part);
-            }
-            checked_text(parts.join(&separator), method)?
-        }
-        M::Repeat => {
-            let text = receiver_str(receiver, method)?;
-            let count = count_arg(method_arg(args, 0, method)?, method)?;
-            if text.len().saturating_mul(count) > MAX_TEXT_BYTES {
-                return Err(too_long(method));
-            }
-            Value::string(text.repeat(count))
-        }
-        M::PadLeft | M::PadRight => {
-            let text = receiver_str(receiver, method)?;
-            let width = count_arg(method_arg(args, 0, method)?, method)?;
-            let fill = text_arg(method_arg(args, 1, method)?, method)?;
-            let mut fill_chars = fill.chars();
-            let (Some(fill), None) = (fill_chars.next(), fill_chars.next()) else {
-                return Err(Signal::error(
-                    errors::ARGUMENT_ERROR,
-                    format!("Method `{}` fills with a single character", method.source_name()),
-                ));
-            };
-            let missing = width.saturating_sub(text.chars().count());
-            if text.len().saturating_add(missing.saturating_mul(fill.len_utf8())) > MAX_TEXT_BYTES {
-                return Err(too_long(method));
-            }
-            let padding: String = std::iter::repeat_n(fill, missing).collect();
-            Value::string(if method == M::PadLeft { padding + text } else { format!("{text}{padding}") })
-        }
-        M::CharAt => {
-            let text = receiver_str(receiver, method)?;
-            let len = text.chars().count();
-            let index = char_position(method_arg(args, 0, method)?, len, method)?;
-            match text.chars().nth(index) {
-                Some(c) => Value::Character(Some(c as u32)),
-                None => {
-                    return Err(Signal::error(
-                        errors::INDEX_OUT_OF_BOUNDS_ERROR,
-                        format!("Index {index} out of bounds in `char_at`"),
-                    ));
-                }
-            }
-        }
-        M::Chars => {
-            let text = receiver_str(receiver, method)?;
-            Value::List(Box::new(ListValue {
-                items: Some(text.chars().map(|c| Value::Character(Some(c as u32))).collect()),
-                r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::Char, false),
-            }))
-        }
-        M::Count => match &receiver.value {
-            Value::List(_) => {
-                let needle = method_arg(args, 0, method)?;
-                let items = receiver_list(receiver, method)?.0;
-                Value::UnsignedInteger(Some(items.iter().filter(|v| values_equal(v, needle)).count() as u64))
-            }
-            _ => {
-                let text = receiver_str(receiver, method)?;
-                let needle = text_arg(method_arg(args, 0, method)?, method)?;
-                if needle.is_empty() {
-                    return Err(Signal::error(errors::ARGUMENT_ERROR, "Method `count` cannot count an empty text"));
-                }
-                Value::UnsignedInteger(Some(text.matches(needle.as_str()).count() as u64))
-            }
-        },
-        M::LastIndexOf => match &receiver.value {
-            Value::List(_) => {
-                let needle = method_arg(args, 0, method)?;
-                let items = receiver_list(receiver, method)?.0;
-                Value::UnsignedInteger(items.iter().rposition(|v| values_equal(v, needle)).map(|i| i as u64))
-            }
-            _ => {
-                let text = receiver_str(receiver, method)?;
-                let needle = text_arg(method_arg(args, 0, method)?, method)?;
-                Value::UnsignedInteger(text.rfind(&needle).map(|byte| text[..byte].chars().count() as u64))
-            }
-        },
-        M::IsDigit | M::IsAlpha | M::IsWhitespace => {
-            let test = |c: char| match method {
-                M::IsDigit => c.is_ascii_digit(),
-                M::IsAlpha => c.is_alphabetic(),
-                _ => c.is_whitespace(),
-            };
-            let matches = match &receiver.value {
-                Value::Character(Some(c)) => char::from_u32(*c).is_some_and(test),
-                // Every character, and at least one.
-                Value::String(Some(s)) => !s.is_empty() && s.chars().all(test),
-                Value::Null | Value::Character(None) | Value::String(None) => {
-                    return Err(Signal::null_method_error(method.source_name()));
-                }
-                _ => return Err(wrong_receiver(receiver, method)),
-            };
-            Value::Boolean(Some(matches))
-        }
-        M::TrimStart => Value::string(receiver_str(receiver, method)?.trim_start()),
-        M::TrimEnd => Value::string(receiver_str(receiver, method)?.trim_end()),
-        M::Slice => {
-            let (items, r#type) = receiver_list(receiver, method)?;
-            let start = char_position(method_arg(args, 0, method)?, items.len(), method)?;
-            let end = char_position(method_arg(args, 1, method)?, items.len(), method)?;
-            if start > end {
-                return Err(Signal::error(
-                    errors::INDEX_OUT_OF_BOUNDS_ERROR,
-                    format!("Invalid range in `slice`: start {start} is after end {end}"),
-                ));
-            }
-            Value::List(Box::new(ListValue { items: Some(items[start..end].to_vec()), r#type: r#type.clone() }))
-        }
-        M::First | M::Last | M::Min | M::Max => {
-            let (items, r#type) = receiver_list(receiver, method)?;
-            let found = match method {
-                M::First => items.first(),
-                M::Last => items.last(),
-                _ => {
-                    for item in items {
-                        // Checked first, like `sort`.
-                        apica_common::operations::methods::compare_values(item, item)?;
-                    }
-                    let mut best: Option<&Value> = None;
-                    for item in items {
-                        let better = match best {
-                            None => true,
-                            Some(current) => {
-                                let order = apica_common::operations::methods::compare_values(item, current)?;
-                                if method == M::Min { order.is_lt() } else { order.is_gt() }
-                            }
-                        };
-                        if better {
-                            best = Some(item);
-                        }
-                    }
-                    best
-                }
-            };
-            match found {
-                Some(value) => value.clone(),
-                // An empty list: `null` of the element type.
-                None => {
-                    let mut nullable = r#type.clone();
-                    nullable.is_nullable = true;
-                    apica_common::operations::convert(&Element::init(Value::Null), &nullable, true)?.value
-                }
-            }
-        }
-        M::Sum => {
-            use apica_common::bytecodes::TypeBytecode as T;
-            let (items, r#type) = receiver_list(receiver, method)?;
-            let mut total = match r#type.kind {
-                T::Int => Value::Integer(Some(0)),
-                T::UnsignedInt => Value::UnsignedInteger(Some(0)),
-                T::Float => Value::Float(Some(0.0)),
-                // `list<any>`: its first element gives the kind.
-                T::Any => match items.first() {
-                    Some(Value::Integer(_)) => Value::Integer(Some(0)),
-                    Some(Value::UnsignedInteger(_)) => Value::UnsignedInteger(Some(0)),
-                    _ => Value::Float(Some(0.0)),
-                },
-                _ => return Err(wrong_receiver(receiver, method)),
-            };
-            for item in items {
-                if !matches!(item, Value::Integer(Some(_)) | Value::UnsignedInteger(Some(_)) | Value::Float(Some(_))) {
-                    if item.is_null() {
-                        return Err(Signal::null_operation_error("sum"));
-                    }
-                    return Err(Signal::error(
-                        errors::TYPE_ERROR,
-                        format!("Method `sum` cannot add {}", apica_common::operations::repr(&Element::init(item.clone()))),
-                    ));
-                }
-                total = apica_common::operations::add(&Element::init(total), &Element::init(item.clone()))?.value;
-            }
-            total
-        }
-        M::ToInt => Value::Integer(parse_int(receiver_str(receiver, method)?)),
-        M::ToUint => Value::UnsignedInteger(parse_uint(receiver_str(receiver, method)?)),
-        M::ToFloat => Value::Float(parse_float(receiver_str(receiver, method)?)),
-        M::Get => {
-            let dict = receiver_dict(receiver, method)?;
-            let key = method_arg(args, 0, method)?;
-            let default = method_arg(args, 1, method)?;
-            let found = apica_common::operations::convert(key, &dict.key_type, true)
-                .ok()
-                .and_then(|k| DictKey::from_value(&k.value).ok())
-                .and_then(|k| dict.entries.as_ref().and_then(|e| e.get(&k)).cloned());
-            match found {
-                Some(value) => value,
-                None => apica_common::operations::convert(default, &dict.value_type, true)
-                    .map_err(|_| {
-                        Signal::error(
-                            errors::TYPE_ERROR,
-                            format!(
-                                "Default of `get` must be {}",
-                                apica_common::operations::repr_type(&dict.value_type)
-                            ),
-                        )
-                    })?
-                    .value,
-            }
-        }
-        _ => return eval_receiver_method(receiver, method),
-    };
-    Ok(Element::init(result))
-}
-
-/// Longest text `repeat`, `pad_left`, `pad_right` and `join` make: 16 MiB.
-const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
-
-fn too_long(method: BuiltinMethodBytecode) -> Signal {
-    Signal::error(
-        errors::ARGUMENT_ERROR,
-        format!("Method `{}` would make a text longer than 16 MiB", method.source_name()),
-    )
-}
-
-fn checked_text(text: String, method: BuiltinMethodBytecode) -> Result<Value, Signal> {
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(too_long(method));
-    }
-    Ok(Value::string(text))
-}
-
-/// A count or a width: an `int` or a `uint`, not negative.
-fn count_arg(arg: &Element, method: BuiltinMethodBytecode) -> Result<usize, Signal> {
-    match arg.value {
-        Value::UnsignedInteger(Some(u)) => Ok(usize::try_from(u).unwrap_or(usize::MAX)),
-        Value::Integer(Some(i)) if i >= 0 => Ok(usize::try_from(i).unwrap_or(usize::MAX)),
-        Value::Integer(Some(i)) => Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Method `{}` cannot take a negative count ({i})", method.source_name()),
-        )),
-        Value::Null | Value::Integer(None) | Value::UnsignedInteger(None) => {
-            Err(Signal::null_operation_error(method.source_name()))
-        }
-        _ => Err(Signal::error(errors::TYPE_ERROR, format!("Method `{}` expects an <int> or a <uint>", method.source_name()))),
-    }
-}
-
-/// The methods without arguments of the first bytecode versions.
-fn eval_receiver_method(receiver: &Element, method: BuiltinMethodBytecode) -> OperationResult {
-    use BuiltinMethodBytecode as M;
-    match method {
-        M::Length => match &receiver.value {
-            Value::String(Some(s)) => Ok(Element::init(Value::UnsignedInteger(Some(
-                s.chars().count() as u64,
-            )))),
-            Value::List(l) => {
-                let len = l
-                    .items
-                    .as_ref()
-                    .ok_or_else(|| Signal::null_method_error("length"))?
-                    .len();
-                Ok(Element::init(Value::UnsignedInteger(Some(len as u64))))
-            }
-            Value::Dict(d) => {
-                let len = d
-                    .entries
-                    .as_ref()
-                    .ok_or_else(|| Signal::null_method_error("length"))?
-                    .len();
-                Ok(Element::init(Value::UnsignedInteger(Some(len as u64))))
-            }
-            Value::Null | Value::String(None) => Err(Signal::null_method_error("length")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "Method `length` is only available on string, list, or dict",
-            )),
-        },
-        M::IsEmpty => match &receiver.value {
-            Value::String(Some(s)) => Ok(Element::init(Value::Boolean(Some(s.is_empty())))),
-            Value::List(l) => {
-                let empty = l
-                    .items
-                    .as_ref()
-                    .ok_or_else(|| Signal::null_method_error("is_empty"))?
-                    .is_empty();
-                Ok(Element::init(Value::Boolean(Some(empty))))
-            }
-            Value::Dict(d) => {
-                let empty = d
-                    .entries
-                    .as_ref()
-                    .ok_or_else(|| Signal::null_method_error("is_empty"))?
-                    .is_empty();
-                Ok(Element::init(Value::Boolean(Some(empty))))
-            }
-            Value::Null | Value::String(None) => Err(Signal::null_method_error("is_empty")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "Method `is_empty` is only available on string, list, or dict",
-            )),
-        },
-        M::BinaryRepresentation => match &receiver.value {
-            Value::Integer(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0b{:b}", *v as u64))))
-            }
-            Value::UnsignedInteger(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0b{v:b}"))))
-            }
-            Value::Character(Some(v)) => Ok(Element::init(Value::string(format!("0b{v:b}")))),
-            Value::Null
-            | Value::Integer(None)
-            | Value::UnsignedInteger(None)
-            | Value::Character(None) => Err(Signal::null_method_error("bin_repr")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`bin_repr` requires an integer or char",
-            )),
-        },
-        M::OctalRepresentation => match &receiver.value {
-            Value::Integer(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0o{:o}", *v as u64))))
-            }
-            Value::UnsignedInteger(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0o{v:o}"))))
-            }
-            Value::Character(Some(v)) => Ok(Element::init(Value::string(format!("0o{v:o}")))),
-            Value::Null
-            | Value::Integer(None)
-            | Value::UnsignedInteger(None)
-            | Value::Character(None) => Err(Signal::null_method_error("oct_repr")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`oct_repr` requires an integer or char",
-            )),
-        },
-        M::HexadecimalRepresentation => match &receiver.value {
-            Value::Integer(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0x{:x}", *v as u64))))
-            }
-            Value::UnsignedInteger(Some(v)) => {
-                Ok(Element::init(Value::string(format!("0x{v:x}"))))
-            }
-            Value::Character(Some(v)) => Ok(Element::init(Value::string(format!("0x{v:x}")))),
-            Value::Null
-            | Value::Integer(None)
-            | Value::UnsignedInteger(None)
-            | Value::Character(None) => Err(Signal::null_method_error("hex_repr")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`hex_repr` requires an integer or char",
-            )),
-        },
-        M::Name => match &receiver.value {
-            Value::Error(e) => Ok(Element::init(Value::String(
-                e.name.as_deref().map(Into::into),
-            ))),
-            Value::Null => Err(Signal::null_method_error("name")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`name` requires an error value"
-            )),
-        },
-        M::Details => match &receiver.value {
-            Value::Error(e) => Ok(Element::init(Value::String(
-                e.details.as_deref().map(Into::into),
-            ))),
-            Value::Null => Err(Signal::null_method_error("details")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`details` requires an error value",
-            )),
-        },
-        M::StackTrace => match &receiver.value {
-            Value::Error(e) => {
-                let items = e
-                    .stack_trace
-                    .iter()
-                    .map(|s| Value::string(s.as_str()))
-                    .collect();
-                Ok(Element::init(Value::List(Box::new(ListValue {
-                    items: Some(items),
-                    r#type: TypeValue::new(apica_common::bytecodes::TypeBytecode::String, false),
-                }))))
-            }
-            Value::Null => Err(Signal::null_method_error("stack_trace")),
-            _ => Err(Signal::error(
-                errors::METHOD_ERROR,
-                "`stack_trace` requires an error value",
-            )),
-        },
-        // Methods modifying their receiver run on a place (`BuiltinMethodCallOnPlace`).
-        M::Push | M::Pop | M::Insert | M::RemoveAt | M::Remove | M::Clear | M::Reverse | M::Sort
-        | M::Shuffle | M::Extend | M::Fill | M::Merge => Err(Signal::error(
-            errors::METHOD_ERROR,
-            format!("Method `{}` modifies its receiver: call it on a variable", method.source_name()),
-        )),
-        // Run by the virtual machine, which calls the function they take.
-        M::Map | M::Filter | M::Find | M::Any | M::All | M::SortBy => Err(Signal::error(
-            errors::ARGUMENT_ERROR,
-            format!("Method `{}` takes a function", method.source_name()),
-        )),
-        // Handled by `eval_pure_method` and `eval_builtin_method`.
-        M::Contains | M::StartsWith | M::EndsWith | M::ToUpper | M::ToLower | M::Trim | M::Split
-        | M::Replace | M::Substring | M::IndexOf | M::RandomChoice | M::Keys | M::Values
-        | M::HasKey | M::Serialize | M::Deserialize | M::Join | M::Repeat | M::PadLeft
-        | M::PadRight | M::CharAt | M::Chars | M::Count | M::LastIndexOf | M::IsDigit | M::IsAlpha
-        | M::IsWhitespace | M::TrimStart | M::TrimEnd | M::Slice | M::First | M::Last | M::Sum
-        | M::Min | M::Max | M::Get | M::ToInt | M::ToUint | M::ToFloat => {
-            eval_pure_method(receiver, method, &[])
-        }
-    }
-}
-
+/// A property designated by its name, as `apic` compiled them until 0.12.0: the names are those
+/// of that time.
 pub fn eval_member_access(receiver: &Element, member: &str) -> OperationResult {
     match member {
         "name" => eval_receiver_method(receiver, BuiltinMethodBytecode::Name),
@@ -2840,9 +1842,11 @@ pub fn eval_member_access(receiver: &Element, member: &str) -> OperationResult {
         )),
     }
 }
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use apica_common::operations::functions::{parse_float, parse_int, parse_uint};
     use crate::host::HeadlessHost;
     use crate::vm::discovery::apb_with_specs;
     use crate::host::types::{AudioCommand, BUILTIN_SHADER_ID, Camera, NO_TINT, RenderCommand, Shape, ShapeKind};

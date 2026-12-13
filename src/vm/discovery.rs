@@ -114,6 +114,8 @@ fn scan(
         at_declaration_start = matches!(
             op,
             ApicaBytecode::Specification
+                | ApicaBytecode::TextTable
+                | ApicaBytecode::UpdateVariable
                 | ApicaBytecode::Entrypoint
                 | ApicaBytecode::DeclareVar
                 | ApicaBytecode::DeclareConst
@@ -148,6 +150,36 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             }
             _ => return Err(VmError::CorruptedBytecode("Invalid LoadConst type")),
         },
+        A::TextTable => {
+            for _ in 0..r.read_u16()? {
+                r.read_str()?;
+            }
+        }
+        A::LoadText => {
+            r.read_u16()?;
+        }
+        A::BuildNamedStruct => {
+            r.read_u16()?;
+            for _ in 0..r.read_u16()? {
+                r.read_u16()?;
+            }
+        }
+        A::Operation => {
+            r.read_u8()?;
+            r.skip_operands()?;
+        }
+        A::JumpOnOperation => {
+            r.read_u8()?;
+            r.read_bool()?;
+            r.skip_operands()?;
+            r.read_u32()?;
+        }
+        A::UpdateVariable => {
+            r.read_u8()?;
+            r.read_bool()?;
+            r.read_u16()?;
+            r.skip_operands()?;
+        }
         A::BuildType => {
             r.read_type_payload(0)?;
         }
@@ -194,7 +226,10 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         A::FieldGet | A::FieldRef | A::FieldSet => {
             r.read_u16()?;
         }
-        A::BuiltinFunctionCall | A::BuiltinMethodCallOnPlace | A::BuiltinMethodCallWithArguments => {
+        A::BuiltinFunctionCall
+        | A::BuiltinMethodCallOnPlace
+        | A::BuiltinMethodCallWithArguments
+        | A::BuiltinMethodCallThrough => {
             r.read_u32()?;
             r.read_u8()?;
         }
@@ -267,6 +302,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         | A::IndexAssign
         | A::Dereference
         | A::ElementRef
+        | A::ElementGet
         | A::Cast
         | A::Typeof
         | A::BlankReturn

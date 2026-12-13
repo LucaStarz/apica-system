@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod apps;
 pub mod datetime;
 pub mod distribuable;
@@ -5,6 +6,7 @@ pub mod files;
 pub mod font;
 pub mod geometry;
 pub mod headless;
+pub mod particles;
 pub mod paths;
 pub mod polygon;
 pub mod clipboard;
@@ -19,7 +21,8 @@ use apica_common::constants::blend_mode::ApicaBlendMode;
 pub use paths::is_valid_app_name;
 #[cfg(feature = "gui")]
 pub use types::RenderCommand;
-pub use types::{AudioStatus, Camera, CameraSetup, GamepadState, LogLevel, Rgba, Shape, ShapeKind};
+use particles::ParticleSettings;
+pub use types::{AudioStatus, Camera, CameraSetup, GamepadState, KeyState, LogLevel, Rgba, Shape, ShapeKind};
 
 pub trait Host {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool);
@@ -51,6 +54,10 @@ pub trait Host {
     fn is_key_released(&self, key: u64) -> bool;
     fn is_key_just_pressed(&self, key: u64) -> bool;
     fn is_key_pressed(&self, key: u64) -> bool;
+    /// Gives the action `name` its keys and its gamepad buttons, in place of those it had.
+    fn bind_action(&mut self, name: &str, keys: Vec<u64>, buttons: Vec<u64>);
+    /// State of the action `name`, `None` when it is not bound.
+    fn action_state(&self, name: &str) -> Option<KeyState>;
 
     /// Cursor position in logical (renderer) coordinates.
     fn get_mouse_position(&self) -> (f64, f64);
@@ -172,6 +179,11 @@ pub trait Host {
     /// Draws `text` at `position`, the colour of its glyphs multiplied by `color`.
     fn display_text_at(&mut self, font: u64, text: &str, position: (f64, f64), size: f64, color: Rgba);
     fn draw_shape(&mut self, shape: Shape);
+    /// Makes particles appear at `position`; they then move on their own.
+    fn emit_particles(&mut self, position: (f64, f64), settings: &ParticleSettings);
+    fn draw_particles(&mut self);
+    fn clear_particles(&mut self);
+    fn particle_count(&self) -> usize;
     /// Camera of the following draws (`Camera::IDENTITY` to draw on the screen).
     fn set_camera(&mut self, camera: Camera);
     fn get_camera(&self) -> Camera;

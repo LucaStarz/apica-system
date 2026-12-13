@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+pub use apica_common::operations::functions::Rgba;
 use std::path::PathBuf;
 use std::sync::Arc;
 use crate::host::font::VectorFont;
@@ -52,16 +53,8 @@ impl KeyState {
     }
 }
 
-/// Red, green, blue and alpha channels of a colour (`0xAARRGGBB` in scripts).
-pub type Rgba = (u8, u8, u8, u8);
-
 /// Opaque white: a sprite tinted with it is unchanged.
 pub const NO_TINT: Rgba = (255, 255, 255, 255);
-
-/// Channels of a `0xAARRGGBB` colour.
-pub const fn argb_channels(color: u32) -> Rgba {
-    ((color >> 16) as u8, (color >> 8) as u8, color as u8, (color >> 24) as u8)
-}
 
 /// Outline of a shape drawn by the `Draw…At` shape builtins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +543,9 @@ pub struct AppHostState {
     pub canvases: HashMap<u64, (u32, u32)>,
     pub fullscreen: bool,
     pub cursor_visible: bool,
+    pub particles: crate::host::particles::Particles,
+    /// Named actions bound by the application.
+    pub actions: crate::host::actions::Actions,
 }
 
 impl Default for AppHostState {
@@ -575,6 +571,8 @@ impl Default for AppHostState {
             canvases: HashMap::new(),
             fullscreen: false,
             cursor_visible: true,
+            particles: Default::default(),
+            actions: Default::default(),
         }
     }
 }

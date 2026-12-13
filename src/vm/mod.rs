@@ -4,3 +4,4 @@ pub mod machine;
 pub mod reader;
 pub mod rights;
 pub mod specs;
+pub mod timers;

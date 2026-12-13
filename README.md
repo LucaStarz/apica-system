@@ -104,7 +104,11 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseDeltaX`, `GetMouseDeltaY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
 | Random       | `RandomInt`, `RandomUint`, `RandomFloat`, `RandomFloatRange`, `RandomBool`, `Chance`, `SetRandomSeed` |
 | Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D`, `SmoothStep`, `Fract`, `Hypot`, `Remap` |
-| Animation    | `EaseIn`, `EaseOut`, `EaseInOut`, `GetAnimationFrame`                            |
+| Animation    | `EaseIn`, `EaseOut`, `EaseInOut`, `GetAnimationFrame`, `Tween`                   |
+| Timers       | `After`, `Every`, `CancelTimer`, `IsTimerActive`                                 |
+| Particles    | `ParticleConfig`, `EmitParticles`, `DrawParticles`, `ClearParticles`, `GetParticleCount` |
+| Paths        | `FindPath`                                                                       |
+| Actions      | `BindAction`, `IsActionPressed`, `IsActionJustPressed`, `IsActionReleased`, `IsActionJustReleased` |
 | Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language) |
 | Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `DrawSprite2DRegionAt`, `DrawTilemapAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
 | Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt`, `DrawGradientRectangleAt` |
@@ -150,7 +154,7 @@ max_step)` moves by at most `max_step` without passing the target. `EaseIn(t)`,
 always the same for the same arguments (0 at whole coordinates: sample between them).
 `ParseInt` / `ParseUint` read decimal or `0x` / `0o` / `0b` prefixed text and
 `ParseFloat` a finite decimal number, `null` when the text is not one (the string
-methods `to_int`, `to_uint` and `to_float` do the same). To turn a value into text,
+methods `toInt`, `toUint` and `toFloat` do the same). To turn a value into text,
 cast it: `score as string` gives the text `LogInfo` would print; `FormatFloat(x,
 decimals)` rounds it to at most 20 decimals.
 
@@ -199,6 +203,19 @@ with the other programs of the desktop (`null` when the clipboard holds no text;
 refused write is logged as a warning). Apart from `IsWindowFocused`, these need the `APP` right; each
 application keeps its own fullscreen and cursor state.
 
+### Named actions
+
+`BindAction(name, keys, buttons)` names what a list of keys and a list of gamepad buttons do;
+binding the name again replaces both, to let the player choose the controls. The four functions
+on an action follow those on a key: it is pressed while one of its keys or buttons is, on any
+gamepad, and pressing a second one meanwhile is not a new press. An action that is not bound
+throws `ArgumentError`.
+
+```apica
+APICA::BindAction("jump", [APICA::Key.Space], [APICA::GamepadButton.South])
+if (APICA::IsActionJustPressed("jump")) speed_y = -300.0
+```
+
 ### Collisions, window and time
 
 Rectangles are given by their top-left corner and size, circles by their centre and
@@ -235,6 +252,47 @@ the tiles around the move are read, so the size of the map does not matter:
 const move = APICA::MoveRectInTilemap(x, y, 12, 14, speed_x * dt, speed_y * dt,
     level, 40, 16, 16, [0, 1, 2])
 ```
+
+`FindPath(tiles, columns, start, end, solid_tiles)` is the shortest way between two cells of
+such a map, from one cell to the next of the same row or column, outside the solid tiles. Cells
+are given by their index in `tiles` (`row * columns + column`). The path holds the index of
+every cell, both ends included; it is empty when there is none. It reads the whole map at worst:
+call it when the goal changes cell rather than at every frame.
+
+### Timers
+
+`After(delay, action)` calls a function without parameters once, in `delay` seconds;
+`Every(interval, action)` calls it each `interval` seconds, until `CancelTimer(timer)`.
+`IsTimerActive(timer)` tells whether a timer is still running. The timers advance just before
+`update`, with `GetDeltaTime()`, and stop while the application is paused. After a long frame,
+`Every` catches up, with at most 16 calls in a frame. An error thrown by the function stops the
+application like one thrown by `update`.
+
+`Tween(&variable, end, duration, easing)` brings a number from its value to `end` in `duration`
+seconds, and stores exactly `end` at the end; an integer is rounded. `easing` is an
+`APICA::Easing`: `Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Back` (goes a little past the end),
+`Bounce` or `Elastic`. A new `Tween` of the same variable replaces the one it had, and a
+variable that no longer exists (a removed element) cancels it. An application runs at most
+10,000 timers at once.
+
+### Particles
+
+`ParticleConfig()` gives the settings of a burst of particles, and `EmitParticles(x, y, config)`
+emits it. The system moves the particles, makes them fade and forgets them: `DrawParticles()`
+draws those alive, where it is called in the frame.
+
+| Attribute                     | Default          | Meaning                                                  |
+| ----------------------------- | ---------------- | -------------------------------------------------------- |
+| `count`                       | 20               | particles emitted                                        |
+| `life_min`, `life_max`        | 0.4, 0.8         | seconds before a particle disappears                     |
+| `speed_min`, `speed_max`      | 40, 120          | pixels per second                                        |
+| `angle`, `spread`             | 0, 2π            | middle direction and width of the cone, in radians       |
+| `gravity`                     | 0                | pixels per second, each second, towards the bottom       |
+| `size_start`, `size_end`      | 4, 0             | width of a particle when it appears and when it disappears |
+| `color_start`, `color_end`    | white, transparent | colour at both ends of its life                        |
+
+Each particle takes a random value between a minimum and its maximum. At most 10,000 particles
+are alive: those beyond are not emitted. `ClearParticles()` removes them all.
 
 ### Spritesheet animations
 
@@ -322,10 +380,10 @@ file) and `APICA::GetOwnVersion()` its `version` spec; they need no right.
 The menu shows each application as a card with its icon (a default one otherwise), its
 title and its version (`???` when not declared); Enter launches it.
 
-Methods: `length`, `is_empty`, `bin_repr`, `oct_repr`, `hex_repr`, and `name`,
-`details`, `stack_trace` on errors. Methods that modify their receiver (see the
-compiler's README): `push`, `pop`, `insert`, `remove_at`, `remove` and `clear`. The list
-methods taking a function (`map`, `filter`, `find`, `any`, `all`, `sort_by`) run it as
+Methods: `length`, `isEmpty`, `binRepr`, `octRepr`, `hexRepr`, and `name`,
+`details`, `stackTrace` on errors. Methods that modify their receiver (see the
+compiler's README): `push`, `pop`, `insert`, `removeAt`, `remove` and `clear`. The list
+methods taking a function (`map`, `filter`, `find`, `any`, `all`, `sortBy`) run it as
 ordinary calls, within the instruction budget of the frame.
 
 ### Shapes

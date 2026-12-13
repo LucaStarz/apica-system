@@ -1,4 +1,4 @@
-use apica_common::bytecodes::{ApicaBytecode, TypeBytecode};
+use apica_common::bytecodes::{ApicaBytecode, OperandKind, TypeBytecode};
 use apica_common::bytecodes::format::{MAX_STRING_BYTES, MAX_TYPE_DEPTH};
 use apica_common::values::TypeValue;
 use std::fmt;
@@ -133,6 +133,27 @@ impl<'a> BytecodeReader<'a> {
     #[inline(always)]
     pub fn read_f64(&mut self) -> Result<f64, VmError> {
         Ok(f64::from_bits(self.read_u64()?))
+    }
+
+    /// Kinds of the left and right operands of a fused instruction.
+    #[inline(always)]
+    pub fn read_operand_kinds(&mut self) -> Result<(OperandKind, OperandKind), VmError> {
+        let raw = self.read_u8()?;
+        match (OperandKind::from_u8(raw & 0x0F), OperandKind::from_u8(raw >> 4)) {
+            (Some(left), Some(right)) => Ok((left, right)),
+            _ => Err(VmError::CorruptedBytecode("Unknown OperandKind")),
+        }
+    }
+
+    /// Moves past the operands of a fused instruction, kinds included.
+    pub fn skip_operands(&mut self) -> Result<(), VmError> {
+        let (left, right) = self.read_operand_kinds()?;
+        let size = left.size() + right.size();
+        if size > self.remaining() {
+            return Err(VmError::CorruptedBytecode("Unexpected EOF reading operands"));
+        }
+        self.pc += size;
+        Ok(())
     }
 
     pub fn read_str(&mut self) -> Result<&'a str, VmError> {
