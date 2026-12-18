@@ -2,7 +2,7 @@
 //! (`APICA::SetWindowPosition`, `APICA::SetTargetFPS`…). Without a window, the requests are
 //! kept and nothing reports anything back.
 
-use crate::host::images::Picture;
+use crate::host::render::images::Picture;
 use apica_common::constants::enums::{ApicaCursorShape, ApicaScalingMode};
 use std::sync::Arc;
 

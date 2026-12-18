@@ -1,18 +1,18 @@
-use crate::host::datetime::civil_from_days;
-use crate::host::apps::app_paths;
-use crate::host::settings::SETTINGS_FILE_NAME;
-use crate::host::types::AppHostState;
-use crate::host::{HeadlessHost, Host, LogLevel, is_valid_app_name};
-use crate::vm::builtins::{DEFAULT_MENU_APP, VmRights, clamp_dimension};
-use crate::vm::machine::VirtualMachine;
-use crate::vm::discovery::read_specs;
-use apica_common::bytecodes::EntrypointBytecode;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
-use apica_common::constants::files::bytecode_file_name;
+use apica_common::bytecodes::EntrypointBytecode;
+use apica_common::constants::system::files::bytecode_file_name;
+use crate::host::{AppsHost, HeadlessHost, LogLevel, WindowHost, is_valid_app_name};
+use crate::host::desktop::apps::app_paths;
+use crate::host::desktop::datetime::civil_from_days;
+use crate::host::desktop::settings::SETTINGS_FILE_NAME;
+use crate::host::types::AppHostState;
+use crate::vm::builtins::{DEFAULT_MENU_APP, VmRights, clamp_dimension};
+use crate::vm::machine::VirtualMachine;
+use crate::vm::program::discovery::read_specs;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeError {
@@ -80,8 +80,8 @@ impl SystemRuntime {
         let mut host = HeadlessHost::new();
         host.apps_dir = apps_dir.clone();
         host.use_settings_file(root_dir.join(SETTINGS_FILE_NAME));
-        host.message_box = Box::new(crate::host::dialogs::message_box);
-        host.notifier = Box::new(crate::host::dialogs::notify);
+        host.message_box = Box::new(crate::host::desktop::dialogs::message_box);
+        host.notifier = Box::new(crate::host::desktop::dialogs::notify);
 
         Ok(Self {
             apps_dir,

@@ -789,7 +789,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 ```
 
-Every file is compiled after [`shader_prelude.wgsl`](src/graphics/shader_prelude.wgsl),
+Every file is compiled after [`prelude.wgsl`](src/graphics/shaders/prelude.wgsl),
 which declares `screen` (`resolution`, `scale`, `offset`, `time` in seconds), the
 `t_diffuse` / `s_diffuse` spritesheet texture, `InstanceInput`, `VertexOutput` and the
 `quad_corner` / `logical_to_clip` helpers. `sprite_vertex(vertex_idx, instance)` is the
@@ -823,7 +823,7 @@ millisecond timestamps and format them in UTC with `strftime`-style specifiers: 
 `%y`, `%m`, `%B`, `%b`, `%d`, `%e`, `%j`, `%A`, `%a`, `%u`, `%w`, `%H`, `%I`, `%p`,
 `%M`, `%S`, `%f`, `%3f`, `%.3f`, `%s`, `%F`, `%T`, `%R`, `%L`, `%D`, `%c`, `%%`… with the
 `-` (no padding), `_` (spaces) and `0` flags. The full list is in
-[`src/host/datetime.rs`](src/host/datetime.rs).
+[`src/host/desktop/datetime.rs`](src/host/desktop/datetime.rs).
 
 ```apica
 APICA::LognInfo(APICA::GetActualFormattedDateTime("%A %-d %B %Y, %H:%M"))
@@ -852,13 +852,17 @@ makes them translucent); `DisplayTextAt` keeps the colours of the font.
 
 ## Architecture
 
-| Module           | Role                                                                    |
-| ---------------- | ----------------------------------------------------------------------- |
-| `src/runtime.rs` | Application stack, boot, app lookup, transitions, crash logging         |
-| `src/vm/`        | Bytecode reader, function discovery, specs, rights, interpreter, builtins |
-| `src/host/`      | `Host` trait and its headless implementation: logs, input, resources, render commands |
-| `src/graphics/`  | `winit` window, `wgpu` renderer, `rodio` audio player, `gilrs` gamepads and `arboard` clipboard (`gui` feature) |
-| `src/test_runner.rs` | `Apica --test`                                                      |
+| Module                                                    | Role                                                                                                            |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/runtime.rs`                                          | Application stack, boot, app lookup, transitions, crash logging                                                 |
+| `src/vm/program/`                                         | Bytecode reader, function discovery, specs                                                                      |
+| `src/vm/machine/`                                         | Interpreter: instructions, calls, data, operators, errors, timers                                               |
+| `src/vm/builtins/`                                        | Builtin functions and methods, one file per domain, and the rights                                              |
+| `src/host/services/`                                      | The traits that make up `Host`: what the VM asks of the system                                                  |
+| `src/host/headless/`                                      | Implementation of `Host` without a window                                                                       |
+| `src/host/{input,render,geometry,storage,desktop,types}/` | State and data of each domain, shared by the hosts                                                              |
+| `src/graphics/`                                           | `winit` window, `wgpu` renderer, `rodio` audio player, `gilrs` gamepads and `arboard` clipboard (`gui` feature) |
+| `src/test_runner.rs`                                      | `Apica --test`                                                                                                  |
 
 The VM never touches the window: builtins call the `Host`, which records render and
 audio commands that the renderer draws and the audio player plays at the end of each

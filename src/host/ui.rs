@@ -2,7 +2,7 @@
 //! call draws its widget and says what the user did with it. The widgets are placed on the
 //! screen (in logical pixels, without the camera) and written with the built-in font.
 
-use crate::host::text::{measure_text, truncate_text};
+use crate::host::render::text::{measure_text, truncate_text};
 use crate::host::types::{Rgba, Shape, ShapeKind};
 use std::collections::HashMap;
 

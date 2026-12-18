@@ -1,10 +1,10 @@
 //! What an application keeps of the features added in 0.14.0, put aside while it is paused and
 //! given back when it resumes.
 
-use crate::host::effects::ScreenEffects;
-use crate::host::grid::SpatialGrid;
-use crate::host::images::Picture;
-use crate::host::store::Store;
+use crate::host::render::effects::ScreenEffects;
+use crate::host::geometry::grid::SpatialGrid;
+use crate::host::render::images::Picture;
+use crate::host::storage::store::Store;
 use crate::host::ui::Ui;
 use crate::host::window::WindowPrefs;
 use apica_common::constants::enums::{ApicaAudioEffect, ApicaSoundGroup};

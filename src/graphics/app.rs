@@ -1,28 +1,28 @@
-use crate::graphics::keymap::{
-    PIXELS_PER_WHEEL_LINE, logical_to_window, map_winit_keycode, map_winit_mouse_button, window_to_logical,
-};
-use crate::host::dialogs::{KEEP_AWAKE_SECONDS, keep_screen_awake};
-use crate::host::images::Picture;
-use crate::host::window::{Monitor, WindowMode, WindowPrefs};
-use apica_common::constants::enums::{ApicaCursorShape, ApicaInputDevice, ApicaScalingMode};
-use std::time::Duration;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Icon, UserAttentionType};
-use crate::graphics::audio::AudioPlayer;
-use crate::graphics::gamepad::GamepadInput;
-use crate::host::clipboard::SystemClipboard;
-use crate::graphics::renderer::GpuRenderer;
-use crate::host::{Host, LogLevel};
-use crate::runtime::SystemRuntime;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use apica_common::constants::enums::{ApicaCursorShape, ApicaInputDevice, ApicaScalingMode};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{
+    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, UserAttentionType, Window, WindowId,
+};
+use crate::graphics::audio::AudioPlayer;
+use crate::graphics::input::gamepad::GamepadInput;
+use crate::graphics::input::keymap::{
+    PIXELS_PER_WHEEL_LINE, logical_to_window, map_winit_keycode, map_winit_mouse_button,
+    window_to_logical,
+};
+use crate::graphics::renderer::GpuRenderer;
+use crate::host::{AppsHost, LogLevel};
+use crate::host::desktop::clipboard::SystemClipboard;
+use crate::host::desktop::dialogs::{KEEP_AWAKE_SECONDS, keep_screen_awake};
+use crate::host::render::images::Picture;
+use crate::host::window::{Monitor, WindowMode, WindowPrefs};
+use crate::runtime::SystemRuntime;
 
 pub struct ApicaWindowApp {
     runtime: SystemRuntime,

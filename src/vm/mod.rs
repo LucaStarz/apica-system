@@ -1,11 +1,3 @@
 pub mod builtins;
-pub mod discovery;
-pub mod extended;
 pub mod machine;
-pub mod numbers;
-pub mod places;
-pub mod reader;
-pub mod rights;
-pub mod specs;
-pub mod switch_table;
-pub mod timers;
+pub mod program;

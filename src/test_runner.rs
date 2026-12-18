@@ -8,7 +8,7 @@
 use crate::host::HeadlessHost;
 use crate::host::types::LogLevel;
 use crate::vm::machine::VirtualMachine;
-use crate::vm::rights::VmRights;
+use crate::vm::builtins::rights::VmRights;
 use apica_common::bytecodes::EntrypointBytecode;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
