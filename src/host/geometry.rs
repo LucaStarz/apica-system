@@ -90,6 +90,56 @@ pub fn move_rect((x, y, width, height): (f64, f64, f64, f64), (dx, dy): (f64, f6
     }
 }
 
+/// Most steps of `move_circle`: a longer move goes by larger steps.
+const MAX_CIRCLE_STEPS: f64 = 1024.0;
+
+/// Moves the circle of centre `(x, y)` by `(dx, dy)`, in steps of at most half its radius so
+/// that it never goes through one of the `obstacles`: one on its way pushes it back out, and it
+/// slides along it. An obstacle it already overlaps does not stop it.
+pub fn move_circle((x, y): Point, radius: f64, (dx, dy): (f64, f64), obstacles: &[[f64; 4]]) -> Moved {
+    let closest = |(cx, cy): Point, [ox, oy, ow, oh]: [f64; 4]| (cx.clamp(ox, ox + ow), cy.clamp(oy, oy + oh));
+    let overlaps = |centre: Point, obstacle: [f64; 4]| {
+        let (px, py) = closest(centre, obstacle);
+        (centre.0 - px).hypot(centre.1 - py) < radius - CONTACT
+    };
+    let solid: Vec<[f64; 4]> = obstacles.iter().copied().filter(|&o| !overlaps((x, y), o)).collect();
+    let mut moved = Moved { x, y, hit_left: false, hit_right: false, hit_top: false, hit_bottom: false };
+    let length = dx.hypot(dy);
+    if length == 0.0 {
+        return moved;
+    }
+    let steps = (length / (radius / 2.0).max(CONTACT)).ceil().clamp(1.0, MAX_CIRCLE_STEPS);
+    let step = (dx / steps, dy / steps);
+    for _ in 0..steps as usize {
+        moved.x += step.0;
+        moved.y += step.1;
+        for &obstacle in &solid {
+            let (px, py) = closest((moved.x, moved.y), obstacle);
+            let (nx, ny) = (moved.x - px, moved.y - py);
+            let distance = nx.hypot(ny);
+            if distance >= radius {
+                continue;
+            }
+            // The centre inside the obstacle: out by its nearest side.
+            let (nx, ny) = if distance > 0.0 {
+                (nx / distance, ny / distance)
+            } else {
+                let [ox, oy, ow, oh] = obstacle;
+                let sides = [(moved.x - ox, (-1.0, 0.0)), (ox + ow - moved.x, (1.0, 0.0)), (moved.y - oy, (0.0, -1.0)), (oy + oh - moved.y, (0.0, 1.0))];
+                sides.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or((0.0, -1.0), |side| side.1)
+            };
+            let push = radius - distance;
+            moved.x += nx * push;
+            moved.y += ny * push;
+            moved.hit_left |= nx > 0.5;
+            moved.hit_right |= nx < -0.5;
+            moved.hit_top |= ny > 0.5;
+            moved.hit_bottom |= ny < -0.5;
+        }
+    }
+    moved
+}
+
 /// A map of tiles of the same size, its top-left corner at the origin.
 #[derive(Debug, Clone, Copy)]
 pub struct TileGrid {
@@ -309,5 +359,21 @@ mod tests {
         let mut reversed = arrow;
         reversed.reverse();
         assert!(polygon_contains(&reversed, (20.0, 10.0)));
+    }
+
+    #[test]
+    fn circles_slide_along_obstacles() {
+        let ground = [0.0, 100.0, 200.0, 10.0];
+        let moved = move_circle((10.0, 90.0), 5.0, (20.0, 50.0), &[ground]);
+        assert!((moved.y - 95.0).abs() < 1e-9 && moved.hit_bottom && !moved.hit_top);
+        assert!((moved.x - 30.0).abs() < 1e-9, "slides along: {}", moved.x);
+        // Never through a thin wall.
+        let wall = [50.0, 0.0, 1.0, 200.0];
+        let moved = move_circle((10.0, 50.0), 5.0, (1000.0, 0.0), &[wall]);
+        assert!((moved.x - 45.0).abs() < 1e-9 && moved.hit_right);
+        // Already inside: not held.
+        let moved = move_circle((50.0, 50.0), 5.0, (100.0, 0.0), &[wall]);
+        assert!((moved.x - 150.0).abs() < 1e-9 && !moved.hit_right);
+        assert_eq!(move_circle((1.0, 2.0), 3.0, (0.0, 0.0), &[ground]).x, 1.0);
     }
 }

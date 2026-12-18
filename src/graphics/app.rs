@@ -1,6 +1,13 @@
 use crate::graphics::keymap::{
-    PIXELS_PER_WHEEL_LINE, map_winit_keycode, map_winit_mouse_button, window_to_logical,
+    PIXELS_PER_WHEEL_LINE, logical_to_window, map_winit_keycode, map_winit_mouse_button, window_to_logical,
 };
+use crate::host::dialogs::{KEEP_AWAKE_SECONDS, keep_screen_awake};
+use crate::host::images::Picture;
+use crate::host::window::{Monitor, WindowMode, WindowPrefs};
+use apica_common::constants::enums::{ApicaCursorShape, ApicaInputDevice, ApicaScalingMode};
+use std::time::Duration;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Icon, UserAttentionType};
 use crate::graphics::audio::AudioPlayer;
 use crate::graphics::gamepad::GamepadInput;
 use crate::host::clipboard::SystemClipboard;
@@ -32,12 +39,17 @@ pub struct ApicaWindowApp {
     /// Whether the last cursor event was inside the window.
     cursor_inside: bool,
     /// Window and logical sizes `mouse_position` was last computed with.
-    cursor_space: ((u32, u32), (u32, u32)),
+    cursor_space: ((u32, u32), (u32, u32), ApicaScalingMode),
     last_frame_instant: Instant,
     applied_title: String,
     applied_size: (u32, u32),
     applied_fullscreen: bool,
     applied_cursor_visible: bool,
+    /// What the application chose for the window, as applied.
+    applied_prefs: WindowPrefs,
+    /// When the screen was last kept awake, and the monitors last listed.
+    last_awake: Instant,
+    last_monitors: Instant,
     /// Set when the window or the GPU renderer could not be created.
     startup_error: Option<String>,
 }
@@ -55,12 +67,15 @@ impl ApicaWindowApp {
             modifiers: ModifiersState::empty(),
             cursor_position: (0.0, 0.0),
             cursor_inside: false,
-            cursor_space: ((0, 0), (0, 0)),
+            cursor_space: ((0, 0), (0, 0), ApicaScalingMode::Fit),
             last_frame_instant: Instant::now(),
             applied_title,
             applied_size,
             applied_fullscreen: false,
             applied_cursor_visible: true,
+            applied_prefs: WindowPrefs::default(),
+            last_awake: Instant::now(),
+            last_monitors: Instant::now(),
             startup_error: None,
         }
     }
@@ -69,8 +84,8 @@ impl ApicaWindowApp {
     fn update_mouse_position(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        let space = ((size.width, size.height), self.runtime.host.logical_size);
-        self.runtime.host.mouse_position = window_to_logical(self.cursor_position, space.0, space.1);
+        let space = ((size.width, size.height), self.runtime.host.logical_size, self.scaling_mode());
+        self.runtime.host.mouse_position = window_to_logical(self.cursor_position, space.0, space.1, space.2);
         // The coordinates changed, not the mouse (`APICA::GetMouseDeltaX`).
         if space != self.cursor_space {
             self.cursor_space = space;
@@ -78,10 +93,19 @@ impl ApicaWindowApp {
         }
     }
 
-    fn sync_window_props(&mut self) {
+    fn scaling_mode(&self) -> ApicaScalingMode {
+        self.runtime.host.extras.window.scaling_mode
+    }
+
+    fn sync_window_props(&mut self, event_loop: &ActiveEventLoop) {
+        let prefs = self.runtime.host.extras.window.clone();
         if let Some(renderer) = &mut self.renderer {
             renderer.set_logical_size(self.runtime.host.logical_size);
+            renderer.set_scaling_mode(prefs.scaling_mode);
+            renderer.set_vsync(prefs.vsync);
         }
+        self.apply_requests();
+        self.apply_prefs(prefs, event_loop);
 
         let Some(window) = &self.window else { return };
         if self.runtime.host.window_title != self.applied_title {
@@ -109,13 +133,106 @@ impl ApicaWindowApp {
         }
     }
 
-    /// Gives the host what the user changed in the window: leaving the full screen.
+    /// Carries out what the application asked of the window during the frame.
+    fn apply_requests(&mut self) {
+        let Some(window) = &self.window else { return };
+        let requests = std::mem::take(&mut self.runtime.host.window.requests);
+        if let Some((x, y)) = requests.position {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+        if requests.center
+            && let Some(monitor) = window.current_monitor()
+        {
+            let (screen, origin, size) = (monitor.size(), monitor.position(), window.outer_size());
+            let x = origin.x + (screen.width as i32 - size.width as i32) / 2;
+            let y = origin.y + (screen.height as i32 - size.height as i32) / 2;
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+        match requests.mode {
+            Some(WindowMode::Minimized) => window.set_minimized(true),
+            Some(WindowMode::Maximized) => window.set_maximized(true),
+            Some(WindowMode::Restored) => {
+                window.set_minimized(false);
+                window.set_maximized(false);
+            }
+            None => {}
+        }
+        if requests.attention {
+            window.request_user_attention(Some(UserAttentionType::Informational));
+        }
+        if let Some(position) = requests.mouse_position {
+            let size = window.inner_size();
+            let host = &self.runtime.host;
+            let (x, y) = logical_to_window(position, (size.width, size.height), host.logical_size, host.extras.window.scaling_mode);
+            if window.set_cursor_position(PhysicalPosition::new(x, y)).is_ok() {
+                self.cursor_position = (x, y);
+                self.update_mouse_position();
+                self.runtime.host.reset_mouse_delta();
+            }
+        }
+    }
+
+    /// Applies what the application chose for the window, when it changed.
+    fn apply_prefs(&mut self, prefs: WindowPrefs, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else { return };
+        let applied = &self.applied_prefs;
+        if prefs.mouse_locked != applied.mouse_locked {
+            let grab = if prefs.mouse_locked {
+                // Wayland locks, X11 confines.
+                window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            } else {
+                window.set_cursor_grab(CursorGrabMode::None)
+            };
+            if let Err(err) = grab {
+                self.runtime.host.log(LogLevel::Warning, &format!("The cursor cannot be locked: {err}"), true);
+            }
+        }
+        let cursor_changed = prefs.cursor != applied.cursor || !same_picture(&prefs.cursor_image, &applied.cursor_image);
+        if cursor_changed {
+            let custom = prefs.cursor_image.as_deref().and_then(|picture| {
+                let source = CustomCursor::from_rgba(picture.pixels.clone(), picture.width as u16, picture.height as u16, 0, 0).ok()?;
+                Some(event_loop.create_custom_cursor(source))
+            });
+            match custom {
+                Some(cursor) => window.set_cursor(cursor),
+                None => window.set_cursor(cursor_icon(prefs.cursor)),
+            }
+        }
+        if !same_picture(&prefs.icon, &applied.icon) {
+            let icon = prefs.icon.as_deref().and_then(|picture| Icon::from_rgba(picture.pixels.clone(), picture.width, picture.height).ok());
+            window.set_window_icon(icon);
+        }
+        self.applied_prefs = prefs;
+    }
+
+    /// Gives the host what the user changed in the window: leaving the full screen, moving
+    /// it, minimizing it.
     fn sync_from_window(&mut self) {
         let Some(window) = &self.window else { return };
         let fullscreen = window.fullscreen().is_some();
         if fullscreen != self.applied_fullscreen {
             self.runtime.host.fullscreen = fullscreen;
             self.applied_fullscreen = fullscreen;
+        }
+        let state = &mut self.runtime.host.window;
+        if let Ok(position) = window.outer_position() {
+            state.position = (position.x, position.y);
+        }
+        state.minimized = window.is_minimized().unwrap_or(false);
+        state.maximized = window.is_maximized();
+        state.dpi_scale = window.scale_factor();
+        state.mouse_inside = self.cursor_inside;
+        // The screens change rarely: listed again each second.
+        if state.monitors.is_empty() || self.last_monitors.elapsed() >= Duration::from_secs(1) {
+            self.last_monitors = Instant::now();
+            state.monitors = window
+                .available_monitors()
+                .map(|monitor| {
+                    let PhysicalSize { width, height } = monitor.size();
+                    let refresh_rate = monitor.refresh_rate_millihertz().map_or(0, |rate| (rate + 500) / 1000);
+                    Monitor { width, height, refresh_rate }
+                })
+                .collect();
         }
     }
 }
@@ -191,6 +308,7 @@ impl ApplicationHandler for ApicaWindowApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = (position.x, position.y);
+                self.runtime.host.input.last_device = ApicaInputDevice::Mouse;
                 self.update_mouse_position();
                 if !self.cursor_inside {
                     self.cursor_inside = true;
@@ -211,10 +329,13 @@ impl ApplicationHandler for ApicaWindowApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.runtime.host.mouse_wheel += match delta {
-                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                    MouseScrollDelta::PixelDelta(p) => p.y / PIXELS_PER_WHEEL_LINE,
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
+                    MouseScrollDelta::PixelDelta(p) => (p.x / PIXELS_PER_WHEEL_LINE, p.y / PIXELS_PER_WHEEL_LINE),
                 };
+                self.runtime.host.mouse_wheel += y;
+                self.runtime.host.input.mouse_wheel_x += x;
+                self.runtime.host.input.last_device = ApicaInputDevice::Mouse;
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -259,11 +380,20 @@ impl ApplicationHandler for ApicaWindowApp {
                 }
                 match self.runtime.step_frame() {
                     Ok(true) => {
-                        self.sync_window_props();
+                        self.sync_window_props(event_loop);
                         let commands = self.runtime.host.take_render_commands();
                         let mut errors = Vec::new();
                         if let Some(renderer) = &mut self.renderer {
                             errors.extend(renderer.render(&commands));
+                            for (id, picture) in renderer.take_canvas_reads() {
+                                self.runtime.host.canvas_pixels.insert(id, Arc::new(picture));
+                            }
+                        }
+                        if self.runtime.host.extras.window.keep_screen_on
+                            && self.last_awake.elapsed().as_secs_f64() >= KEEP_AWAKE_SECONDS
+                        {
+                            self.last_awake = Instant::now();
+                            keep_screen_awake();
                         }
                         let vibrations = self.runtime.host.take_vibrations();
                         if let Some(gamepads) = &mut self.gamepads {
@@ -285,6 +415,14 @@ impl ApplicationHandler for ApicaWindowApp {
                             self.runtime.host.log(LogLevel::Error, &err, true);
                         }
                         self.runtime.host.end_frame_inputs();
+                        // At most the frames per second the application asked for.
+                        let target_fps = self.runtime.host.extras.window.target_fps;
+                        if target_fps > 0 {
+                            let frame = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+                            if let Some(rest) = frame.checked_sub(self.last_frame_instant.elapsed()) {
+                                std::thread::sleep(rest);
+                            }
+                        }
                         if let Some(win) = &self.window {
                             win.request_redraw();
                         }
@@ -311,4 +449,27 @@ pub fn run_windowed(runtime: SystemRuntime) -> Result<(), String> {
         .run_app(&mut app)
         .map_err(|e| format!("EventLoop error: {e}"))?;
     app.startup_error.map_or(Ok(()), Err)
+}
+
+/// Whether two images of the window are the same one.
+fn same_picture(a: &Option<Arc<Picture>>, b: &Option<Arc<Picture>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn cursor_icon(shape: ApicaCursorShape) -> CursorIcon {
+    match shape {
+        ApicaCursorShape::Default => CursorIcon::Default,
+        ApicaCursorShape::Pointer => CursorIcon::Pointer,
+        ApicaCursorShape::Text => CursorIcon::Text,
+        ApicaCursorShape::Crosshair => CursorIcon::Crosshair,
+        ApicaCursorShape::Move => CursorIcon::Move,
+        ApicaCursorShape::ResizeHorizontal => CursorIcon::EwResize,
+        ApicaCursorShape::ResizeVertical => CursorIcon::NsResize,
+        ApicaCursorShape::NotAllowed => CursorIcon::NotAllowed,
+        ApicaCursorShape::Wait => CursorIcon::Wait,
+    }
 }

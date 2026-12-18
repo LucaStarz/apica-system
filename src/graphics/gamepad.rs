@@ -4,6 +4,7 @@
 use crate::host::HeadlessHost;
 use apica_common::constants::gamepad::{ApicaGamepadAxis, ApicaGamepadButton, MAX_GAMEPADS};
 use crate::host::types::Vibration;
+use apica_common::constants::enums::ApicaInputDevice;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 
@@ -41,9 +42,11 @@ impl GamepadInput {
         }
         let slot = self.slots.iter().position(Option::is_none)?;
         self.slots[slot] = Some(id);
+        let name = self.gilrs.gamepad(id).name().to_string();
         let state = host.gamepad_mut(slot);
         *state = Default::default();
         state.connected = true;
+        state.name = name;
         Some(slot)
     }
 
@@ -93,12 +96,24 @@ impl GamepadInput {
             let Some(slot) = self.slot_of(event.id, host) else {
                 continue;
             };
+            // A stick at rest still moves a little.
+            let used = match event.event {
+                EventType::ButtonPressed(..) => true,
+                EventType::AxisChanged(_, value, _) => value.abs() > 0.5,
+                _ => false,
+            };
+            if used {
+                host.input.last_device = ApicaInputDevice::Gamepad;
+            }
             let pad = host.gamepad_mut(slot);
             match event.event {
                 EventType::ButtonPressed(button, _) | EventType::ButtonReleased(button, _) => {
                     if let Some(button) = map_button(button) {
                         let pressed = matches!(event.event, EventType::ButtonPressed(..));
                         pad.buttons.entry(button as u64).or_default().update(pressed);
+                        if pressed {
+                            pad.last_button = Some(button as u64);
+                        }
                     }
                 }
                 // Analog triggers are buttons with a value for gilrs, axes for Apica.

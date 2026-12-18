@@ -70,7 +70,25 @@ pub const fn required_rights(bytecode: BuiltinFunctionBytecode) -> VmRights {
         | B::SetFullscreen
         | B::SetCursorVisible
         | B::GetClipboardText
-        | B::SetClipboardText => VmRights::App,
+        | B::SetClipboardText
+        | B::SetWindowPosition
+        | B::CenterWindow
+        | B::SetTargetFPS
+        | B::SetVSync
+        | B::SetWindowIcon
+        | B::MinimizeWindow
+        | B::MaximizeWindow
+        | B::RestoreWindow
+        | B::RequestWindowAttention
+        | B::SetRendererSize
+        | B::SetScalingMode
+        | B::SetKeepScreenOn
+        | B::SetMousePosition
+        | B::SetMouseLocked
+        | B::SetCursor
+        | B::SetCursorImage
+        | B::MessageBox
+        | B::ShowNotification => VmRights::App,
 
         _ => VmRights::Mod,
     }

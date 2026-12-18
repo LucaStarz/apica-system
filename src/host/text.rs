@@ -49,6 +49,36 @@ pub fn measure_text(font: Option<&VectorFont>, text: &str, size: f64) -> (f64, f
     (longest, glyph + (lines - 1) as f64 * glyph * LINE_SPACING)
 }
 
+/// What ends a text cut by [`truncate_text`].
+pub const ELLIPSIS: &str = "...";
+
+/// `text` cut so that its longest line is not wider than `max_width` at `size`, with
+/// [`ELLIPSIS`] at the end of the lines that were cut. A line too narrow even for the
+/// ellipsis keeps what fits of it.
+pub fn truncate_text(font: Option<&VectorFont>, text: &str, max_width: f64, size: f64) -> String {
+    let limit = max_width + glyph_size(size) * WIDTH_TOLERANCE;
+    let lines = text.split('\n').map(|line| {
+        if line_width(font, line, size) <= limit {
+            return line.to_string();
+        }
+        let ellipsis = line_width(font, ELLIPSIS, size);
+        let (mark, room) = if ellipsis <= limit { (ELLIPSIS, limit - ellipsis) } else { ("", limit) };
+        let mut kept = String::new();
+        let mut width = 0.0;
+        for c in line.chars() {
+            width += advance(font, c, size);
+            if width > room {
+                break;
+            }
+            kept.push(c);
+        }
+        // No space before the ellipsis.
+        let kept = kept.trim_end();
+        format!("{kept}{mark}")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// `text` with line breaks added so that no line is wider than `max_width` at `size`:
 /// between words when possible, inside a word wider than a line otherwise (a line holds
 /// at least one character). The spaces where a line breaks are dropped.
@@ -164,5 +194,14 @@ mod tests {
         assert_eq!(wrap_text(font, "AAii", 12.0, 10.0), "AA\nii");
         let lines: Vec<_> = align_lines(font, "AA\ni", 10.0, ApicaTextAlign::Right).collect();
         assert_eq!(lines, [(-12.0, 0.0, "AA"), (-3.0, 12.0, "i")]);
+    }
+
+    #[test]
+    fn truncated_texts() {
+        // Squares of 10 pixels.
+        assert_eq!(truncate_text(None, "Hello", 50.0, 10.0), "Hello");
+        assert_eq!(truncate_text(None, "Hello world", 80.0, 10.0), "Hello...");
+        assert_eq!(truncate_text(None, "Hello world\nab", 70.0, 10.0), "Hell...\nab");
+        assert_eq!(truncate_text(None, "Hello", 20.0, 10.0), "He");
     }
 }

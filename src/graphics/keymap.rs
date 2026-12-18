@@ -1,3 +1,5 @@
+use crate::host::window::logical_viewport;
+use apica_common::constants::enums::ApicaScalingMode;
 use winit::keyboard::KeyCode;
 
 pub fn map_winit_keycode(code: KeyCode) -> Option<u64> {
@@ -98,25 +100,40 @@ pub fn window_to_logical(
     position: (f64, f64),
     window_size: (u32, u32),
     logical_size: (u32, u32),
+    mode: ApicaScalingMode,
 ) -> (f64, f64) {
-    let (sx, sy, ox, oy) =
-        crate::host::HeadlessHost::compute_logical_viewport(window_size, logical_size);
+    let (sx, sy, ox, oy) = logical_viewport(window_size, logical_size, mode);
     (
         (position.0 - f64::from(ox)) / f64::from(sx),
         (position.1 - f64::from(oy)) / f64::from(sy),
     )
 }
 
+/// The point of the window, in physical pixels, of a logical point: the inverse of
+/// [`window_to_logical`].
+pub fn logical_to_window(
+    position: (f64, f64),
+    window_size: (u32, u32),
+    logical_size: (u32, u32),
+    mode: ApicaScalingMode,
+) -> (f64, f64) {
+    let (sx, sy, ox, oy) = logical_viewport(window_size, logical_size, mode);
+    (position.0 * f64::from(sx) + f64::from(ox), position.1 * f64::from(sy) + f64::from(oy))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const FIT: ApicaScalingMode = ApicaScalingMode::Fit;
+
     #[test]
     fn window_to_logical_undoes_the_viewport() {
         // 320x180 shown in 1280x800: scale 4, 40 px bands above and below.
-        assert_eq!(window_to_logical((0.0, 40.0), (1280, 800), (320, 180)), (0.0, 0.0));
-        assert_eq!(window_to_logical((640.0, 400.0), (1280, 800), (320, 180)), (160.0, 90.0));
+        assert_eq!(window_to_logical((0.0, 40.0), (1280, 800), (320, 180), FIT), (0.0, 0.0));
+        assert_eq!(window_to_logical((640.0, 400.0), (1280, 800), (320, 180), FIT), (160.0, 90.0));
         // Outside the viewport: negative coordinates.
-        assert_eq!(window_to_logical((0.0, 0.0), (1280, 800), (320, 180)), (0.0, -10.0));
+        assert_eq!(window_to_logical((0.0, 0.0), (1280, 800), (320, 180), FIT), (0.0, -10.0));
+        assert_eq!(logical_to_window((160.0, 90.0), (1280, 800), (320, 180), FIT), (640.0, 400.0));
     }
 }

@@ -6,7 +6,11 @@ use crate::graphics::font_atlas::{
 use crate::graphics::glyph_cache::{CachedGlyph, GlyphCache, PAGE_SIZE, raster_size};
 use crate::host::font::VectorFont;
 use crate::host::types::{BUILTIN_SHADER_ID, Clip, DEFAULT_CLEAR_COLOR, Gradient};
-use crate::host::{Camera, HeadlessHost, RenderCommand, Rgba, Shape, ShapeKind};
+use crate::host::effects::multiply;
+use crate::host::images::Picture;
+use crate::host::window::logical_viewport;
+use crate::host::{Camera, RenderCommand, Rgba, Shape, ShapeKind};
+use apica_common::constants::enums::ApicaScalingMode;
 use apica_common::constants::blend_mode::{ALL_BLEND_MODES, ApicaBlendMode};
 use apica_common::constants::shader_params::{SHADER_COLOR_COUNT, SHADER_FLOAT_COUNT};
 use bytemuck::{Pod, Zeroable};
@@ -49,12 +53,34 @@ struct SpriteInstance {
     params: [f32; 4],
     /// One minus the tint.
     fade: [f32; 4],
+    /// Corners of a triangle drawn in place of the quad, as fractions of `pos_size` (unorm):
+    /// a and b, then c and 1 to draw the triangle (see `InstanceInput`).
+    triangle_ab: [u16; 4],
+    triangle_c: [u16; 4],
 }
 
 impl SpriteInstance {
     /// An untinted sprite turned by `angle` radians.
     fn turned(pos_size: [f32; 4], uv_rect: [f32; 4], angle: f64) -> Self {
-        Self { pos_size, uv_rect, params: [angle as f32, 0.0, 0.0, 0.0], fade: [0.0; 4] }
+        Self {
+            pos_size,
+            uv_rect,
+            params: [angle as f32, 0.0, 0.0, 0.0],
+            fade: [0.0; 4],
+            triangle_ab: [0; 4],
+            triangle_c: [0; 4],
+        }
+    }
+
+    /// The triangle of `corners` (fractions of `pos_size`) in place of the quad.
+    fn triangle(pos_size: [f32; 4], uv_rect: [f32; 4], angle: f64, corners: [[f32; 2]; 3]) -> Self {
+        let unorm = |v: f32| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+        let [a, b, c] = corners;
+        Self {
+            triangle_ab: [unorm(a[0]), unorm(a[1]), unorm(b[0]), unorm(b[1])],
+            triangle_c: [unorm(c[0]), unorm(c[1]), u16::MAX, 0],
+            ..Self::turned(pos_size, uv_rect, angle)
+        }
     }
 }
 
@@ -252,6 +278,19 @@ fn blend_state(mode: ApicaBlendMode) -> wgpu::BlendState {
                 operation: BlendOperation::Add,
             },
         },
+        // `src * dst` where the draw is opaque, `dst` where it is transparent.
+        ApicaBlendMode::Multiply => wgpu::BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::Dst,
+                dst_factor: BlendFactor::OneMinusSrcAlpha,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent {
+                src_factor: BlendFactor::Zero,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+        },
     }
 }
 
@@ -376,64 +415,72 @@ impl ScreenCopy {
 
     /// Reads the pixels of `area` (x, y, width, height) back from the GPU, as rows of
     /// opaque RGB pixels.
-    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, [x, y, width, height]: [u32; 4]) -> Result<Vec<u8>, String> {
-        use wgpu::TextureFormat as F;
-        let swapped = match self.texture.format() {
-            F::Rgba8Unorm | F::Rgba8UnormSrgb => false,
-            F::Bgra8Unorm | F::Bgra8UnormSrgb => true,
-            other => return Err(format!("the screen format {other:?} is not supported")),
-        };
-        let row_bytes = (4 * width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("screenshot_buffer"),
-            size: u64::from(row_bytes) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("screenshot_encoder"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
-        queue.submit(std::iter::once(encoder.finish()));
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = sender.send(result);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-        receiver.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        let data = buffer.get_mapped_range(..).map_err(|e| e.to_string())?;
-        Ok(rgb_rows(&data, width as usize, row_bytes as usize, swapped))
+    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, area: [u32; 4]) -> Result<Vec<u8>, String> {
+        let rgba = read_texture(device, queue, &self.texture, area)?;
+        Ok(rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect())
     }
 }
 
-/// The RGB pixels of `data`, rows of `width` pixels of 4 bytes padded to `row_bytes`,
+/// Reads the pixels of `area` (x, y, width, height) of `texture` back from the GPU, as rows of
+/// RGBA pixels.
+fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y, width, height]: [u32; 4]) -> Result<Vec<u8>, String> {
+    use wgpu::TextureFormat as F;
+    let swapped = match texture.format() {
+        F::Rgba8Unorm | F::Rgba8UnormSrgb => false,
+        F::Bgra8Unorm | F::Bgra8UnormSrgb => true,
+        other => return Err(format!("the format {other:?} is not supported")),
+    };
+    let row_bytes = (4 * width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback_buffer"),
+        size: u64::from(row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("readback_encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = sender.send(result);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    receiver.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let data = buffer.get_mapped_range(..).map_err(|e| e.to_string())?;
+    Ok(rgba_rows(&data, width as usize, row_bytes as usize, swapped))
+}
+
+/// The RGBA pixels of `data`, rows of `width` pixels of 4 bytes padded to `row_bytes`,
 /// red and blue being `swapped` or not.
-fn rgb_rows(data: &[u8], width: usize, row_bytes: usize, swapped: bool) -> Vec<u8> {
+fn rgba_rows(data: &[u8], width: usize, row_bytes: usize, swapped: bool) -> Vec<u8> {
     data.chunks(row_bytes)
         .flat_map(|row| row[..4 * width].as_chunks::<4>().0)
-        .flat_map(|&[a, b, c, _]| if swapped { [c, b, a] } else { [a, b, c] })
+        .flat_map(|&[a, b, c, d]| if swapped { [c, b, a, d] } else { [a, b, c, d] })
         .collect()
 }
 
 /// A canvas: a texture drawn on (`RenderCommand::SetTarget`), then drawn like the
 /// one-frame spritesheet of the same id.
 struct GpuCanvas {
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: (u32, u32),
     /// Screen uniform of the draws on the canvas: one logical pixel per texel.
@@ -443,6 +490,10 @@ struct GpuCanvas {
 
 struct GpuSpritesheet {
     bind_group: wgpu::BindGroup,
+    /// What `bind_group` samples, kept to sample it otherwise (`SetTextureFilter`).
+    view: wgpu::TextureView,
+    /// Sampled smoothly rather than with sharp pixels.
+    smooth: bool,
     frame_width: f32,
     frame_height: f32,
     columns: u64,
@@ -496,6 +547,12 @@ pub struct GpuRenderer {
     shake: (f64, f64),
     /// Blend mode of the next draws, set by `RenderCommand::SetBlendMode`.
     blend_mode: ApicaBlendMode,
+    /// Multiplies the colour of every draw, set by `RenderCommand::SetGlobalTint`.
+    global_tint: Rgba,
+    /// How the logical area fills the window.
+    scaling_mode: ApicaScalingMode,
+    /// Pixels of the canvases read for `RenderCommand::ReadCanvas`, until taken.
+    canvas_reads: Vec<(u64, Picture)>,
 }
 
 impl GpuRenderer {
@@ -534,8 +591,7 @@ impl GpuRenderer {
             source: wgpu::ShaderSource::Wgsl(format!("{SHADER_PRELUDE}\n{BUILTIN_SHADER}").into()),
         });
 
-        let (sx, sy, ox, oy) =
-            HeadlessHost::compute_logical_viewport((width, height), initial_logical_size);
+        let (sx, sy, ox, oy) = logical_viewport((width, height), initial_logical_size, ApicaScalingMode::Fit);
         let screen_uniform = ScreenUniform {
             resolution: [width as f32, height as f32],
             scale: [sx, sy],
@@ -684,6 +740,9 @@ impl GpuRenderer {
             camera: Camera::IDENTITY,
             shake: (0.0, 0.0),
             blend_mode: ApicaBlendMode::default(),
+            global_tint: crate::host::types::NO_TINT,
+            scaling_mode: ApicaScalingMode::Fit,
+            canvas_reads: Vec::new(),
         };
 
         let font_rgba = generate_builtin_font_rgba();
@@ -701,7 +760,7 @@ impl GpuRenderer {
 
     fn update_screen_uniform(&mut self) {
         let win_size = (self.config.width, self.config.height);
-        let (sx, sy, ox, oy) = HeadlessHost::compute_logical_viewport(win_size, self.logical_size);
+        let (sx, sy, ox, oy) = logical_viewport(win_size, self.logical_size, self.scaling_mode);
         let uniform = ScreenUniform {
             resolution: [self.config.width as f32, self.config.height as f32],
             scale: [sx, sy],
@@ -821,12 +880,16 @@ impl GpuRenderer {
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.texture_bind_group(&view, &self.sampler);
+        // New pixels of an image keep its filter.
+        let smooth = self.spritesheets.get(&id).is_some_and(|sheet| sheet.smooth);
+        let bind_group = self.texture_bind_group(&view, if smooth { &self.glyph_sampler } else { &self.sampler });
 
         self.spritesheets.insert(
             id,
             GpuSpritesheet {
                 bind_group,
+                view,
+                smooth,
                 frame_width: (w as f32) / (columns as f32),
                 frame_height: (h as f32) / (rows as f32),
                 columns,
@@ -870,7 +933,9 @@ impl GpuRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -887,13 +952,15 @@ impl GpuRenderer {
         });
         let sheet = GpuSpritesheet {
             bind_group: self.texture_bind_group(&view, &self.sampler),
+            view: view.clone(),
+            smooth: false,
             frame_width: width as f32,
             frame_height: height as f32,
             columns: 1,
             rows: 1,
         };
         self.spritesheets.insert(id, sheet);
-        self.canvases.insert(id, GpuCanvas { view, size: (width, height), uniform, bind_group });
+        self.canvases.insert(id, GpuCanvas { texture, view, size: (width, height), uniform, bind_group });
     }
 
     /// The camera of the draws on `target`: the screen shakes, a canvas does not.
@@ -969,7 +1036,7 @@ impl GpuRenderer {
             return [(1.0, 1.0), (0.0, 0.0)];
         }
         let window = (self.config.width, self.config.height);
-        let (sx, sy, ox, oy) = HeadlessHost::compute_logical_viewport(window, self.logical_size);
+        let (sx, sy, ox, oy) = logical_viewport(window, self.logical_size, self.scaling_mode);
         [(f64::from(sx), f64::from(sy)), (f64::from(ox), f64::from(oy))]
     }
 
@@ -1030,6 +1097,8 @@ impl GpuRenderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sheet = GpuSpritesheet {
             bind_group: self.texture_bind_group(&view, &self.glyph_sampler),
+            view,
+            smooth: true,
             frame_width: PAGE_SIZE as f32,
             frame_height: PAGE_SIZE as f32,
             columns: 1,
@@ -1059,6 +1128,8 @@ impl GpuRenderer {
         let mut clip: Option<Clip> = None;
         let srgb = self.format.is_srgb();
         let mut screenshots: Vec<&PathBuf> = Vec::new();
+        let mut saved_canvases: Vec<(u64, &PathBuf)> = Vec::new();
+        let mut read_canvases: Vec<u64> = Vec::new();
         self.params.begin_frame();
         for page in self.glyphs.begin_frame() {
             self.glyph_pages.remove(&page);
@@ -1118,7 +1189,9 @@ impl GpuRenderer {
                         pos_size: view.box_to_screen([x, y, width, height].map(f64::from)),
                         uv_rect: [u, v, uv_w, uv_h],
                         params: [angle - view.angle as f32, 0.0, 0.0, 0.0],
-                        fade: tint_fade(tint),
+                        fade: tint_fade(multiply(tint, self.global_tint)),
+                        triangle_ab: [0; 4],
+                        triangle_c: [0; 4],
                     });
 
                     let state = DrawState { blend: self.blend_mode, clip };
@@ -1150,6 +1223,7 @@ impl GpuRenderer {
                     let rows = (tiles.len() / (*columns).max(1) as usize) as u32;
                     let (uv_w, uv_h) = (1.0 / sheet.columns as f32, 1.0 / sheet.rows as f32);
                     let frames = sheet.columns.saturating_mul(sheet.rows);
+                    let fade = tint_fade(self.global_tint);
                     let state = DrawState { blend: self.blend_mode, clip };
                     let shader = (self.active_shader, self.params.index_for(self.active_shader));
                     for row in visible_cells(top, tile_h, rows, visible_y) {
@@ -1175,7 +1249,7 @@ impl GpuRenderer {
                                 // Slightly larger: turned edges do not meet exactly.
                                 drawn = [x - SEAM / 2.0, y - SEAM / 2.0, w + SEAM, h + SEAM];
                             }
-                            instances.push(SpriteInstance::turned(drawn, [u, v, uv_w, uv_h], -view.angle));
+                            instances.push(SpriteInstance { fade, ..SpriteInstance::turned(drawn, [u, v, uv_w, uv_h], -view.angle) });
                             push_sprite(&mut batches, state, shader, *spritesheet, idx);
                         }
                     }
@@ -1195,7 +1269,8 @@ impl GpuRenderer {
                     let view = self.view_for(target);
                     let idx = instances.len() as u32;
                     let drawn = view.box_to_screen([x, y, width, height].map(f64::from));
-                    instances.push(SpriteInstance::turned(drawn, uv_rect, -view.angle));
+                    let fade = tint_fade(self.global_tint);
+                    instances.push(SpriteInstance { fade, ..SpriteInstance::turned(drawn, uv_rect, -view.angle) });
                     let state = DrawState { blend: self.blend_mode, clip };
                     let shader = (self.active_shader, self.params.index_for(self.active_shader));
                     push_sprite(&mut batches, state, shader, spritesheet, idx);
@@ -1230,13 +1305,16 @@ impl GpuRenderer {
                     y,
                     size,
                     color,
+                    angle,
                 } => {
-                    let fade = tint_fade(*color);
+                    let fade = tint_fade(multiply(*color, self.global_tint));
                     let state = DrawState { blend: self.blend_mode, clip };
                     let shader = (self.active_shader, self.params.index_for(self.active_shader));
                     let position = (f64::from(*x), f64::from(*y));
+                    let origin = self.view_for(target).to_screen(position.0, position.1);
                     for (sheet, sprite) in self.text_sprites(target, *font, text, position, f64::from(*size)) {
                         let idx = instances.len() as u32;
+                        let sprite = if *angle == 0.0 { sprite } else { turned_around(sprite, origin, *angle) };
                         instances.push(SpriteInstance { fade, ..sprite });
                         push_sprite(&mut batches, state, shader, sheet, idx);
                     }
@@ -1288,6 +1366,7 @@ impl GpuRenderer {
                     self.shake = (f64::from(x), f64::from(y));
                 }
                 RenderCommand::DrawShape(shape) => {
+                    let shape = tinted_shape(*shape, self.global_tint);
                     if let Some(instance) = shape_instance(&shape.through(&self.view_for(target)), srgb) {
                         let idx = shapes.len() as u32;
                         shapes.push(instance);
@@ -1319,6 +1398,60 @@ impl GpuRenderer {
                     }
                 }
                 RenderCommand::Screenshot { full_path } => screenshots.push(full_path),
+                &RenderCommand::SetGlobalTint(tint) => {
+                    self.global_tint = tint;
+                }
+                RenderCommand::LoadImage { id, width, height, pixels } => {
+                    // New pixels of the image drawn on: what was drawn before goes first.
+                    passes.push(Pass { target, clear: clear.take(), batches: std::mem::take(&mut batches) });
+                    self.upload_rgba_sheet(*id, pixels, *width, *height, 1, 1);
+                }
+                &RenderCommand::SetTextureFilter { id, smooth } => {
+                    if let Some(sheet) = self.spritesheets.get(&id) {
+                        let sampler = if smooth { &self.glyph_sampler } else { &self.sampler };
+                        let bind_group = self.texture_bind_group(&sheet.view, sampler);
+                        if let Some(sheet) = self.spritesheets.get_mut(&id) {
+                            sheet.bind_group = bind_group;
+                            sheet.smooth = smooth;
+                        }
+                    }
+                }
+                RenderCommand::DrawTexturedTriangles { spritesheet, frame, triangles, bounds, tint } => {
+                    if target == Some(*spritesheet) {
+                        continue;
+                    }
+                    let Some(sheet) = self.spritesheets.get(spritesheet) else {
+                        continue;
+                    };
+                    if *frame >= sheet.columns.saturating_mul(sheet.rows) || bounds[2] <= 0.0 || bounds[3] <= 0.0 {
+                        continue;
+                    }
+                    let (uv_w, uv_h) = (1.0 / sheet.columns as f32, 1.0 / sheet.rows as f32);
+                    let (u, v) = ((frame % sheet.columns) as f32 * uv_w, (frame / sheet.columns) as f32 * uv_h);
+                    let view = self.view_for(target);
+                    let fade = tint_fade(multiply(*tint, self.global_tint));
+                    let state = DrawState { blend: self.blend_mode, clip };
+                    let shader = (self.active_shader, self.params.index_for(self.active_shader));
+                    for corners in triangles {
+                        let Some((box_, fractions)) = triangle_box(corners) else {
+                            continue;
+                        };
+                        // The part of the frame under the box of the triangle.
+                        let [bx, by, bw, bh] = *bounds;
+                        let uv_rect = [
+                            u + (box_[0] - bx) / bw * uv_w,
+                            v + (box_[1] - by) / bh * uv_h,
+                            box_[2] / bw * uv_w,
+                            box_[3] / bh * uv_h,
+                        ];
+                        let drawn = view.box_to_screen(box_.map(f64::from));
+                        let idx = instances.len() as u32;
+                        instances.push(SpriteInstance { fade, ..SpriteInstance::triangle(drawn, uv_rect, -view.angle, fractions) });
+                        push_sprite(&mut batches, state, shader, *spritesheet, idx);
+                    }
+                }
+                RenderCommand::SaveCanvas { id, full_path } => saved_canvases.push((*id, full_path)),
+                &RenderCommand::ReadCanvas { id } => read_canvases.push(id),
             }
         }
         passes.push(Pass { target, clear, batches });
@@ -1365,7 +1498,7 @@ impl GpuRenderer {
         // The texture may not have the size of the configuration while the window resizes.
         let screen_size = (output.texture.width(), output.texture.height());
         let (sx, sy, ox, oy) =
-            HeadlessHost::compute_logical_viewport((self.config.width, self.config.height), self.logical_size);
+            logical_viewport((self.config.width, self.config.height), self.logical_size, self.scaling_mode);
         let screen_space = TargetSpace { scale: (sx, sy), offset: (ox, oy), size: screen_size };
         // The texture of the window cannot be read: what goes to it is drawn on a copy too.
         let copy = (!screenshots.is_empty()).then(|| ScreenCopy::new(&self.device, self.format, screen_size));
@@ -1421,7 +1554,62 @@ impl GpuRenderer {
                 }
             }
         }
+        for (id, path) in saved_canvases {
+            let saved = self.read_canvas(id).and_then(|picture| {
+                image::save_buffer_with_format(
+                    path,
+                    &picture.pixels,
+                    picture.width,
+                    picture.height,
+                    image::ColorType::Rgba8,
+                    image::ImageFormat::Png,
+                )
+                .map_err(|e| e.to_string())
+            });
+            if let Err(reason) = saved {
+                errors.push(format!("Failed to save the canvas `{id}`: {reason}"));
+            }
+        }
+        for id in read_canvases {
+            if let Ok(picture) = self.read_canvas(id) {
+                self.canvas_reads.push((id, picture));
+            }
+        }
         errors
+    }
+
+    /// The pixels of the canvases read since the last call.
+    pub fn take_canvas_reads(&mut self) -> Vec<(u64, Picture)> {
+        std::mem::take(&mut self.canvas_reads)
+    }
+
+    /// The pixels of the canvas `id`, as straight RGBA colours like the application wrote them.
+    fn read_canvas(&self, id: u64) -> Result<Picture, String> {
+        let canvas = self.canvases.get(&id).ok_or("the canvas no longer exists")?;
+        let (width, height) = canvas.size;
+        let data = read_texture(&self.device, &self.queue, &canvas.texture, [0, 0, width, height])?;
+        // An sRGB texture keeps its colours encoded: as the application wrote them.
+        Ok(Picture { width, height, pixels: data })
+    }
+
+    pub fn set_scaling_mode(&mut self, mode: ApicaScalingMode) {
+        if self.scaling_mode != mode {
+            self.scaling_mode = mode;
+            self.update_screen_uniform();
+        }
+    }
+
+    /// Waits for the screen between two frames (`true`), or shows them at once.
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mode = if vsync {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
     }
 
     /// Size of the logical area: the window's when the application declares none.
@@ -1437,7 +1625,7 @@ impl GpuRenderer {
             return ((0.0, f64::from(canvas.size.0)), (0.0, f64::from(canvas.size.1)));
         }
         let window = (self.config.width, self.config.height);
-        let (sx, sy, ox, oy) = HeadlessHost::compute_logical_viewport(window, self.logical_size);
+        let (sx, sy, ox, oy) = logical_viewport(window, self.logical_size, self.scaling_mode);
         let range = |scale: f32, offset: f32, size: u32| {
             let (scale, offset) = (f64::from(scale), f64::from(offset));
             (-offset / scale, (f64::from(size) - offset) / scale)
@@ -1567,6 +1755,44 @@ fn push_sprite(batches: &mut Vec<Batch>, state: DrawState, (shader, params): (u6
         return;
     }
     batches.push(Batch { content: Content::Sprites { shader, params, sheet, range: idx..idx + 1 }, state });
+}
+
+/// `sprite` (on the screen) turned by `angle` radians around the point `origin` of the screen.
+fn turned_around(sprite: SpriteInstance, origin: (f64, f64), angle: f32) -> SpriteInstance {
+    let [x, y, width, height] = sprite.pos_size;
+    let (sin, cos) = f64::from(angle).sin_cos();
+    let centre = (f64::from(x + width / 2.0) - origin.0, f64::from(y + height / 2.0) - origin.1);
+    let turned = (origin.0 + centre.0 * cos - centre.1 * sin, origin.1 + centre.0 * sin + centre.1 * cos);
+    SpriteInstance {
+        pos_size: [turned.0 as f32 - width / 2.0, turned.1 as f32 - height / 2.0, width, height],
+        params: [sprite.params[0] + angle, sprite.params[1], sprite.params[2], sprite.params[3]],
+        ..sprite
+    }
+}
+
+/// `shape` with its colours multiplied by `tint`.
+fn tinted_shape(shape: Shape, tint: Rgba) -> Shape {
+    if tint == crate::host::types::NO_TINT {
+        return shape;
+    }
+    Shape {
+        color: multiply(shape.color, tint),
+        gradient: shape.gradient.map(|gradient| Gradient { to: multiply(gradient.to, tint), ..gradient }),
+        ..shape
+    }
+}
+
+/// The rectangle around a triangle (x, y, width, height) and its corners as fractions of it;
+/// `None` for a flat triangle.
+fn triangle_box(corners: &[[f32; 2]; 3]) -> Option<([f32; 4], [[f32; 2]; 3])> {
+    let (min_x, max_x) = corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
+    let (min_y, max_y) = corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+    let (width, height) = (max_x - min_x, max_y - min_y);
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let fractions = corners.map(|[x, y]| [(x - min_x) / width, (y - min_y) / height]);
+    Some(([min_x, min_y, width, height], fractions))
 }
 
 /// Adds shape instance `idx` to the last draw call when it draws shapes with the same
@@ -1724,6 +1950,16 @@ fn create_pipeline(
                         shader_location: 3,
                         format: wgpu::VertexFormat::Float32x4,
                     },
+                    wgpu::VertexAttribute {
+                        offset: 64,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Unorm16x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 72,
+                        shader_location: 5,
+                        format: wgpu::VertexFormat::Unorm16x4,
+                    },
                 ],
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1876,8 +2112,29 @@ mod tests {
     fn screenshot_pixels() {
         // Two rows of one pixel, padded to 8 bytes.
         let data = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0];
-        assert_eq!(rgb_rows(&data, 1, 8, false), [1, 2, 3, 5, 6, 7]);
-        assert_eq!(rgb_rows(&data, 1, 8, true), [3, 2, 1, 7, 6, 5]);
+        assert_eq!(rgba_rows(&data, 1, 8, false), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(rgba_rows(&data, 1, 8, true), [3, 2, 1, 4, 7, 6, 5, 8]);
+    }
+
+    #[test]
+    fn textured_triangles() {
+        let (rect, corners) = triangle_box(&[[10.0, 10.0], [30.0, 10.0], [10.0, 20.0]]).unwrap();
+        assert_eq!(rect, [10.0, 10.0, 20.0, 10.0]);
+        assert_eq!(corners, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        assert!(triangle_box(&[[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]).is_some_and(|(r, _)| r[2] > 0.0));
+        assert!(triangle_box(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]).is_none());
+        let sprite = SpriteInstance::triangle([0.0; 4], [0.0; 4], 0.0, corners);
+        assert_eq!(sprite.triangle_ab, [0, 0, u16::MAX, 0]);
+        assert_eq!(sprite.triangle_c, [0, u16::MAX, u16::MAX, 0]);
+    }
+
+    #[test]
+    fn turned_text() {
+        let glyph = SpriteInstance::turned([10.0, -1.0, 2.0, 2.0], [0.0; 4], 0.0);
+        // A quarter turn around the origin: from the right to below.
+        let turned = turned_around(glyph, (0.0, 0.0), std::f32::consts::FRAC_PI_2);
+        assert!((turned.pos_size[0] - -1.0).abs() < 1e-5 && (turned.pos_size[1] - 10.0).abs() < 1e-5);
+        assert_eq!(turned.params[0], std::f32::consts::FRAC_PI_2);
     }
 
     #[test]

@@ -1,11 +1,18 @@
 pub mod actions;
 pub mod apps;
 pub mod datetime;
+pub mod dialogs;
 pub mod distribuable;
+pub mod drawing;
+pub mod effects;
+pub mod extras;
 pub mod files;
 pub mod font;
 pub mod geometry;
+pub mod grid;
 pub mod headless;
+pub mod images;
+pub mod input;
 pub mod particles;
 pub mod paths;
 pub mod polygon;
@@ -13,16 +20,24 @@ pub mod clipboard;
 pub mod random;
 pub mod text;
 pub mod settings;
+pub mod store;
 pub mod types;
+pub mod ui;
+pub mod window;
 
 pub use headless::HeadlessHost;
 use crate::vm::specs::AppSpecs;
 use apica_common::constants::blend_mode::ApicaBlendMode;
 pub use paths::is_valid_app_name;
-#[cfg(feature = "gui")]
 pub use types::RenderCommand;
 use particles::ParticleSettings;
+use apica_common::constants::enums::ApicaMessageBoxKind;
+pub use types::AudioCommand;
 pub use types::{AudioStatus, Camera, CameraSetup, GamepadState, KeyState, LogLevel, Rgba, Shape, ShapeKind};
+
+/// Font of the text drawn without a font of the application: no application font has this
+/// identifier.
+pub const BUILTIN_FONT_ID: u64 = 0;
 
 pub trait Host {
     fn log(&mut self, level: LogLevel, message: &str, newline: bool);
@@ -297,4 +312,57 @@ pub trait Host {
     fn list_files(&self, directory: &str) -> Result<Vec<String>, String>;
     /// Creates a directory and its missing parents.
     fn create_directory(&mut self, path: &str) -> Result<(), String>;
+
+    // Since 0.14.0.
+
+    /// A new identifier of a resource of the current application.
+    fn alloc_id(&mut self) -> u64;
+    /// Adds a command to the frame.
+    fn push_render_command(&mut self, command: RenderCommand);
+    fn push_audio_command(&mut self, command: AudioCommand);
+    fn window_state(&self) -> &window::WindowState;
+    fn window_state_mut(&mut self) -> &mut window::WindowState;
+    fn input_extras(&self) -> &input::InputExtras;
+    fn app_extras(&self) -> &extras::AppExtras;
+    fn app_extras_mut(&mut self) -> &mut extras::AppExtras;
+    fn particles_mut(&mut self) -> &mut particles::Particles;
+    fn key_state(&self, key: u64) -> Option<KeyState>;
+    fn mouse_button_state(&self, button: u64) -> Option<KeyState>;
+    /// The keys held down, in increasing order.
+    fn pressed_keys(&self) -> Vec<u64>;
+    /// Whether the application owns the sound `id`.
+    fn owns_sound(&self, id: u64) -> bool;
+    /// The image of the spritesheet `id`, `None` when it is unknown or cannot be read.
+    fn picture(&mut self, id: u64) -> Option<std::sync::Arc<images::Picture>>;
+    /// Reads an image file of the application.
+    fn read_picture(&self, path: &str) -> Result<images::Picture, String>;
+    /// A transparent image the application changes pixel by pixel, drawn like a spritesheet
+    /// of one frame.
+    fn create_image(&mut self, width: u32, height: u32) -> Result<u64, String>;
+    /// Draws the image `id` with the pixels it has now; `Err` for an unknown image.
+    fn update_image(&mut self, id: u64) -> Result<(), String>;
+    /// The pixel `(x, y)` of the canvas as the last frame left it: `Ok(None)` until it has been
+    /// read once, or outside the canvas.
+    fn canvas_pixel(&mut self, id: u64, x: u64, y: u64) -> Result<Option<Rgba>, String>;
+    /// Saves the canvas as the PNG file `path` of the application once the frame is drawn.
+    fn save_canvas(&mut self, id: u64, path: &str) -> Result<(), String>;
+    /// The widget, drawn on the screen, and what the user did with it.
+    fn run_widget(&mut self, widget: ui::Widget) -> Result<ui::WidgetResult, String>;
+    fn message_box(&mut self, kind: ApicaMessageBoxKind, title: &str, text: &str) -> bool;
+    fn show_notification(&mut self, title: &str, text: &str);
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, String>;
+    /// Writes a file, in place of what it held or after it (`append`).
+    fn write_bytes(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), String>;
+    /// Deletes a directory, with what it holds when `recursive`.
+    fn delete_directory(&mut self, path: &str, recursive: bool) -> Result<(), String>;
+    /// When a file was last changed, in milliseconds since 1970 (UTC).
+    fn modified_time(&self, path: &str) -> Result<u64, String>;
+    /// Plays a sound once at `volume`, with this pitch and pan in place of its own when
+    /// given; `false` if the application does not own `id`.
+    fn play_sound_with(&mut self, id: u64, volume: f64, pitch: Option<f64>, pan: Option<f64>) -> bool;
+    /// Plays a sound as the music, the current music fading out while it fades in over
+    /// `seconds`; `false` if the application does not own `id`.
+    fn crossfade_music(&mut self, id: u64, seconds: f64, looping: bool) -> bool;
+    /// The values the application saved, and where they are saved.
+    fn store(&mut self) -> Result<(&mut store::Store, std::path::PathBuf), String>;
 }

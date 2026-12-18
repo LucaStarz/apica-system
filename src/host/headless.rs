@@ -5,6 +5,15 @@ use crate::host::types::{
     Shape, SpritesheetMeta, Vibration,
 };
 use crate::host::Host;
+use crate::host::effects::Light;
+use crate::host::extras::AppExtras;
+use crate::host::images::Picture;
+use crate::host::input::InputExtras;
+use crate::host::particles::DrawnParticle;
+use crate::host::ui::{UiDraw, UiInput, Widget, WidgetResult};
+use crate::host::window::WindowState;
+use apica_common::constants::enums::ApicaMessageBoxKind;
+use apica_common::constants::mouse_buttons::ApicaMouseButton;
 use crate::host::files::{self, AppFiles};
 use crate::host::font::{VectorFont, is_vector_font_path};
 use apica_common::constants::blend_mode::ApicaBlendMode;
@@ -35,6 +44,11 @@ pub const MAX_CANVAS_SIZE: u32 = 4096;
 fn unknown_canvas(id: u64) -> String {
     format!("Unknown canvas `{id}`: create it with `APICA::CreateCanvas`")
 }
+
+/// Shows a message to the user, `true` when they agree.
+pub type MessageBox = Box<dyn FnMut(ApicaMessageBoxKind, &str, &str) -> bool>;
+/// Shows a notification: its title, then its text.
+pub type Notifier = Box<dyn FnMut(&str, &str)>;
 
 pub struct HeadlessHost {
     pub logs: Vec<(LogLevel, String)>,
@@ -132,6 +146,26 @@ pub struct HeadlessHost {
     canvas_target: Option<u64>,
     pub particles: Particles,
     pub actions: Actions,
+    /// The window as the windowed system reports it, and what is asked of it.
+    pub window: WindowState,
+    /// What the host follows of the keyboard and mouse beyond their state.
+    pub input: InputExtras,
+    /// What the current application keeps of the features added in 0.14.0.
+    pub extras: AppExtras,
+    /// Images of the spritesheets, read on first use (`APICA::GetPixelColor`).
+    pictures: HashMap<u64, Arc<Picture>>,
+    /// Canvas the lights are drawn on, with its size.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    light_canvas: Option<(u64, (u32, u32))>,
+    /// Canvases whose pixels the renderer reads after each frame, and those it read.
+    pub watched_canvases: HashSet<u64>,
+    pub canvas_pixels: HashMap<u64, Arc<Picture>>,
+    /// Shows a message to the user (`APICA::MessageBox`), `true` when they agree.
+    pub message_box: MessageBox,
+    /// Shows a notification of the desktop (`APICA::ShowNotification`).
+    pub notifier: Notifier,
+    /// Seconds of the frame before the time scale of the application.
+    real_delta_time: f64,
     next_resource_id: u64,
     start_instant: Instant,
     log_writer: Option<BufWriter<File>>,
@@ -213,6 +247,17 @@ impl HeadlessHost {
             canvas_target: None,
             particles: Particles::default(),
             actions: Actions::default(),
+            window: WindowState::default(),
+            input: InputExtras::default(),
+            extras: AppExtras::default(),
+            pictures: HashMap::new(),
+            light_canvas: None,
+            watched_canvases: HashSet::new(),
+            canvas_pixels: HashMap::new(),
+            // Without a desktop: every question is accepted, the notifications are dropped.
+            message_box: Box::new(|_, _, _| true),
+            notifier: Box::new(|_, _| {}),
+            real_delta_time: 1.0 / 60.0,
             next_resource_id: 1,
             start_instant: Instant::now(),
             log_writer: None,
@@ -245,6 +290,7 @@ impl HeadlessHost {
                 columns,
                 rows,
                 frames: columns.saturating_mul(rows),
+                path: Some(full_path.clone()),
             },
         );
         self.render_commands.push(RenderCommand::LoadSpritesheet2D {
@@ -309,6 +355,7 @@ impl HeadlessHost {
             cursor_visible: self.cursor_visible,
             particles: std::mem::take(&mut self.particles),
             actions: std::mem::take(&mut self.actions),
+            extras: std::mem::take(&mut self.extras),
         };
         self.audio_commands.push(AudioCommand::SuspendApp);
         self.stop_shake();
@@ -348,6 +395,8 @@ impl HeadlessHost {
         self.cursor_visible = state.cursor_visible;
         self.particles = state.particles;
         self.actions = state.actions;
+        self.extras = state.extras;
+        self.render_commands.push(RenderCommand::SetGlobalTint(self.extras.effects.global_tint));
         self.typed_chars.clear();
         self.last_key_pressed = None;
         self.audio_status = AudioStatus::default();
@@ -404,6 +453,16 @@ impl HeadlessHost {
         self.particles = Particles::default();
         self.actions = Actions::default();
         self.audio_status = AudioStatus::default();
+        let mut images: Vec<u64> = self.extras.images.drain().map(|(id, _)| id).collect();
+        images.sort_unstable();
+        for id in images {
+            self.render_commands.push(RenderCommand::UnloadSpritesheet2D { id });
+        }
+        self.extras = AppExtras::default();
+        self.render_commands.push(RenderCommand::SetGlobalTint(NO_TINT));
+        self.pictures.clear();
+        self.watched_canvases.clear();
+        self.canvas_pixels.clear();
     }
 
     /// Where `path` leads in the directory of the current application.
@@ -514,6 +573,9 @@ impl HeadlessHost {
         if is_pressed && !state.pressed {
             self.last_key_pressed = Some(key_code);
         }
+        if is_pressed {
+            self.input.key_pressed(key_code, state.pressed);
+        }
         state.update(is_pressed);
     }
 
@@ -534,6 +596,9 @@ impl HeadlessHost {
     /// `button` is a member of `APICA::MouseButton`.
     #[cfg(feature = "gui")]
     pub fn push_mouse_button_event(&mut self, button: u64, is_pressed: bool) {
+        if is_pressed {
+            self.input.button_pressed(button, self.mouse_position);
+        }
         self.mouse_buttons.entry(button).or_default().update(is_pressed);
     }
 
@@ -545,6 +610,7 @@ impl HeadlessHost {
         const MAX_TYPED_CHARS: usize = 64;
         if !c.is_control() && self.typed_chars.len() < MAX_TYPED_CHARS {
             self.typed_chars.push_back(c);
+            self.input.typed_text.push(c);
         }
     }
 
@@ -558,12 +624,18 @@ impl HeadlessHost {
     }
 
     /// Starts a frame that follows the previous one by `delta_time` seconds.
-    pub fn begin_frame(&mut self, delta_time: f64) {
+    pub fn begin_frame(&mut self, real_delta_time: f64) {
+        self.real_delta_time = real_delta_time;
+        // The time of the application goes at its own speed.
+        let delta_time = real_delta_time * self.extras.time_scale;
         self.delta_time = delta_time;
         self.elapsed_time += delta_time;
+        self.input.begin_frame(real_delta_time, &self.keys);
+        self.extras.effects.advance(delta_time);
+        self.extras.effects.lights.clear();
         let (frames, seconds) = &mut self.fps_window;
         *frames += 1;
-        *seconds += delta_time;
+        *seconds += real_delta_time;
         if *seconds >= 1.0 {
             self.fps = Some(f64::from(*frames) / *seconds);
             self.fps_window = (0, 0.0);
@@ -586,36 +658,156 @@ impl HeadlessHost {
         self.previous_mouse_position = self.mouse_position;
         self.typed_chars.clear();
         self.last_key_pressed = None;
+        self.input.end_frame();
+        for pad in &mut self.gamepads {
+            pad.last_button = None;
+        }
     }
 
+    /// The commands of the frame, the effects on the whole screen at their end.
     #[cfg(feature = "gui")]
     pub fn take_render_commands(&mut self) -> Vec<RenderCommand> {
+        self.finish_frame();
+        for &id in &self.watched_canvases {
+            self.render_commands.push(RenderCommand::ReadCanvas { id });
+        }
         std::mem::take(&mut self.render_commands)
     }
 
-    #[cfg(feature = "gui")]
-    #[inline]
-    pub fn compute_logical_viewport(
-        window_size: (u32, u32),
-        logical_size: (u32, u32),
-    ) -> (f32, f32, f32, f32) {
-        let win_w = window_size.0.max(1) as f32;
-        let win_h = window_size.1.max(1) as f32;
-        let log_w = if logical_size.0 == 0 {
-            win_w
-        } else {
-            logical_size.0 as f32
-        };
-        let log_h = if logical_size.1 == 0 {
-            win_h
-        } else {
-            logical_size.1 as f32
-        };
+    /// Draws what covers the whole screen once the application has drawn its frame: the
+    /// lights, then the colour of a flash or a fade.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn finish_frame(&mut self) {
+        let lighting = self.extras.effects.ambient;
+        let overlay = self.extras.effects.overlay_color();
+        if lighting.is_none() && overlay.is_none() {
+            return;
+        }
+        let screen = self.get_renderer_size();
+        // On the screen, without camera, clip or tint.
+        if self.canvas_target.take().is_some() {
+            self.render_commands.push(RenderCommand::SetTarget(None));
+        }
+        self.clips.clear();
+        self.screen_clips.clear();
+        self.render_commands.push(RenderCommand::SetClip(None));
+        self.render_commands.push(RenderCommand::SetCamera(Camera::IDENTITY));
+        self.render_commands.push(RenderCommand::SetGlobalTint(NO_TINT));
+        let (width, height) = (screen.0 as f32, screen.1 as f32);
+        if let Some(ambient) = lighting {
+            let canvas = match self.light_canvas {
+                Some((id, size)) if size == screen => id,
+                previous => {
+                    if let Some((id, _)) = previous {
+                        self.render_commands.push(RenderCommand::UnloadCanvas { id });
+                    }
+                    let id = self.alloc_id();
+                    self.render_commands.push(RenderCommand::CreateCanvas { id, width: screen.0, height: screen.1 });
+                    self.light_canvas = Some((id, screen));
+                    id
+                }
+            };
+            self.render_commands.push(RenderCommand::ClearCanvas { id: canvas, color: (ambient.0, ambient.1, ambient.2, 255) });
+            self.render_commands.push(RenderCommand::SetTarget(Some(canvas)));
+            self.render_commands.push(RenderCommand::SetBlendMode(ApicaBlendMode::Additive));
+            for light in std::mem::take(&mut self.extras.effects.lights) {
+                let Light { x, y, radius, color } = light;
+                let edge = (color.0, color.1, color.2, 0);
+                for shape in crate::host::drawing::gradient_disc((x, y), radius, color, edge) {
+                    self.render_commands.push(RenderCommand::DrawShape(shape));
+                }
+            }
+            self.render_commands.push(RenderCommand::SetTarget(None));
+            self.render_commands.push(RenderCommand::SetBlendMode(ApicaBlendMode::Multiply));
+            self.render_commands.push(RenderCommand::DrawSprite2D {
+                spritesheet: canvas,
+                frame: 0,
+                x: 0.0,
+                y: 0.0,
+                size: Some((width, height)),
+                angle: 0.0,
+                flip_x: false,
+                flip_y: false,
+                tint: NO_TINT,
+            });
+        }
+        if let Some(color) = overlay {
+            self.render_commands.push(RenderCommand::SetBlendMode(ApicaBlendMode::Alpha));
+            let cover = Shape::boxed(crate::host::types::ShapeKind::Rectangle, 0.0, 0.0, width, height, color);
+            self.render_commands.push(RenderCommand::DrawShape(cover));
+        }
+        // The state of the application comes back for the next frame.
+        self.render_commands.push(RenderCommand::SetBlendMode(self.blend_mode));
+        self.render_commands.push(RenderCommand::SetCamera(self.camera));
+        self.render_commands.push(RenderCommand::SetGlobalTint(self.extras.effects.global_tint));
+    }
 
-        let scale = (win_w / log_w).min(win_h / log_h);
-        let offset_x = (win_w - log_w * scale) * 0.5;
-        let offset_y = (win_h - log_h * scale) * 0.5;
-        (scale, scale, offset_x, offset_y)
+    /// The widget drawn on the screen, and what the user did with it.
+    pub fn run_widget(&mut self, widget: Widget) -> Result<WidgetResult, String> {
+        let left = ApicaMouseButton::Left as u64;
+        let left_state = self.mouse_buttons.get(&left).copied().unwrap_or_default();
+        let key = |key: ApicaKey| self.input.is_key_repeated(key as u64, self.keys.get(&(key as u64)));
+        let screen = self.get_renderer_size();
+        let input = UiInput {
+            mouse: self.mouse_position,
+            press: self.input.drag_start,
+            left_pressed: left_state.pressed,
+            left_just_pressed: left_state.just_pressed,
+            left_just_released: left_state.just_released,
+            wheel: self.mouse_wheel,
+            typed: self.input.typed_text.clone(),
+            erase: key(ApicaKey::Backspace),
+            leave: key(ApicaKey::Enter) || key(ApicaKey::Escape),
+            delta_time: self.real_delta_time,
+            clock: self.elapsed_time,
+            screen: (f64::from(screen.0), f64::from(screen.1)),
+        };
+        let mut draws = Vec::new();
+        let result = self.extras.ui.run(widget, &input, &mut draws)?;
+        let camera = self.camera;
+        if camera != Camera::IDENTITY {
+            self.render_commands.push(RenderCommand::SetCamera(Camera::IDENTITY));
+        }
+        for draw in draws {
+            match draw {
+                UiDraw::Shape(shape) => self.render_commands.push(RenderCommand::DrawShape(shape)),
+                UiDraw::Text { text, x, y, color } => self.render_commands.push(RenderCommand::DisplayText {
+                    font: crate::host::BUILTIN_FONT_ID,
+                    text,
+                    x: x as f32,
+                    y: y as f32,
+                    size: crate::host::ui::TEXT_SIZE as f32,
+                    color,
+                    angle: 0.0,
+                }),
+                // On the screen: the camera does not move it.
+                UiDraw::BeginClip([x, y, width, height]) => {
+                    let clip = Clip { x, y, width, height };
+                    self.clips.push(self.clips.last().map_or(clip, |outer| clip.intersect(*outer)));
+                    self.sync_clip();
+                }
+                UiDraw::EndClip => self.end_clip(),
+            }
+        }
+        if camera != Camera::IDENTITY {
+            self.render_commands.push(RenderCommand::SetCamera(camera));
+        }
+        Ok(result)
+    }
+
+    /// The image of the spritesheet `id`: one the application made, or its file read on first
+    /// use. `None` for an unknown spritesheet or an image that cannot be read.
+    pub fn picture(&mut self, id: u64) -> Option<Arc<Picture>> {
+        if let Some(image) = self.extras.images.get(&id) {
+            return Some(Arc::new(image.clone()));
+        }
+        if let Some(picture) = self.pictures.get(&id) {
+            return Some(picture.clone());
+        }
+        let path = self.spritesheets.get(&id)?.path.clone()?;
+        let picture = Arc::new(Picture::open(&path).ok()?);
+        self.pictures.insert(id, picture.clone());
+        Some(picture)
     }
 }
 
@@ -826,6 +1018,8 @@ impl Host for HeadlessHost {
         if self.spritesheets.remove(&id).is_none() {
             return;
         }
+        self.pictures.remove(&id);
+        self.extras.images.remove(&id);
         self.render_commands
             .push(RenderCommand::UnloadSpritesheet2D { id });
     }
@@ -1044,6 +1238,7 @@ impl Host for HeadlessHost {
             y: position.1 as f32,
             size: size as f32,
             color,
+            angle: 0.0,
         });
     }
 
@@ -1056,9 +1251,25 @@ impl Host for HeadlessHost {
     }
 
     fn draw_particles(&mut self) {
-        self.render_commands.extend(self.particles.drawn().map(|((x, y), size, color)| {
-            let radius = (size / 2.0) as f32;
-            RenderCommand::DrawShape(Shape::ellipse(x as f32, y as f32, radius, radius, color))
+        self.render_commands.extend(self.particles.drawn().map(|particle| {
+            let DrawnParticle { position: (x, y), size, color, sprite, angle } = particle;
+            match sprite {
+                Some((spritesheet, frame)) => RenderCommand::DrawSprite2D {
+                    spritesheet,
+                    frame,
+                    x: (x - size / 2.0) as f32,
+                    y: (y - size / 2.0) as f32,
+                    size: Some((size as f32, size as f32)),
+                    angle: angle as f32,
+                    flip_x: false,
+                    flip_y: false,
+                    tint: color,
+                },
+                None => {
+                    let radius = (size / 2.0) as f32;
+                    RenderCommand::DrawShape(Shape::ellipse(x as f32, y as f32, radius, radius, color))
+                }
+            }
         }));
     }
 
@@ -1142,18 +1353,14 @@ impl Host for HeadlessHost {
     fn unload_sound(&mut self, id: u64) {
         // Only the owner of a sound may unload it.
         if self.sounds.remove(&id).is_some() {
+            self.extras.audio.forget(id);
             self.audio_status.playing_sounds.remove(&id);
             self.audio_commands.push(AudioCommand::UnloadSound { id });
         }
     }
 
     fn play_sound(&mut self, id: u64, volume: f64) -> bool {
-        if !self.sounds.contains_key(&id) {
-            return false;
-        }
-        self.audio_commands.push(AudioCommand::PlaySound { id, volume: volume as f32 });
-        self.audio_status.playing_sounds.insert(id);
-        true
+        self.play_sound_with(id, volume, None, None)
     }
 
     fn play_music(&mut self, id: u64, looping: bool, volume: f64) -> bool {
@@ -1161,6 +1368,7 @@ impl Host for HeadlessHost {
             return false;
         };
         self.music_length = length;
+        self.extras.audio.music_volume = volume;
         self.audio_commands.push(AudioCommand::PlayMusic { id, looping, volume: volume as f32 });
         self.audio_status.has_music = true;
         self.audio_status.music_playing = true;
@@ -1186,6 +1394,7 @@ impl Host for HeadlessHost {
     }
 
     fn set_music_volume(&mut self, volume: f64) {
+        self.extras.audio.music_volume = volume;
         self.audio_commands.push(AudioCommand::SetMusicVolume(volume as f32));
     }
 
@@ -1392,6 +1601,7 @@ impl Host for HeadlessHost {
     }
 
     fn fade_music(&mut self, volume: f64, seconds: f64) {
+        self.extras.audio.music_volume = volume;
         self.audio_commands.push(AudioCommand::FadeMusic { volume: volume as f32, seconds: seconds as f32 });
     }
 
@@ -1432,6 +1642,8 @@ impl Host for HeadlessHost {
         if self.canvases.remove(&id).is_none() {
             return;
         }
+        self.watched_canvases.remove(&id);
+        self.canvas_pixels.remove(&id);
         if self.canvas_target == Some(id) {
             self.end_canvas();
         }
@@ -1497,5 +1709,180 @@ impl Host for HeadlessHost {
             tint,
         });
         Ok(())
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        HeadlessHost::alloc_id(self)
+    }
+
+    fn push_render_command(&mut self, command: RenderCommand) {
+        self.render_commands.push(command);
+    }
+
+    fn push_audio_command(&mut self, command: AudioCommand) {
+        self.audio_commands.push(command);
+    }
+
+    fn window_state(&self) -> &WindowState {
+        &self.window
+    }
+
+    fn window_state_mut(&mut self) -> &mut WindowState {
+        &mut self.window
+    }
+
+    fn input_extras(&self) -> &InputExtras {
+        &self.input
+    }
+
+    fn app_extras(&self) -> &AppExtras {
+        &self.extras
+    }
+
+    fn app_extras_mut(&mut self) -> &mut AppExtras {
+        &mut self.extras
+    }
+
+    fn particles_mut(&mut self) -> &mut Particles {
+        &mut self.particles
+    }
+
+    fn key_state(&self, key: u64) -> Option<KeyState> {
+        self.keys.get(&key).copied()
+    }
+
+    fn mouse_button_state(&self, button: u64) -> Option<KeyState> {
+        self.mouse_buttons.get(&button).copied()
+    }
+
+    fn pressed_keys(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.keys.iter().filter(|(_, state)| state.pressed).map(|(&key, _)| key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn owns_sound(&self, id: u64) -> bool {
+        self.sounds.contains_key(&id)
+    }
+
+    fn picture(&mut self, id: u64) -> Option<Arc<Picture>> {
+        HeadlessHost::picture(self, id)
+    }
+
+    fn read_picture(&self, path: &str) -> Result<Picture, String> {
+        let full = self.app_file(path, false)?;
+        Picture::open(&full).map_err(|e| format!("Failed to read the image `{path}`: {e}"))
+    }
+
+    fn create_image(&mut self, width: u32, height: u32) -> Result<u64, String> {
+        use crate::host::images::{MAX_IMAGE_SIZE, MAX_IMAGES};
+        if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+            return Err(format!(
+                "Invalid image size {width}x{height}: expected 1 to {MAX_IMAGE_SIZE} pixels on each side"
+            ));
+        }
+        if self.extras.images.len() >= MAX_IMAGES {
+            return Err(format!("Too many images (at most {MAX_IMAGES}): unload some with `APICA::UnloadSpritesheet2D`"));
+        }
+        let id = self.alloc_id();
+        let picture = Picture::transparent(width, height);
+        self.spritesheets.insert(id, SpritesheetMeta { columns: 1, rows: 1, frames: 1, path: None });
+        self.render_commands.push(RenderCommand::LoadImage { id, width, height, pixels: picture.pixels.clone().into() });
+        self.extras.images.insert(id, picture);
+        Ok(id)
+    }
+
+    fn update_image(&mut self, id: u64) -> Result<(), String> {
+        let picture = self
+            .extras
+            .images
+            .get(&id)
+            .ok_or_else(|| format!("Unknown image `{id}`: create it with `APICA::CreateImage`"))?;
+        let (width, height, pixels) = (picture.width, picture.height, picture.pixels.clone().into());
+        self.render_commands.push(RenderCommand::LoadImage { id, width, height, pixels });
+        Ok(())
+    }
+
+    fn canvas_pixel(&mut self, id: u64, x: u64, y: u64) -> Result<Option<Rgba>, String> {
+        if !self.canvases.contains_key(&id) {
+            return Err(unknown_canvas(id));
+        }
+        // Read from now on, after each frame.
+        self.watched_canvases.insert(id);
+        Ok(self.canvas_pixels.get(&id).and_then(|picture| picture.pixel(x, y)))
+    }
+
+    fn save_canvas(&mut self, id: u64, path: &str) -> Result<(), String> {
+        if !self.canvases.contains_key(&id) {
+            return Err(unknown_canvas(id));
+        }
+        let full_path = self.writable_app_file(path)?;
+        if !full_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("png")) {
+            return Err(format!("Invalid canvas path `{path}`: expected a `.png` file"));
+        }
+        files::prepare_destination(&full_path, path)?;
+        self.render_commands.push(RenderCommand::SaveCanvas { id, full_path });
+        Ok(())
+    }
+
+    fn run_widget(&mut self, widget: Widget) -> Result<WidgetResult, String> {
+        HeadlessHost::run_widget(self, widget)
+    }
+
+    fn message_box(&mut self, kind: ApicaMessageBoxKind, title: &str, text: &str) -> bool {
+        (self.message_box)(kind, title, text)
+    }
+
+    fn show_notification(&mut self, title: &str, text: &str) {
+        (self.notifier)(title, text);
+    }
+
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        files::read_bytes(&self.app_file(path, false)?, path)
+    }
+
+    fn write_bytes(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), String> {
+        let full = self.writable_app_file(path)?;
+        files::write_bytes(&full, path, bytes, append)
+    }
+
+    fn delete_directory(&mut self, path: &str, recursive: bool) -> Result<(), String> {
+        let full = self.app_file(path, false)?;
+        files::delete_directory(&self.current_app_dir, self.app_icon.as_deref(), (&full, path), recursive)
+    }
+
+    fn modified_time(&self, path: &str) -> Result<u64, String> {
+        files::modified_time(&self.app_file(path, true)?, path)
+    }
+
+    fn store(&mut self) -> Result<(&mut crate::host::store::Store, PathBuf), String> {
+        let path = self.current_app_dir.join(crate::host::store::STORE_FILE_NAME);
+        if self.extras.store.is_none() {
+            self.extras.store = Some(crate::host::store::Store::load(&path)?);
+        }
+        Ok((self.extras.store.get_or_insert_with(Default::default), path))
+    }
+
+    fn play_sound_with(&mut self, id: u64, volume: f64, pitch: Option<f64>, pan: Option<f64>) -> bool {
+        if !self.sounds.contains_key(&id) {
+            return false;
+        }
+        let (pitch, pan) = (pitch.map(|p| p as f32), pan.map(|p| p as f32));
+        self.audio_commands.push(AudioCommand::PlaySound { id, volume: volume as f32, pitch, pan });
+        self.audio_status.playing_sounds.insert(id);
+        true
+    }
+
+    fn crossfade_music(&mut self, id: u64, seconds: f64, looping: bool) -> bool {
+        let Some(&length) = self.sounds.get(&id) else {
+            return false;
+        };
+        self.music_length = length;
+        let volume = self.extras.audio.music_volume as f32;
+        self.audio_commands.push(AudioCommand::CrossfadeMusic { id, seconds: seconds as f32, looping, volume });
+        self.audio_status.has_music = true;
+        self.audio_status.music_playing = true;
+        self.audio_status.music_position = 0.0;
+        true
     }
 }

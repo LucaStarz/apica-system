@@ -80,6 +80,8 @@ impl SystemRuntime {
         let mut host = HeadlessHost::new();
         host.apps_dir = apps_dir.clone();
         host.use_settings_file(root_dir.join(SETTINGS_FILE_NAME));
+        host.message_box = Box::new(crate::host::dialogs::message_box);
+        host.notifier = Box::new(crate::host::dialogs::notify);
 
         Ok(Self {
             apps_dir,

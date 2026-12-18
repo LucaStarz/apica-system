@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use crate::host::font::VectorFont;
 use apica_common::constants::blend_mode::ApicaBlendMode;
+use apica_common::constants::enums::{ApicaAudioEffect, ApicaSoundGroup, ApicaWave};
 
 /// Shader id of the built-in shader, always available to `UseShader`.
 pub const BUILTIN_SHADER_ID: u64 = 0;
@@ -438,6 +439,8 @@ pub enum RenderCommand {
         size: f32,
         /// Multiplies the colour of the glyphs (`NO_TINT` keeps it).
         color: Rgba,
+        /// Radians the text turns by around `(x, y)`.
+        angle: f32,
     },
     /// A shader stage left to `None` uses the built-in one. The sources are the WGSL
     /// files as written by the application (without the shared prelude).
@@ -488,6 +491,22 @@ pub enum RenderCommand {
     ClearCanvas { id: u64, color: Rgba },
     /// Saves the screen as a PNG file once the frame is drawn.
     Screenshot { full_path: PathBuf },
+    /// Multiplies the colour of every following draw, until the next `SetGlobalTint`.
+    SetGlobalTint(Rgba),
+    /// Gives the spritesheet `id` (of one frame) the RGBA `pixels`, row by row: a new
+    /// image or new pixels of an image (`APICA::CreateImage`, `APICA::UpdateImage`).
+    LoadImage { id: u64, width: u32, height: u32, pixels: Arc<[u8]> },
+    /// Whether the spritesheet is drawn smoothed (`true`) or with sharp pixels when it is
+    /// stretched.
+    SetTextureFilter { id: u64, smooth: bool },
+    /// Triangles filled with a frame of a spritesheet: the frame covers `bounds` (x, y,
+    /// width, height), the rectangle around them.
+    DrawTexturedTriangles { spritesheet: u64, frame: u64, triangles: Vec<[[f32; 2]; 3]>, bounds: [f32; 4], tint: Rgba },
+    /// Saves the canvas as a PNG file once the frame is drawn.
+    SaveCanvas { id: u64, full_path: PathBuf },
+    /// Reads the pixels of the canvas once the frame is drawn (`APICA::GetCanvasPixelColor`).
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    ReadCanvas { id: u64 },
 }
 
 impl RenderCommand {
@@ -505,6 +524,9 @@ impl RenderCommand {
                 | Self::SetClip(_)
                 | Self::ClearCanvas { .. }
                 | Self::Screenshot { .. }
+                | Self::DrawTexturedTriangles { .. }
+                | Self::SaveCanvas { .. }
+                | Self::ReadCanvas { .. }
         )
     }
 }
@@ -546,6 +568,8 @@ pub struct AppHostState {
     pub particles: crate::host::particles::Particles,
     /// Named actions bound by the application.
     pub actions: crate::host::actions::Actions,
+    /// What the application keeps of the features added in 0.14.0.
+    pub extras: crate::host::extras::AppExtras,
 }
 
 impl Default for AppHostState {
@@ -573,6 +597,7 @@ impl Default for AppHostState {
             cursor_visible: true,
             particles: Default::default(),
             actions: Default::default(),
+            extras: Default::default(),
         }
     }
 }
@@ -584,8 +609,9 @@ pub enum AudioCommand {
     /// The content of a sound file (WAV, Ogg Vorbis, MP3 or FLAC).
     LoadSound { id: u64, data: Arc<[u8]> },
     UnloadSound { id: u64 },
-    /// Plays the sound once, over the other sounds.
-    PlaySound { id: u64, volume: f32 },
+    /// Plays the sound once, over the other sounds, with its own pitch and pan unless
+    /// they are given.
+    PlaySound { id: u64, volume: f32, pitch: Option<f32>, pan: Option<f32> },
     /// Stops every play of the sound.
     StopSound { id: u64 },
     /// Speed of the next plays of the sound (1 unchanged, 2 an octave higher).
@@ -609,13 +635,29 @@ pub enum AudioCommand {
     /// The application suspended last is resumed (the current one has closed and
     /// stopped its sounds): its music and volume come back.
     ResumeApp,
+    /// Volume of the next plays of the sound.
+    SetSoundVolume { id: u64, volume: f32 },
+    /// Group whose volume the next plays of the sound follow.
+    SetSoundGroup { id: u64, group: ApicaSoundGroup },
+    SetGroupVolume { group: ApicaSoundGroup, volume: f32 },
+    /// Plays the sound as the music, the previous music fading out while it fades in.
+    CrossfadeMusic { id: u64, seconds: f32, looping: bool, volume: f32 },
+    /// The music goes back to `start` when it reaches `end` (seconds), `end` being zero for
+    /// its end.
+    SetMusicLoop { start: f32, end: f32 },
+    /// A sound made of a wave.
+    PlayTone { frequency: f32, seconds: f32, wave: ApicaWave, volume: f32 },
+    /// Effect on every sound and the music, `amount` from 0 to 1.
+    SetAudioEffect { effect: ApicaAudioEffect, amount: f32 },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SpritesheetMeta {
     pub columns: u64,
     pub rows: u64,
     pub frames: u64,
+    /// The image file, `None` for an image made by the application.
+    pub path: Option<PathBuf>,
 }
 /// What the audio of the current application is doing, as `IsMusicPlaying`,
 /// `GetMusicPosition` and `IsSoundPlaying` see it. The windowed system refreshes it
@@ -629,6 +671,10 @@ pub struct AudioStatus {
     pub music_position: f64,
     /// Sounds being played.
     pub playing_sounds: HashSet<u64>,
+    /// The last samples of the music heard, mono, for `APICA::GetMusicSpectrum`.
+    pub music_samples: Vec<f32>,
+    /// Samples per second of `music_samples`.
+    pub sample_rate: u32,
 }
 
 /// A vibration asked by `APICA::VibrateGamepad`, replacing the one of the gamepad; a
@@ -649,4 +695,8 @@ pub struct GamepadState {
     pub buttons: HashMap<u64, KeyState>,
     /// Members of `APICA::GamepadAxis`, from -1 to 1 (0 to 1 for triggers).
     pub axes: HashMap<u64, f64>,
+    /// Name given by the gamepad.
+    pub name: String,
+    /// Button pressed last during the frame.
+    pub last_button: Option<u64>,
 }

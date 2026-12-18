@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0]
+
+Requires `apica-common` 0.14.0.
+
+### Added
+
+- Interface: `Button`, `Checkbox`, `Slider`, `ProgressBar`, `TextInput`, `Dropdown`, `TabBar`,
+  `BeginScrollArea`, `EndScrollArea`, `Tooltip`, `MessageBox` and `ShowNotification`.
+- Window: its monitor, position and state, `SetTargetFPS`, `SetVSync`, `SetWindowIcon`,
+  `SetRendererSize`, `SetScalingMode`, `SetKeepScreenOn`…
+- Inputs: typed text, repeated and held keys, double clicks, drags, cursors, the name and the dead
+  zone of the gamepads, `GetLastInputDevice`.
+- Drawings: curves, rings, arrows, dashed lines, grids, nine-slices, textured polygons, batches of
+  sprites, tiled backgrounds, `SetGlobalTint`, outlined and turned text, `BlendMode.Multiply`.
+- Lights (`SetAmbientLight`, `DrawLight`), `FlashScreen` and `FadeScreen`.
+- Images made by the application (`CreateImage`, `SetImagePixel`, `UpdateImage`), `GetPixelColor`,
+  `GetCanvasPixelColor` and `SaveCanvas`.
+- Particle emitters, and particles drawn with a sprite that turns.
+- `PauseTimer`, `ResumeTimer`, `GetTimerRemaining` and `SetTimeScale`.
+- Audio: volume groups, `CrossfadeMusic`, `PlaySoundAt`, `SetMusicLoop`, `PlayTone`,
+  `SetAudioEffect`, `GetMusicSpectrum`…
+- Collisions: rays, polygons, pixels of sprites, `MoveCircle`, `BounceVector` and the spatial grids.
+- `SaveData` and `LoadData`, files read and written in one call, JSON, CSV, Base64, compression and
+  SHA-256.
+- The 38 methods of `apic` 0.14.0, sets, and lists spread into arguments.
+- The instructions of the bytecode version 6, and the compressed `.apb` files. The applications
+  compiled for the previous versions still run.
+
+### Changed
+
+- Loops on numbers are about 1.8 times faster, the attributes of instances 2.6 times and the
+  elements of lists 2.9 times, for applications compiled with `apic` 0.14.0. A large `switch` is 3 to
+  4 times faster.
+- Changing an element of a list no longer copies the list.
+
+### Fixed
+
+- A damaged bytecode file is reported as such.
+
 ## [0.13.0]
 
 Requires `apica-common` 0.13.0.

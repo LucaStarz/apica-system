@@ -10,7 +10,7 @@
 use crate::vm::reader::{BytecodeReader, VmError};
 use apica_common::bytecodes::{ApicaBytecode, SpecificationBytecode, TypeBytecode};
 use crate::vm::specs::AppSpecs;
-use apica_common::bytecodes::format::BYTECODE_VERSION;
+use apica_common::bytecodes::format::{BYTECODE_VERSION, expand};
 use std::collections::HashMap;
 
 pub fn discover_functions(code: &[u8], start_pc: usize) -> HashMap<u16, usize> {
@@ -22,7 +22,8 @@ pub fn discover_functions(code: &[u8], start_pc: usize) -> HashMap<u16, usize> {
 }
 
 /// Specs of a whole `.apb` file (header included), read without running it.
-pub fn read_specs(code: &[u8]) -> Result<AppSpecs, VmError> {
+pub fn read_specs(file: &[u8]) -> Result<AppSpecs, VmError> {
+    let code = &*expand(file).ok_or(VmError::DamagedFile)?;
     let mut r = BytecodeReader::new(code, 0);
     let version = r.read_u64()?;
     if version > BYTECODE_VERSION {
@@ -116,6 +117,8 @@ fn scan(
             ApicaBytecode::Specification
                 | ApicaBytecode::TextTable
                 | ApicaBytecode::UpdateVariable
+                | ApicaBytecode::StorePlace
+                | ApicaBytecode::UpdatePlace
                 | ApicaBytecode::Entrypoint
                 | ApicaBytecode::DeclareVar
                 | ApicaBytecode::DeclareConst
@@ -150,6 +153,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             }
             _ => return Err(VmError::CorruptedBytecode("Invalid LoadConst type")),
         },
+        A::LoadSmall => r.skip(3)?,
         A::TextTable => {
             for _ in 0..r.read_u16()? {
                 r.read_str()?;
@@ -178,6 +182,28 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             r.read_u8()?;
             r.read_bool()?;
             r.read_u16()?;
+            r.skip_operands()?;
+        }
+        A::Compute => {
+            r.read_u8()?;
+            r.read_u16()?;
+            r.skip_operands()?;
+        }
+        A::StepLoop => {
+            r.read_u8()?;
+            r.read_u16()?;
+            r.read_u8()?;
+            r.skip_operands()?;
+            r.read_u32()?;
+        }
+        A::LoadPlace => r.skip_place()?,
+        A::StorePlace => {
+            r.skip_place()?;
+            r.skip_operands()?;
+        }
+        A::UpdatePlace => {
+            r.read_u8()?;
+            r.skip_place()?;
             r.skip_operands()?;
         }
         A::BuildType => {
@@ -227,6 +253,7 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
             r.read_u16()?;
         }
         A::BuiltinFunctionCall
+        | A::BuiltinFunctionCallSpread
         | A::BuiltinMethodCallOnPlace
         | A::BuiltinMethodCallWithArguments
         | A::BuiltinMethodCallThrough => {
@@ -239,7 +266,14 @@ fn skip_operands(op: ApicaBytecode, r: &mut BytecodeReader) -> Result<(), VmErro
         A::MemberAccess | A::ConditionalMemberAccess => {
             r.read_str()?;
         }
-        A::BuildIterator => {
+        A::SwitchTable => {
+            r.read_u16()?;
+            let kind = apica_common::bytecodes::SwitchKey::from_u8(r.read_u8()?)
+                .ok_or(VmError::CorruptedBytecode("Unknown SwitchKey"))?;
+            let count = r.read_u16()? as usize;
+            r.skip(count * (kind.size() + 4) + 4)?;
+        }
+        A::BuildIterator | A::Unpack => {
             r.read_u8()?;
         }
         A::NextElement => {

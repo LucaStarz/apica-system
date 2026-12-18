@@ -26,8 +26,9 @@ use apica_common::values::{ListValue, StructValue, Text, TypeValue, Value};
 use apica_common::values::dict_value::DictKey;
 use crate::vm::specs::AppSpecs;
 
+use crate::vm::extended;
 #[inline]
-fn extract_bool(el: &Element, func_name: &str) -> Result<bool, Signal> {
+pub(crate) fn extract_bool(el: &Element, func_name: &str) -> Result<bool, Signal> {
     match &el.value {
         Value::Boolean(Some(b)) => Ok(*b),
         Value::Integer(Some(v)) => Ok(*v != 0),
@@ -42,7 +43,7 @@ fn extract_bool(el: &Element, func_name: &str) -> Result<bool, Signal> {
 /// Arguments of a shape builtin: the coordinates `args[..coords]` (any float), then the
 /// lengths up to the last argument (sizes, radii, thickness: never negative), then
 /// the `0xAARRGGBB` colour.
-fn shape_args<const N: usize>(
+pub(crate) fn shape_args<const N: usize>(
     args: &[Element],
     coords: usize,
     names: [&str; N],
@@ -55,7 +56,7 @@ fn shape_args<const N: usize>(
 
 /// The arguments `args[first..first + N]`: coordinates (the first `coords`, any float)
 /// then lengths, never negative.
-fn shape_lengths<const N: usize>(
+pub(crate) fn shape_lengths<const N: usize>(
     args: &[Element],
     first: usize,
     coords: usize,
@@ -108,7 +109,7 @@ fn app_info_value(name: &str, specs: Option<&AppSpecs>) -> Value {
 }
 
 /// `APICA::MoveResult` instance.
-fn move_result_value(moved: geometry::Moved) -> Value {
+pub(crate) fn move_result_value(moved: geometry::Moved) -> Value {
     let values = [
         Value::Float(Some(moved.x)),
         Value::Float(Some(moved.y)),
@@ -136,7 +137,7 @@ fn datetime_format_error(reason: &str, func_name: &str) -> Signal {
 }
 
 #[inline]
-fn extract_i64(el: &Element, func_name: &str) -> Result<i64, Signal> {
+pub(crate) fn extract_i64(el: &Element, func_name: &str) -> Result<i64, Signal> {
     match &el.value {
         Value::Integer(Some(v)) => Ok(*v),
         Value::UnsignedInteger(Some(v)) if i64::try_from(*v).is_ok() => Ok(*v as i64),
@@ -149,13 +150,13 @@ fn extract_i64(el: &Element, func_name: &str) -> Result<i64, Signal> {
     }
 }
 
-fn bool_value(v: bool) -> OperationResult {
+pub(crate) fn bool_value(v: bool) -> OperationResult {
     Ok(Element::init(Value::Boolean(Some(v))))
 }
 
 /// Arguments of a collision builtin: `coords` lists the `(first, count)` runs of
 /// coordinates (any float); the other arguments are sizes or radii, never negative.
-fn collision_args<const N: usize>(
+pub(crate) fn collision_args<const N: usize>(
     args: &[Element],
     coords: &[(usize, usize)],
     names: [&str; N],
@@ -177,7 +178,7 @@ fn collision_args<const N: usize>(
 }
 
 /// A volume argument, from 0 (silent) to 1.
-fn extract_volume(args: &[Element], index: usize, func_name: &str) -> Result<f64, Signal> {
+pub(crate) fn extract_volume(args: &[Element], index: usize, func_name: &str) -> Result<f64, Signal> {
     unit_arg(args, index, "volume", func_name)
 }
 
@@ -199,6 +200,13 @@ pub fn eval_builtin_function(
     check_rights(rights, req, &format!("{bytecode:?}"))?;
 
     use BuiltinFunctionBytecode as B;
+    // The functions of 0.14.0 and later.
+    if bytecode as usize >= B::GetMonitorCount as usize {
+        return match functions::call_function(bytecode, args) {
+            Some(result) => result,
+            None => extended::eval(bytecode, args, host),
+        };
+    }
     match bytecode {
         B::QuitApplication => {
             host.quit_application();
@@ -989,7 +997,11 @@ pub fn eval_builtin_function(
         }
         B::GetGamepadAxis => {
             let (pad, axis) = gamepad_args(args, "GetGamepadAxis", true)?;
-            float_value(host.gamepad(pad).and_then(|p| p.axes.get(&axis)).copied().unwrap_or(0.0))
+            let value = host.gamepad(pad).and_then(|p| p.axes.get(&axis)).copied().unwrap_or(0.0);
+            // Inside the dead zone the stick rests; past it, the value starts again from 0.
+            let deadzone = host.app_extras().gamepad_deadzone;
+            let value = if value.abs() <= deadzone { 0.0 } else { value.signum() * (value.abs() - deadzone) / (1.0 - deadzone) };
+            float_value(value)
         }
         B::SetFullscreen => {
             host.set_fullscreen(extract_bool(arg(args, 0, "SetFullscreen")?, "SetFullscreen")?);
@@ -1588,11 +1600,13 @@ pub fn eval_builtin_function(
             Ok(Element::init(Value::Null))
         }
         B::GetMusicLength => Ok(Element::init(Value::Float(host.music_length()))),
+        // Routed before this match.
+        _ => extended::eval(bytecode, args, host),
     }
 }
 
 /// Fastest speed of `APICA::SetSoundPitch`.
-const MAX_PITCH: f64 = 16.0;
+pub(crate) const MAX_PITCH: f64 = 16.0;
 /// Longest vibration of `APICA::VibrateGamepad`.
 const MAX_VIBRATION_SECONDS: f64 = 60.0;
 /// Longest fade of `APICA::FadeMusic`.
@@ -1628,7 +1642,7 @@ fn gamepad_args(args: &[Element], func_name: &str, is_axis: bool) -> Result<(u64
 }
 
 /// Items of the list argument `what` of `APICA::{func_name}`.
-fn list_items<'a>(el: &'a Element, what: &str, func_name: &str) -> Result<&'a [Value], Signal> {
+pub(crate) fn list_items<'a>(el: &'a Element, what: &str, func_name: &str) -> Result<&'a [Value], Signal> {
     let reason = match &el.value {
         Value::List(list) => match &list.items {
             Some(items) => return Ok(items),
@@ -1652,7 +1666,7 @@ fn tile(value: &Value, func_name: &str) -> Result<i128, Signal> {
 }
 
 /// The settings held by an instance of `APICA::ParticleConfig`, checked.
-fn particle_settings(config: &Element, func_name: &str) -> Result<ParticleSettings, Signal> {
+pub(crate) fn particle_settings(config: &Element, func_name: &str) -> Result<ParticleSettings, Signal> {
     let invalid = |reason: String| {
         Signal::error(errors::ARGUMENT_ERROR, format!("Invalid particles in `APICA::{func_name}`: {reason}"))
     };
@@ -1694,12 +1708,21 @@ fn particle_settings(config: &Element, func_name: &str) -> Result<ParticleSettin
             extract_color(&field("color_start")?, func_name)?,
             extract_color(&field("color_end")?, func_name)?,
         ),
+        sprite: match extract_u64(&field("spritesheet")?, func_name)? {
+            0 => None,
+            sheet => Some((sheet, extract_u64(&field("frame")?, func_name)?)),
+        },
+        spin: {
+            // `min` and `max` in any order, any sign.
+            let (a, b) = (number("spin_min")?, number("spin_max")?);
+            (a.min(b), a.max(b))
+        },
     })
 }
 
 /// The rectangles of the list argument `what`: `[x, y, width, height, x…]`, finite
 /// numbers.
-fn rectangles(el: &Element, what: &str, func_name: &str) -> Result<Vec<[f64; 4]>, Signal> {
+pub(crate) fn rectangles(el: &Element, what: &str, func_name: &str) -> Result<Vec<[f64; 4]>, Signal> {
     let invalid = |reason: &str| {
         Signal::error(errors::ARGUMENT_ERROR, format!("Invalid {what} in `APICA::{func_name}`: {reason}"))
     };
@@ -1758,12 +1781,12 @@ fn angle_arg(args: &[Element], index: usize, name: &str, func_name: &str) -> Res
 }
 
 /// An error of a canvas builtin.
-fn canvas_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
+pub(crate) fn canvas_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
     Signal::error(errors::ARGUMENT_ERROR, format!("{reason} in `APICA::{func_name}`"))
 }
 
 /// A `FileError` raised by `APICA::{func_name}`.
-fn file_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
+pub(crate) fn file_error(reason: impl std::fmt::Display, func_name: &str) -> Signal {
     Signal::error(errors::FILE_ERROR, format!("{reason} in `APICA::{func_name}`"))
 }
 
@@ -1785,6 +1808,12 @@ pub fn eval_builtin_method(
         let index = host.rng().below(items.len() as u64) as usize;
         return Ok(Element::init(items[index].clone()));
     }
+    if method == BuiltinMethodBytecode::Shuffled {
+        let (items, r#type) = receiver_list(receiver, method)?;
+        let mut copy = Value::List(Box::new(ListValue { items: Some(items.clone()), r#type: r#type.clone() }));
+        apica_common::operations::methods::shuffle(&mut copy, |n| host.rng().below(n))?;
+        return Ok(Element::init(copy));
+    }
     call_method(receiver, method, args)
 }
 
@@ -1804,6 +1833,8 @@ pub fn iterator_items(collection: Value, with_keys: bool) -> Result<Vec<Value>, 
     };
     match collection {
         Value::List(list) if list.items.is_some() => Ok(indexed(list.items.unwrap_or_default())),
+        // In the order of the keys of a dictionary, numbered like a list.
+        Value::Set(set) if set.items.is_some() => Ok(indexed(set.sorted_values().unwrap_or_default())),
         Value::String(Some(text)) => {
             Ok(indexed(text.chars().map(|c| Value::Character(Some(u32::from(c)))).collect()))
         }
@@ -1820,7 +1851,7 @@ pub fn iterator_items(collection: Value, with_keys: bool) -> Result<Vec<Value>, 
         other => Err(Signal::error(
             errors::TYPE_ERROR,
             format!(
-                "Cannot iterate over `{}`: expected a list, a dict or a string",
+                "Cannot iterate over `{}`: expected a list, a dict, a set or a string",
                 apica_common::operations::repr_value(&other)
             ),
         )),
@@ -3889,7 +3920,7 @@ pub(crate) mod tests {
         assert_eq!(
             host.audio_commands,
             [
-                A::PlaySound { id: jump, volume: 0.5 },
+                A::PlaySound { id: jump, volume: 0.5, pitch: None, pan: None },
                 A::PlayMusic { id: jump, looping: true, volume: 1.0 },
                 A::PauseMusic,
                 A::ResumeMusic,
@@ -4055,8 +4086,8 @@ pub(crate) mod tests {
         assert_eq!(
             host.render_commands,
             [
-                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.5, size: 16.0, color: (0xFF, 0, 0, 0x80) },
-                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.0, size: 16.0, color: NO_TINT },
+                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.5, size: 16.0, color: (0xFF, 0, 0, 0x80), angle: 0.0 },
+                RenderCommand::DisplayText { font: 0, text: "Hi".into(), x: 4.0, y: 8.0, size: 16.0, color: NO_TINT, angle: 0.0 },
             ]
         );
 

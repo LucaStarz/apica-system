@@ -51,6 +51,10 @@ struct InstanceInput {
     @location(2) params: vec4<f32>,
     // One minus the tint the frame is multiplied by: zero draws it unchanged.
     @location(3) fade: vec4<f32>,
+    // A triangle in place of the quad when `triangle_c.z` is 1: its corners a, b (xy, zw) and
+    // c (xy) as fractions of the rectangle `pos_size`, which the frame covers.
+    @location(4) triangle_ab: vec4<f32>,
+    @location(5) triangle_c: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -78,7 +82,17 @@ fn logical_to_clip(logical_pos: vec2<f32>) -> vec4<f32> {
 // Vertex of a sprite as the built-in shader draws it: turned around its centre, with
 // its tint. A vertex shader can return it, or start from it.
 fn sprite_vertex(vertex_idx: u32, instance: InstanceInput) -> VertexOutput {
-    let corner = quad_corner(vertex_idx);
+    var corner = quad_corner(vertex_idx);
+    if (instance.triangle_c.z > 0.5) {
+        // The fourth vertex repeats the third: the second triangle of the strip is empty.
+        if (vertex_idx == 0u) {
+            corner = instance.triangle_ab.xy;
+        } else if (vertex_idx == 1u) {
+            corner = instance.triangle_ab.zw;
+        } else {
+            corner = instance.triangle_c.xy;
+        }
+    }
     let half_size = instance.pos_size.zw * 0.5;
     let from_centre = corner * instance.pos_size.zw - half_size;
     let c = cos(instance.params.x);

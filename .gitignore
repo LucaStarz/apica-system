@@ -5,3 +5,4 @@ target/
 *.sh
 Cargo.local.toml
 *.cfg
+.apica-data

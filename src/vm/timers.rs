@@ -24,6 +24,8 @@ pub struct Timers {
 struct Timer {
     id: u64,
     kind: TimerKind,
+    /// Stopped by `APICA::PauseTimer`, until `APICA::ResumeTimer`.
+    paused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +48,10 @@ pub enum Due {
 /// Whether the function is one of those of this module.
 pub const fn is_timer_function(bytecode: BuiltinFunctionBytecode) -> bool {
     use BuiltinFunctionBytecode as B;
-    matches!(bytecode, B::After | B::Every | B::Tween | B::CancelTimer | B::IsTimerActive)
+    matches!(
+        bytecode,
+        B::After | B::Every | B::Tween | B::CancelTimer | B::IsTimerActive | B::PauseTimer | B::ResumeTimer | B::GetTimerRemaining
+    )
 }
 
 impl Timers {
@@ -99,6 +104,21 @@ impl Timers {
                 self.timers.retain(|timer| timer.id != id);
                 return Ok(Element::init(Value::Null));
             }
+            B::PauseTimer | B::ResumeTimer => {
+                let id = extract_u64(arg(args, 0, &name)?, &name)?;
+                if let Some(timer) = self.timers.iter_mut().find(|timer| timer.id == id) {
+                    timer.paused = bytecode == B::PauseTimer;
+                }
+                return Ok(Element::init(Value::Null));
+            }
+            B::GetTimerRemaining => {
+                let id = extract_u64(arg(args, 0, &name)?, &name)?;
+                let remaining = self.timers.iter().find(|timer| timer.id == id).map(|timer| match &timer.kind {
+                    TimerKind::After { remaining, .. } | TimerKind::Every { remaining, .. } => remaining.max(0.0),
+                    TimerKind::Tween { elapsed, duration, .. } => (duration - elapsed).max(0.0),
+                });
+                return Ok(Element::init(Value::Float(remaining)));
+            }
             _ => {
                 let id = extract_u64(arg(args, 0, &name)?, &name)?;
                 let is_active = self.timers.iter().any(|timer| timer.id == id);
@@ -112,7 +132,7 @@ impl Timers {
             ));
         }
         self.last_id += 1;
-        self.timers.push(Timer { id: self.last_id, kind });
+        self.timers.push(Timer { id: self.last_id, kind, paused: false });
         Ok(Element::init(Value::UnsignedInteger(Some(self.last_id))))
     }
 
@@ -127,7 +147,7 @@ impl Timers {
 
     /// Advances a timer, forgotten once it is over.
     pub fn advance(&mut self, id: u64, delta_time: f64) -> Option<Due> {
-        let index = self.timers.iter().position(|timer| timer.id == id)?;
+        let index = self.timers.iter().position(|timer| timer.id == id && !timer.paused)?;
         let (due, is_over) = match &mut self.timers[index].kind {
             TimerKind::After { remaining, address } => {
                 *remaining -= delta_time;
@@ -290,6 +310,21 @@ mod tests {
         let mut integer = Element::init(Value::Integer(Some(1)));
         store(&mut integer, 2.6).unwrap();
         assert!(matches!(integer.value, Value::Integer(Some(3))));
+    }
+
+    #[test]
+    fn paused_timers_wait() {
+        let mut timers = Timers::default();
+        let id = call(&mut timers, B::After, &[float(1.0), callback(4, 0)]).unwrap();
+        let remaining = |timers: &mut Timers| timers.call(B::GetTimerRemaining, &[Element::init(Value::UnsignedInteger(Some(id)))], |_| unreachable!()).unwrap().value;
+        timers.call(B::PauseTimer, &[Element::init(Value::UnsignedInteger(Some(id)))], |_| unreachable!()).unwrap();
+        assert_eq!(calls(timers.advance(id, 2.0)), 0);
+        assert_eq!(remaining(&mut timers), Value::Float(Some(1.0)));
+        timers.call(B::ResumeTimer, &[Element::init(Value::UnsignedInteger(Some(id)))], |_| unreachable!()).unwrap();
+        assert_eq!(calls(timers.advance(id, 0.25)), 0);
+        assert_eq!(remaining(&mut timers), Value::Float(Some(0.75)));
+        assert_eq!(calls(timers.advance(id, 1.0)), 1);
+        assert_eq!(remaining(&mut timers), Value::Float(None));
     }
 
     #[test]

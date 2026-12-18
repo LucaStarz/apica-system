@@ -252,6 +252,56 @@ pub fn delete(full: &Path, path: &str) -> Result<(), String> {
     result.map_err(|e| format!("Failed to delete `{path}`: {}", io_reason(&e)))
 }
 
+/// Largest file `read_bytes` reads, in bytes.
+pub const MAX_READ_SIZE: u64 = 64 << 20;
+
+/// The bytes of the file `full`.
+pub fn read_bytes(full: &Path, path: &str) -> Result<Vec<u8>, String> {
+    if size(full, path)? > MAX_READ_SIZE {
+        return Err(format!("`{path}` is larger than {} MiB: read it with `APICA::OpenFile`", MAX_READ_SIZE >> 20));
+    }
+    fs::read(full).map_err(|e| format!("Failed to read `{path}`: {}", io_reason(&e)))
+}
+
+/// Writes `bytes` in the file `full`, in place of what it held or after it (`append`).
+pub fn write_bytes(full: &Path, path: &str, bytes: &[u8], append: bool) -> Result<(), String> {
+    prepare_destination(full, path)?;
+    let mut options = OpenOptions::new();
+    if append {
+        options.append(true).create(true);
+    } else {
+        options.write(true).create(true).truncate(true);
+    }
+    let error = |e: std::io::Error| format!("Failed to write `{path}`: {}", io_reason(&e));
+    options.open(full).map_err(error)?.write_all(bytes).map_err(error)
+}
+
+/// Deletes the directory `full`, with what it holds when `recursive`; a directory holding a
+/// protected file of the application (`is_protected`) stays.
+pub fn delete_directory(root: &Path, icon: Option<&str>, (full, path): (&Path, &str), recursive: bool) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("Failed to delete `{path}`: {}", io_reason(&e));
+    if !fs::symlink_metadata(full).map_err(error)?.is_dir() {
+        return Err(format!("`{path}` is not a directory: delete it with `APICA::DeleteFile`"));
+    }
+    if full.canonicalize().map_err(error)? == root.canonicalize().map_err(error)? {
+        return Err("The directory of the application cannot be deleted".to_string());
+    }
+    if !recursive {
+        return fs::remove_dir(full).map_err(error);
+    }
+    if holds_protected(root, full, icon).map_err(error)? {
+        return Err(format!("`{path}` holds a protected file of the application: it cannot be deleted"));
+    }
+    fs::remove_dir_all(full).map_err(error)
+}
+
+/// When the file or directory `full` was last changed, in milliseconds since 1970 (UTC).
+pub fn modified_time(full: &Path, path: &str) -> Result<u64, String> {
+    let error = |e: std::io::Error| format!("Failed to read the date of `{path}`: {}", io_reason(&e));
+    let modified = fs::metadata(full).and_then(|metadata| metadata.modified()).map_err(error)?;
+    Ok(modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64))
+}
+
 /// Names of the entries of the directory `full`, sorted; directories end with `/`.
 pub fn list(full: &Path, path: &str) -> Result<Vec<String>, String> {
     let entries = fs::read_dir(full).map_err(|e| format!("Failed to list `{path}`: {}", io_reason(&e)))?;

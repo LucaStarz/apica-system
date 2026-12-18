@@ -7,6 +7,8 @@ use std::fmt;
 pub enum VmError {
     CorruptedBytecode(&'static str),
     UnsupportedVersion(u64),
+    /// A compressed file that cannot be read back.
+    DamagedFile,
     StackUnderflow,
     StackOverflow,
     UndefinedFunction(u16),
@@ -145,15 +147,37 @@ impl<'a> BytecodeReader<'a> {
         }
     }
 
+    /// Bytes of the operand `kind` written at `at`.
+    #[inline(always)]
+    pub fn operand_size(&self, kind: OperandKind, at: usize) -> Result<usize, VmError> {
+        match kind {
+            OperandKind::Place => {
+                let length = self.code.get(at).ok_or(VmError::CorruptedBytecode("Unexpected EOF reading a place"))?;
+                Ok(1 + *length as usize)
+            }
+            kind => Ok(kind.size()),
+        }
+    }
+
+    /// Moves past a place.
+    pub fn skip_place(&mut self) -> Result<(), VmError> {
+        self.skip(self.operand_size(OperandKind::Place, self.pc)?)
+    }
+
+    /// Moves past `bytes` bytes.
+    pub fn skip(&mut self, bytes: usize) -> Result<(), VmError> {
+        if bytes > self.remaining() {
+            return Err(VmError::CorruptedBytecode("Unexpected EOF"));
+        }
+        self.pc += bytes;
+        Ok(())
+    }
+
     /// Moves past the operands of a fused instruction, kinds included.
     pub fn skip_operands(&mut self) -> Result<(), VmError> {
         let (left, right) = self.read_operand_kinds()?;
-        let size = left.size() + right.size();
-        if size > self.remaining() {
-            return Err(VmError::CorruptedBytecode("Unexpected EOF reading operands"));
-        }
-        self.pc += size;
-        Ok(())
+        self.skip(self.operand_size(left, self.pc)?)?;
+        self.skip(self.operand_size(right, self.pc)?)
     }
 
     pub fn read_str(&mut self) -> Result<&'a str, VmError> {

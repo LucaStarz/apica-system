@@ -86,7 +86,7 @@ version of `apic` older than 0.12.0, only has the first one.
 | Right  | Who has it      | Unlocks                                                    |
 | ------ | --------------- | ---------------------------------------------------------- |
 | `MENU` | `APICA_MENU`    | `LoadNewApicaDistribuable`, `UninstallApp`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `SetSystem…` (language, birthday, hour format, favorite color) |
-| `APP`  | every other app | `QuitApp`, `SetWindowTitle` / `Size` / `Resizable` / `ClearColor` |
+| `APP`  | every other app | `LoadApp`, `QuitApp`, every function that changes the window, the cursor or the clipboard, `MessageBox`, `ShowNotification` |
 | `MOD`  | —               | everything else (logging, input, sprites, fonts, time…)    |
 
 Calling a builtin without the required right throws `PermissionDeniedError`.
@@ -97,29 +97,32 @@ Calling a builtin without the required right throws `PermissionDeniedError`.
 | ------------ | -------------------------------------------------------------------------------- |
 | Logging      | `LogInfo`, `LogSuccess`, `LogWarning`, `LogError` and their `Logn…` variants     |
 | Applications | `QuitApp`, `LoadApp`, `LoadNewApicaDistribuable`, `UninstallApp`, `GetInstalledApps`, `GetAppVersion`, `LoadAppIcon`, `GetAppName`, `GetOwnVersion` |
-| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height`, `SetFullscreen`, `IsFullscreen`, `SetCursorVisible`, `IsWindowFocused` |
-| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`, `GetLastKeyPressed`, `GetKeyName`, `GetCharPressed` |
-| Gamepads     | `IsGamepadConnected`, `IsGamepadButtonPressed`, `IsGamepadButtonJustPressed`, `IsGamepadButtonReleased`, `IsGamepadButtonJustReleased`, `GetGamepadAxis`, `VibrateGamepad` |
+| Window       | `SetWindowTitle`, `SetWindowSize`, `SetWindowResizable`, `SetWindowClearColor`, `GetWindowWidth` / `Height`, `GetRendererWidth` / `Height`, `SetFullscreen`, `IsFullscreen`, `SetCursorVisible`, `IsWindowFocused`, `GetMonitorCount`, `GetMonitorWidth`, `GetMonitorHeight`, `GetMonitorRefreshRate`, `SetWindowPosition`, `GetWindowX`, `GetWindowY`, `CenterWindow`, `SetTargetFPS`, `SetVSync`, `SetWindowIcon`, `MinimizeWindow`, `MaximizeWindow`, `RestoreWindow`, `IsWindowMinimized`, `IsWindowMaximized`, `RequestWindowAttention`, `SetRendererSize`, `SetScalingMode`, `SetKeepScreenOn`, `GetDPIScale` |
+| Keyboard     | `IsKeyPressed`, `IsKeyJustPressed`, `IsKeyReleased`, `IsKeyJustReleased`, `GetLastKeyPressed`, `GetKeyName`, `GetCharPressed`, `IsKeyRepeated`, `GetTypedText`, `GetPressedKeys`, `GetKeyHoldTime`, `IsAnyKeyPressed` |
+| Gamepads     | `IsGamepadConnected`, `IsGamepadButtonPressed`, `IsGamepadButtonJustPressed`, `IsGamepadButtonReleased`, `IsGamepadButtonJustReleased`, `GetGamepadAxis`, `VibrateGamepad`, `GetGamepadName`, `GetGamepadCount`, `SetGamepadDeadzone`, `GetLastGamepadButton`, `GetLastInputDevice` |
 | Clipboard    | `GetClipboardText`, `SetClipboardText`                                           |
-| Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseDeltaX`, `GetMouseDeltaY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased` |
+| Mouse        | `GetMouseX`, `GetMouseY`, `GetMouseDeltaX`, `GetMouseDeltaY`, `GetMouseWheel`, `IsMouseButtonPressed`, `IsMouseButtonJustPressed`, `IsMouseButtonReleased`, `IsMouseButtonJustReleased`, `SetMousePosition`, `SetMouseLocked`, `SetCursor`, `SetCursorImage`, `IsMouseInWindow`, `IsDoubleClicked`, `IsMouseDragging`, `GetDragStartX`, `GetDragStartY`, `GetMouseWheelX` |
 | Random       | `RandomInt`, `RandomUint`, `RandomFloat`, `RandomFloatRange`, `RandomBool`, `Chance`, `SetRandomSeed` |
 | Maths        | `Abs`, `Sign`, `Min`, `Max`, `Clamp`, `Wrap`, `Sqrt`, `Pow`, `Floor`, `Ceil`, `Round`, `Lerp`, `MoveTowards`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan2`, `Log`, `Exp`, `ToRadians`, `ToDegrees`, `Distance`, `Angle`, `Noise2D`, `SmoothStep`, `Fract`, `Hypot`, `Remap` |
 | Animation    | `EaseIn`, `EaseOut`, `EaseInOut`, `GetAnimationFrame`, `Tween`                   |
-| Timers       | `After`, `Every`, `CancelTimer`, `IsTimerActive`                                 |
-| Particles    | `ParticleConfig`, `EmitParticles`, `DrawParticles`, `ClearParticles`, `GetParticleCount` |
+| Timers       | `After`, `Every`, `CancelTimer`, `IsTimerActive`, `PauseTimer`, `ResumeTimer`, `GetTimerRemaining`, `SetTimeScale` |
+| Particles    | `ParticleConfig`, `EmitParticles`, `DrawParticles`, `ClearParticles`, `GetParticleCount`, `CreateEmitter`, `MoveEmitter`, `StopEmitter` |
 | Paths        | `FindPath`                                                                       |
 | Actions      | `BindAction`, `IsActionPressed`, `IsActionJustPressed`, `IsActionReleased`, `IsActionJustReleased` |
-| Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language) |
-| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `DrawSprite2DRegionAt`, `DrawTilemapAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames` |
-| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt`, `DrawGradientRectangleAt` |
-| Drawing      | `BeginClip`, `EndClip`, `SetBlendMode`, `SaveScreenshot`                         |
-| Canvases     | `CreateCanvas`, `UnloadCanvas`, `BeginCanvas`, `EndCanvas`, `ClearCanvas`, `DrawCanvasAt`, `DrawCanvasExAt` |
+| Conversions  | `ParseInt`, `ParseUint`, `ParseFloat`, `FormatFloat` (and `value as string` in the language), `FormatNumber`, `FromCodePoint`, `ParseColor`, `ColorToHex` |
+| Sprites      | `LoadSpritesheet2D`, `UnloadSpritesheet2D`, `DrawSprite2DAt`, `DrawSprite2DScaledAt`, `DrawSprite2DExAt`, `DrawSprite2DRegionAt`, `DrawTilemapAt`, `GetSpritesheet2DColumns` / `Rows` / `Frames`, `DrawNineSliceAt`, `DrawTexturedPolygonAt`, `DrawSpriteBatch`, `DrawTiledBackground`, `SetTextureFilter`, `CreateImage`, `SetImagePixel`, `UpdateImage`, `GetPixelColor` |
+| Shapes       | `DrawRectangleAt`, `DrawRoundedRectangleAt`, `DrawCircleAt`, `DrawEllipseAt`, `DrawTriangleAt`, `DrawPolygonAt` and their `…OutlineAt` variants, `DrawLineAt`, `DrawPixelAt`, `DrawArcAt`, `DrawSectorAt`, `DrawGradientRectangleAt`, `DrawPolylineAt`, `DrawDashedLineAt`, `DrawBezierAt`, `DrawSplineAt`, `DrawRingAt`, `DrawArrowAt`, `DrawGrid`, `DrawGradientCircleAt` |
+| Drawing      | `BeginClip`, `EndClip`, `SetBlendMode`, `SaveScreenshot`, `SetGlobalTint`, `FlashScreen`, `FadeScreen`, `SetAmbientLight`, `DrawLight` |
+| Canvases     | `CreateCanvas`, `UnloadCanvas`, `BeginCanvas`, `EndCanvas`, `ClearCanvas`, `DrawCanvasAt`, `DrawCanvasExAt`, `GetCanvasPixelColor`, `SaveCanvas` |
 | Colours      | `HexColor`, `RGBColor`, `RGBAColor`, `HSVColor`, `LerpColor`, `ColorWithAlpha`, `GetColorRed` / `Green` / `Blue` / `Alpha`, `LightenColor`, `DarkenColor`, `InvertColor` |
 | Camera       | `SetCamera`, `ResetCamera`, `SetCameraRotation`, `SetCameraBounds`, `ShakeCamera`, `WorldToScreenX`, `WorldToScreenY`, `GetMouseWorldX`, `GetMouseWorldY` |
-| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `SetSoundPan`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `GetMusicLength`, `SeekMusic`, `SetMusicVolume`, `FadeMusic`, `SetMasterVolume`, `GetMasterVolume` |
-| Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `DisplayTextAlignedAt`, `DisplayTextWrappedAt`, `MeasureTextWidth`, `MeasureTextHeight`, `MeasureWrappedTextHeight` |
-| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `CheckLinesCollision`, `CheckLineRectCollision`, `IsPointInRect`, `IsPointInCircle`, `IsPointInPolygon`, `MoveRect`, `MoveRectInTilemap` |
-| Files        | `OpenFile`, `CloseFile`, `ReadFile`, `ReadLine`, `WriteFile`, `WriteLine`, `FileExists`, `DirectoryExists`, `GetFileSize`, `ListFiles`, `CreateDirectory`, `RenameFile`, `CopyFile`, `DeleteFile` |
+| Audio        | `LoadSound`, `UnloadSound`, `PlaySound`, `StopSound`, `SetSoundPitch`, `SetSoundPan`, `IsSoundPlaying`, `PlayMusic`, `StopMusic`, `PauseMusic`, `ResumeMusic`, `IsMusicPlaying`, `GetMusicPosition`, `GetMusicLength`, `SeekMusic`, `SetMusicVolume`, `FadeMusic`, `SetMasterVolume`, `GetMasterVolume`, `GetMusicVolume`, `GetSoundVolume`, `SetSoundVolume`, `SetSoundGroup`, `SetGroupVolume`, `GetGroupVolume`, `CrossfadeMusic`, `PlaySoundAt`, `PlaySoundRandomPitch`, `SetMusicLoop`, `PlayTone`, `SetAudioEffect`, `GetMusicSpectrum` |
+| Text         | `LoadFont`, `UnloadFont`, `DisplayTextAt`, `DisplayTextColoredAt`, `DisplayTextAlignedAt`, `DisplayTextWrappedAt`, `MeasureTextWidth`, `MeasureTextHeight`, `MeasureWrappedTextHeight`, `MeasureText`, `DisplayOutlinedTextAt`, `DisplayTextExAt`, `TruncateText` |
+| Interface    | `Button`, `Checkbox`, `Slider`, `ProgressBar`, `TextInput`, `Dropdown`, `TabBar`, `BeginScrollArea`, `EndScrollArea`, `Tooltip`, `MessageBox`, `ShowNotification` |
+| Collisions   | `CheckRectsCollision`, `CheckCirclesCollision`, `CheckCircleRectCollision`, `CheckLinesCollision`, `CheckLineRectCollision`, `IsPointInRect`, `IsPointInCircle`, `IsPointInPolygon`, `MoveRect`, `MoveRectInTilemap`, `Raycast`, `RaycastTilemap`, `HasLineOfSight`, `DoPolygonsCollide`, `CheckCirclePolygonCollision`, `GetRectOverlap`, `GetClosestPointOnLine`, `DistanceToLine`, `DistanceToRect`, `DoSpritesCollide`, `MoveCircle`, `BounceVector` |
+| Grids        | `CreateSpatialGrid`, `GridInsert`, `GridRemove`, `GridClear`, `QueryGrid` |
+| Files        | `OpenFile`, `CloseFile`, `ReadFile`, `ReadLine`, `WriteFile`, `WriteLine`, `FileExists`, `DirectoryExists`, `GetFileSize`, `ListFiles`, `CreateDirectory`, `RenameFile`, `CopyFile`, `DeleteFile`, `ReadAllText`, `WriteAllText`, `AppendText`, `ReadLines`, `ReadBytes`, `WriteBytes`, `DeleteDirectory`, `GetFileModifiedTime`, `JoinPath`, `GetFileName`, `GetFileExtension`, `GetParentPath` |
+| Data         | `SaveData`, `LoadData`, `DeleteData`, `HasData`, `ListData`, `ParseJSON`, `ToJSON`, `ParseCSV`, `Compress`, `Decompress`, `EncodeBase64`, `DecodeBase64`, `HashText` |
 | Shaders      | `LoadShader`, `UnloadShader`, `UseShader`, `SetShaderFloat`, `SetShaderColor`    |
 | System       | `Get` / `SetSystemLanguage`, `Get` / `SetSystemBirthday`, `Get` / `SetSystemHourFormat`, `Get` / `SetSystemFavoriteColor` |
 | Time         | `GetDeltaTime`, `GetElapsedTime`, `GetFPS`, `GetActualTimestamp`, `GetActualMilliTimestamp`, `GetFormattedDateTime`, `GetActualFormattedDateTime` |
@@ -203,6 +206,31 @@ with the other programs of the desktop (`null` when the clipboard holds no text;
 refused write is logged as a warning). Apart from `IsWindowFocused`, these need the `APP` right; each
 application keeps its own fullscreen and cursor state.
 
+`GetTypedText()` is all the text typed during the frame, `IsKeyRepeated(key)` is true at the
+press of a key then each time the keyboard repeats it, and `GetKeyHoldTime(key)` is how many
+seconds it has been down. `IsDoubleClicked(button)` wants two presses within 0.4 second at the
+same place; `IsMouseDragging(button)` is true once the cursor is 4 pixels away from where the
+button was pressed, which `GetDragStartX()` and `GetDragStartY()` give.
+
+`SetCursor(shape)` takes a member of `APICA::CursorShape`, `SetCursorImage(spritesheet, frame)`
+a frame of at most 256 pixels on each side (`null` goes back to the shape), and
+`SetMouseLocked(true)` keeps the cursor in the window. `GetLastInputDevice()` tells whether the
+user last touched the `Keyboard`, the `Mouse` or a `Gamepad`, to show the right buttons.
+`SetGamepadDeadzone(0.2)` reads as zero the axes pushed less than that.
+
+### The window
+
+Monitors are numbered from 0; the size and refresh rate of one that does not exist are 0.
+`SetWindowPosition` and `GetWindowX` / `Y` count physical pixels on the desktop: some systems
+(Wayland) neither give nor change the position of a window.
+
+`SetScalingMode(mode)` chooses how the drawing area fills the window: `APICA::ScalingMode.Fit`
+(the default: as large as it fits, with bands), `Stretch` (the whole window) or `Integer` (a whole
+multiple, for pixel art). `SetRendererSize(width, height)` changes the size of that area.
+`SetTargetFPS(fps)` limits the frames per second (1000 at most, `0` for no limit) and
+`SetVSync(enabled)` follows the screen or not. These choices belong to the application: they are
+put aside while another one runs.
+
 ### Named actions
 
 `BindAction(name, keys, buttons)` names what a list of keys and a list of gamepad buttons do;
@@ -259,6 +287,30 @@ are given by their index in `tiles` (`row * columns + column`). The path holds t
 every cell, both ends included; it is empty when there is none. It reads the whole map at worst:
 call it when the goal changes cell rather than at every frame.
 
+### Rays, polygons and grids
+
+`Raycast(x, y, direction_x, direction_y, rects)` gives the first rectangle a ray hits, `null` without
+one: the length of the direction is how far it goes. The `struct<APICA::RayHit>` holds the point
+`x`, `y`, the normal `normal_x`, `normal_y` of the side, the `distance` and the `index` of the
+rectangle. `RaycastTilemap(x, y, direction_x, direction_y, tiles, columns, tile_width, tile_height,
+solid)` does it in a map, where `index` is the tile, and `HasLineOfSight(x1, y1, x2, y2, tiles,
+columns, tile_width, tile_height, solid)` tells whether no solid tile is between two points.
+
+`DoPolygonsCollide(first, second)` takes any polygons, and `DoSpritesCollide(first, frame, x, y,
+second, frame, x, y)` compares the pixels that are not transparent. `GetRectOverlap` gives the
+common part of two rectangles (`struct<APICA::Rect>`, `null` without one).
+`MoveCircle(x, y, radius, dx, dy, rects)` is `MoveRect` for a circle, and
+`BounceVector(vx, vy, normal_x, normal_y, bounciness)` the speed after a bounce (`1` loses nothing).
+
+With hundreds of objects, comparing each one with all the others is slow. A spatial grid only gives
+those nearby; a cell should be about as large as the objects:
+
+```apica
+const grid = APICA::CreateSpatialGrid(32)
+APICA::GridInsert(grid, enemy.id, enemy.x, enemy.y, 16, 16)     // again when it moves
+foreach (const id in APICA::QueryGrid(grid, x, y, 64, 64)) hit(id)
+```
+
 ### Timers
 
 `After(delay, action)` calls a function without parameters once, in `delay` seconds;
@@ -275,6 +327,11 @@ seconds, and stores exactly `end` at the end; an integer is rounded. `easing` is
 variable that no longer exists (a removed element) cancels it. An application runs at most
 10,000 timers at once.
 
+`PauseTimer(timer)` and `ResumeTimer(timer)` stop a timer for a while, and
+`GetTimerRemaining(timer)` gives the seconds left (`null` for one that is over).
+`SetTimeScale(scale)` slows the time of the application down or speeds it up (`0.5` for slow motion,
+`0` to stop it, 100 at most): `GetDeltaTime()`, and so the timers and the particles, follow it.
+
 ### Particles
 
 `ParticleConfig()` gives the settings of a burst of particles, and `EmitParticles(x, y, config)`
@@ -290,6 +347,8 @@ draws those alive, where it is called in the frame.
 | `gravity`                     | 0                | pixels per second, each second, towards the bottom       |
 | `size_start`, `size_end`      | 4, 0             | width of a particle when it appears and when it disappears |
 | `color_start`, `color_end`    | white, transparent | colour at both ends of its life                        |
+| `spritesheet`, `frame`        | 0, 0             | frame drawn in place of a square (`0` for none)          |
+| `spin_min`, `spin_max`        | 0, 0             | radians per second the particle turns by                 |
 
 Each particle takes a random value between a minimum and its maximum. At most 10,000 particles
 are alive: those beyond are not emitted. `ClearParticles()` removes them all.
@@ -312,6 +371,65 @@ the seconds the application has run, its pauses excluded; `GetFPS()` is measured
 the last second. `MeasureTextWidth(font, text, size)` is the width of the longest
 line of `text` drawn at `size`, `MeasureTextHeight` the height of all its lines.
 
+### Emitters
+
+`CreateEmitter(config, x, y, rate)` emits `rate` particles per second with the settings of a
+`ParticleConfig` until `StopEmitter(emitter)`; `MoveEmitter(emitter, x, y)` makes it follow
+something. `DrawParticles()` draws its particles with the others.
+
+### Light and screen effects
+
+`FlashScreen(color, duration)` covers the screen with a colour that fades out.
+`FadeScreen(color, duration)` brings the screen to a colour **and leaves it there**: fade to
+`APICA::Color.TRANSPARENT` to come back. `SetGlobalTint(color)` multiplies the colour of every
+draw that follows; white changes nothing.
+
+`SetAmbientLight(color)` gives the light of the places no light reaches (white turns the lighting
+off), and `DrawLight(x, y, radius, color)` adds a light for this frame, 1024 at most:
+
+```apica
+APICA::SetAmbientLight(APICA::HexColor(0xFF202040))         // a dark night
+APICA::DrawLight(player.x, player.y, 80, APICA::Color.CREAM)
+```
+
+### Interface
+
+Each call draws a widget for this frame and returns what the user did with it; the application
+keeps the value. Widgets are placed on the screen, without the camera.
+
+```apica
+global var name: string! = ""
+global var volume: float! = 1.0
+global var level: uint! = 0
+
+entry update {
+    if (APICA::Button(8, 8, 80, 24, "Play")) start()
+    volume = APICA::Slider(8, 40, 120, volume, 0, 1)
+    level = APICA::Dropdown("level", 8, 70, 120, ["Easy", "Hard"], level)
+    if (APICA::TextInput("name", 8, 110, 120, &name)) APICA::LognInfo("now ", name)
+}
+```
+
+| Function                                                        | Returns                                        |
+| --------------------------------------------------------------- | ---------------------------------------------- |
+| `Button(x, y, width, height, text)`                             | whether it was clicked                         |
+| `Checkbox(x, y, text, checked)`                                 | whether it is checked now                      |
+| `Slider(x, y, width, value, min, max)`                          | its value now                                  |
+| `ProgressBar(x, y, width, height, value)`                       | nothing; `value` goes from 0 to 1              |
+| `TextInput(id, x, y, width, &text)`                             | whether the text changed (1024 characters at most) |
+| `Dropdown(id, x, y, width, options, selected)`                  | the index chosen now                           |
+| `TabBar(x, y, width, tabs, selected)`                           | the index of the tab now                       |
+| `BeginScrollArea(id, x, y, width, height, content_height)`      | how far it is scrolled: subtract it from the `y` of what is drawn before `EndScrollArea()` |
+| `Tooltip(x, y, width, height, text)`                            | nothing; shows when the cursor stays on that place |
+
+An `id` tells apart the widgets that remember something from one frame to the next: two of them
+on the same screen need different ones.
+
+`MessageBox(kind, title, text)` opens a dialog of the system and **waits for the answer**: with
+`APICA::MessageBoxKind.Confirmation` it returns whether the user agreed, with `Info`, `Warning` and
+`Error` always `true`. `ShowNotification(title, text)` does not wait; it only works on Linux, with
+`notify-send`.
+
 ### Text layout and clipping
 
 `DisplayTextAlignedAt(font, text, x, y, size, align, color)` draws each line of `text`
@@ -328,8 +446,8 @@ clip of the screen comes back after `EndCanvas`; `ClearCanvas` ignores clips.
 
 `SetBlendMode(mode)` changes how the following sprites, text and shapes mix with what is
 below: `APICA::BlendMode.Alpha` covers it (the default), `Additive` adds its light (fire,
-lasers, glows) and `Subtract` removes it (smoke, shadows), all three weighted by the
-alpha of the colour. It is kept from one frame to the next, and each application has its
+lasers, glows) `Subtract` removes it (smoke, shadows) and `Multiply` multiplies what is below by its
+colour (coloured shadows), all of them weighted by the alpha of the colour. It is kept from one frame to the next, and each application has its
 own.
 
 ### System settings
@@ -448,6 +566,15 @@ const FADED = APICA::ColorWithAlpha(ORANGE, 128)          // 0x80FF8800
 const RAINBOW = APICA::HSVColor(APICA::GetElapsedTime() * 90, 1, 1)
 ```
 
+Other drawings take a thickness in pixels: `DrawPolylineAt(points, thickness, color, closed)` joins
+points `[x, y, x, y…]`, `DrawSplineAt(points, thickness, color)` draws a smooth curve through them,
+`DrawBezierAt(x1, y1, control_x, control_y, x2, y2, thickness, color)` a curve pulled towards a
+point, `DrawDashedLineAt(x1, y1, x2, y2, thickness, dash, gap, color)` a dashed line and
+`DrawArrowAt(x1, y1, x2, y2, thickness, head_size, color)` an arrow.
+`DrawRingAt(x, y, inner_radius, outer_radius, start_angle, end_angle, color)` takes its angles like
+`DrawArcAt`, `DrawGradientCircleAt(x, y, radius, inner_color, outer_color)` goes from one colour to
+another, and `DrawGrid(cell, color)` covers the visible part of the world with lines.
+
 ### Sprites
 
 `DrawSprite2DExAt(spritesheet, frame, x, y, width, height, rotation, flip_x, flip_y,
@@ -469,6 +596,18 @@ incomplete last row throws `ArgumentError`.
 // Three columns, two rows, a hole in the second one.
 APICA::DrawTilemapAt(tileset, [0, 1, 0, 2, -1, 2], 3, 0, 0, 16, 16)
 ```
+
+- `DrawSpriteBatch(spritesheet, [frame, x, y, frame, x, y…])` draws many sprites in one call.
+- `DrawNineSliceAt(spritesheet, frame, x, y, width, height, border)` stretches a frame without
+  deforming its border: panels, buttons, bubbles.
+- `DrawTexturedPolygonAt(spritesheet, frame, points, tint)` puts a frame on a polygon.
+- `DrawTiledBackground(spritesheet, frame, offset_x, offset_y)` repeats a frame over the screen.
+- `SetTextureFilter(spritesheet, smooth)` smooths an enlarged image or keeps its pixels sharp.
+
+`CreateImage(width, height)` makes a transparent image (4096 pixels on each side at most, 64 images
+at most), used like a spritesheet of one frame. `SetImagePixel(image, x, y, color)` changes it in
+memory, and `UpdateImage(image)` sends the changes to the screen: call it once, after the last
+pixel. `GetPixelColor(spritesheet, x, y)` reads a pixel of any spritesheet, `null` outside it.
 
 ### Screenshots
 
@@ -499,7 +638,7 @@ are freed when it closes. An unknown canvas, a wrong size or a seventeenth canva
 const trail = APICA::CreateCanvas(320, 180)
 // in update:
 APICA::BeginCanvas(trail)
-APICA::DrawCircleAt(player.x, player.y, 2, APICA::ColorWithAlpha(APICA::CYAN, 60))
+APICA::DrawCircleAt(player.x, player.y, 2, APICA::ColorWithAlpha(APICA::Color.CYAN, 60))
 APICA::EndCanvas()
 APICA::DrawCanvasAt(trail, 0, 0)
 ```
@@ -569,6 +708,19 @@ While an application is paused by another one, its sounds stop and its music wai
 resumes with its music and volume. Its sounds are unloaded when it closes. Without an
 audio device, the sound builtins work and nothing is heard.
 
+Every sound belongs to a group of `APICA::SoundGroup`: `Effects` unless `SetSoundGroup(sound, group)`
+puts it in `Music` or `Voice`. `SetGroupVolume(group, volume)` is what a settings page changes.
+`PlaySoundAt(sound, x, y, range)` plays a sound of the world: quieter far from the centre of the
+screen, silent at `range`, and more on the side it comes from. `PlaySoundRandomPitch(sound, min, max)`
+keeps a repeated sound from being monotonous.
+
+`CrossfadeMusic(sound, seconds, looping)` goes from the current music to another one.
+`SetMusicLoop(start, end)` repeats only a part of it, in seconds (`0` for the end of the music).
+`SetAudioEffect(effect, amount)` applies an `APICA::AudioEffect` (`LowPass`, `Echo`, `Reverb` or
+`NoEffect`) to everything, `amount` from 0 to 1. `PlayTone(frequency, seconds, wave, volume)` plays
+an `APICA::Wave` without any file, and `GetMusicSpectrum(bands)` gives the level of each band of
+frequencies, from the lowest (256 bands at most).
+
 ### Files
 
 Each application has its files in its own directory, the one holding its `.apb`
@@ -592,6 +744,35 @@ throws `FileError`.
 `value.serialize()` and `text.deserialize()` turn values into text and back, with
 their exact types (`list<int!>[1, -2]`, `struct<Save>{name: "Ada", best: 12u}`):
 together with the files, they save the state of an application.
+
+`ReadAllText(path)`, `ReadLines(path)`, `ReadBytes(path)`, `WriteAllText(path, text)`,
+`AppendText(path, text)` and `WriteBytes(path, bytes)` do the whole work in one call, without
+opening the file. `DeleteDirectory(path, true)` also deletes what the directory holds.
+`JoinPath("maps", name, "data.txt")`, `GetFileName`, `GetFileExtension` (without the dot) and
+`GetParentPath` only work on the text of a path.
+
+### Saved data and formats
+
+`SaveData(key, value)` keeps a value between two runs, and `LoadData(key, default)` reads it back
+with its exact type; the default is given when nothing is saved, or when what is saved is of another
+type. The values are in the file `.apica-data` of the application (16 MiB at most), replaced whole
+at each change so that a crash never damages it: save when something changes, not at every frame.
+
+```apica
+global var best: uint! = 0
+
+entry init { best = APICA::LoadData("best", 0 as uint!) }
+
+func gameOver(score: uint!) {
+    if (score > best) APICA::SaveData("best", score)
+}
+```
+
+`ParseJSON(text)` gives an `any` (objects are `dict`s) and throws `SerializationError` on invalid
+text; `ToJSON(value)` writes numbers, texts, lists, sets, dicts and instances.
+`ParseCSV(text, ",")` gives the rows as lists of texts, quoted fields included.
+`Compress(text)` gives Base64 text that `Decompress` reads, `EncodeBase64` and `DecodeBase64` do not
+compress; reading gives `null` on an invalid text. `HashText(text)` is its SHA-256, in hexadecimal.
 
 ### Shaders
 
